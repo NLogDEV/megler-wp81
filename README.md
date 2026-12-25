@@ -1,6 +1,25 @@
+> [!WARNING]
+> This fork is 100% VIBE-CODED. Use with caution.
+
 # Megler for Windows Phone 8.1
 
 Run compatible Android APKs on an ARM Windows Phone 8.1 device. This experimental fork of [Computershik73/megler-w10m](https://github.com/Computershik73/megler-w10m) uses Megler’s Android framework and Dalvik runtime inside a Windows Phone app. It runs one Android app per session.
+<table>
+  <tr>
+    <td align="center">
+      <img src="https://github.com/user-attachments/assets/0d5573a1-06a1-4e45-bdae-90360f96084c" width="200" alt="Screenshot 1" />
+    </td>
+    <td align="center">
+      <img src="https://github.com/user-attachments/assets/564ae3cf-a497-4792-8c84-0889f81d4039" width="200" alt="Screenshot 2" />
+    </td>
+    <td align="center">
+      <img src="https://github.com/user-attachments/assets/05525807-42f0-44ab-a3e6-6d5be7760af1" width="200" alt="Screenshot 3" />
+    </td>
+    <td align="center">
+      <img src="https://github.com/user-attachments/assets/8c017b53-e475-4be3-a268-4d023027fc13" width="200" alt="Screenshot 4" />
+    </td>
+  </tr>
+</table>
 
 **[Download the signed ARM release](https://github.com/NLogDEV/megler-wp81/releases/latest)** · [Installation guide](docs/WP81.md#first-run) · [Build instructions](docs/WP81.md#build) · [Change history](docs/WP81.md)
 
@@ -21,20 +40,15 @@ This fork starts from [Megler 0.1.0.957](https://github.com/Computershik73/megle
 | Launcher | Native WinRT app list, Start tiles, APK import, file picker, hardware Back, keyboard and paged crash details |
 | Display | Direct3D 11 and Direct2D presentation, pixel fallback, fullscreen rotation, phone theme and reduced motion |
 | Runtime | ARM-to-Thumb fallback for WebView and native libraries, reusable translation pages, Dalvik memory tuning and faster bitmap drawing |
-| Media and reading | Software H.264 fallback, XAudio 2.8 and region decoding for large images in manga readers |
+| Media and reading | Software H.264 fallback, XAudio 2.8 and region decoding for large images |
 | Storage | Separate actions for deleting an imported APK, clearing a package’s cache and erasing its saved data |
 
-### Version 0.1.957.30
-
-This release closes native event-loop descriptors and releases timer callbacks when worker threads exit. It frees per-thread resolver storage, drops launcher icons once an app starts and releases unused display buffers on suspension. Deleting an APK copy also removes matching generated DEX files. Startup clears abandoned DEX writes.
-
-In ARM emulation, the previous build left two descriptors open after a single worker exited. The updated build reused the original descriptor number across 64 worker lifetimes. [Test details and limitations](docs/WP81.md#what-changed-in-0195730) include what still needs a real phone.
-
-## Compatibility and support
-
-Start with a single APK containing Java bytecode or 32-bit ARM libraries. ARM64-only apps, split APK bundles, Google Play services, ART, camera support and background playback are outside this build. Large apps may exceed the phone’s memory limit. The app list checks format and processor compatibility. A successful import does not guarantee the app will run.
-
-For a bug report, include the phone model, OS and Megler versions, APK version, steps to reproduce and the first error page. Review screenshots and logs for personal data before sharing.
+## Bugs & limitations
+- Webview still crashing
+- Extreme occurence of Out-Of-Memory crashes (even with a 1GB RAM device)
+- No Google Play Services
+- Numerous APIs and ARM instruction sets are missing.
+- Only a limited number of applications are supported (due to the aforementioned issues).
 
 ## Source and credits
 
