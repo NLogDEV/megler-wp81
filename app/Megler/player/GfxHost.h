@@ -161,6 +161,7 @@
 #include <vector>
 
 struct ID3D11Device;
+struct ID2D1Factory;
 struct ID3D11Texture2D;
 
 namespace megler::app {
@@ -236,7 +237,14 @@ public:
     /// canvas without the memory (megler_gfx_host.present): the window
     /// host's. Without one, present says no and the picture goes through
     /// the memory and present_pixels.
+#ifdef MG_WP81
+    // Use the canvas device and its multithreaded factory for the Phone swap chain.
+    ID3D11Device* phoneDevice(ID2D1Factory** factory);
+#endif
     struct Window {
+#ifdef MG_WP81
+        int (*phoneTurn)() = nullptr;
+#endif
         void* user = nullptr;
         /// The texture the picture is drawn into, width x height,
         /// B8G8R8A8, bottom row first (the window host's target, which the

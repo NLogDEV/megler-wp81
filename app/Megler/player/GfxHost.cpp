@@ -950,6 +950,21 @@ private:
     UINT width_, height_, stride_;
 };
 
+// Clang cannot emit ARM32 Windows exception handlers. The WP8.1 target
+// links D2D and DWrite directly and uses the no-exceptions static CRT.
+// As elsewhere in the C core, allocator exhaustion can end the process.
+#if defined(MG_WP81) && defined(__clang__)
+#define GFX_TRY if (true)
+#define GFX_CATCH(...) else if (false)
+#define GFX_SEH_TRY if (true)
+#define GFX_EXCEPT(...) else if (false)
+#else
+#define GFX_TRY try
+#define GFX_CATCH(...) catch (__VA_ARGS__)
+#define GFX_SEH_TRY __try
+#define GFX_EXCEPT(...) __except (__VA_ARGS__)
+#endif
+
 // MARK: Starting
 
 /// A delay-loaded DLL that is not there raises VcppException(
@@ -958,18 +973,18 @@ private:
 bool missingDll(DWORD code) { return code == 0xC06D007E || code == 0xC06D007F; }
 
 HRESULT createDirect2D(ID2D1Factory** out) {
-    __try {
+    GFX_SEH_TRY {
         D2D1_FACTORY_OPTIONS options = {};
         return D2D1CreateFactory(D2D1_FACTORY_TYPE_MULTI_THREADED, __uuidof(ID2D1Factory), &options, reinterpret_cast<void**>(out));
-    } __except (missingDll(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+    } GFX_EXCEPT(missingDll(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
     }
 }
 
 HRESULT createDirectWrite(IDWriteFactory** out) {
-    __try {
+    GFX_SEH_TRY {
         return DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(out));
-    } __except (missingDll(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+    } GFX_EXCEPT(missingDll(GetExceptionCode()) ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
     }
 }
@@ -1102,7 +1117,12 @@ bool gpuFailed(const char* what, HRESULT hr, const GpuDevice* on = nullptr) {
 /// How many bytes of target bitmaps (and the bitmaps read-backs go through)
 /// of canvases that are gone are kept for the next ones: a few windows'
 /// worth, which is what an app makes again and again.
-constexpr uint64_t freeBitmapBytes = 12ull << 20;
+#ifdef MG_WP81
+constexpr bool phone81 = true;
+#else
+constexpr bool phone81 = false;
+#endif
+constexpr uint64_t freeBitmapBytes = (phone81 ? 6ull : 12ull) << 20;
 
 /// A bitmap on the graphics processor of this size, B, G, R, A premultiplied,
 /// with these options, on the device `d`: a target, one the processor's
@@ -3245,7 +3265,7 @@ bool shadowKey(const Ink& ink, const Matrix3x2F& m, uint32_t colour, float sigma
 }
 
 /// Shadows kept on the graphics processor: at most this many bytes, the least recently laid going first.
-constexpr uint64_t shadowBudget = 16ull << 20;
+constexpr uint64_t shadowBudget = (phone81 ? 4ull : 16ull) << 20;
 
 uint64_t keyHash(const std::vector<uint8_t>& key) {
     uint64_t h = 0xcbf29ce484222325ull;
@@ -3671,11 +3691,11 @@ template <class Work> void guarded(const char* what, Work&& work) {
         tlProfileAmount = 0;
         from = ticksNow();
     }
-    try {
+    GFX_TRY {
         work();
-    } catch (const std::bad_alloc&) {
+    } GFX_CATCH(const std::bad_alloc&) {
         note("memory", "out of memory in %s: the call draws or answers nothing (said once)", what);
-    } catch (...) {
+    } GFX_CATCH(...) {
         note("exception", "an exception in %s: the call draws or answers nothing (said once)", what);
     }
     if (profiling) profiled(what, from);
@@ -5785,8 +5805,18 @@ bool present(void*, void* canvas, int x, int y, int width, int height) {
             g.inDraw = true;
         }
         if (!draw.empty()) {
+#ifdef MG_WP81
+            // The phone blits the texture directly. Rotate on the GPU with
+            // the same edge coordinates as the CPU pixel and touch paths.
+            const int turn = window.phoneTurn ? window.phoneTurn() : 0;
+            const float w = float(cv->memoryW), h = float(cv->memoryH);
+            g.dc->SetTransform(turn == 1 ? Matrix3x2F(0, 1, -1, 0, h, 0) :
+                               turn == 2 ? Matrix3x2F(-1, 0, 0, -1, w, h) :
+                               turn == 3 ? Matrix3x2F(0, -1, 1, 0, 0, w) : Matrix3x2F::Identity());
+#else
             // Row y of the picture is row height - 1 - y of the texture; with nearest sampling every pixel lands whole.
             g.dc->SetTransform(Matrix3x2F(1, 0, 0, -1, 0, float(cv->memoryH)));
+#endif
             g.dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
             const D2D1_RECT_F rect = D2D1::RectF(float(draw.l), float(draw.t), float(draw.r), float(draw.b));
             g.dc->DrawBitmap(base.gpu.get(), &rect, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &rect, nullptr);
@@ -6384,7 +6414,9 @@ constexpr int64_t sharedFromPixels = 256 * 256;
 /// an app's icons, backgrounds and pictures of a screen or two. A bitmap
 /// larger than half of it (six million pixels) is not kept: the part drawn
 /// is copied for each drawing, as in memory.
-constexpr uint64_t keptBudget = 48ull << 20;
+constexpr uint64_t keptBudget = (phone81 ? 16ull : 48ull) << 20;
+constexpr uint64_t trimmedBudget = (phone81 ? 6ull : 16ull) << 20;
+constexpr uint64_t trimmedTextures = (phone81 ? 4ull : 8ull) << 20;
 /// What they may hold now: keptBudget, or less while the addresses run short (gpuTrimForAddresses).
 std::atomic<uint64_t> keptBudgetNow{keptBudget};
 
@@ -6455,16 +6487,16 @@ void gpuTrimForAddresses() {
         {
             std::lock_guard<std::mutex> lock(s.keptMutex);
             keptWas = s.keptBytes;
-            keptBudgetNow.store(16ull << 20, std::memory_order_relaxed);
+            keptBudgetNow.store(trimmedBudget, std::memory_order_relaxed);
             makeRoomForKept(0);
         }
         if (d->d2dDevice) {
-            d->d2dDevice->SetMaximumTextureMemory(8ull << 20);
+            d->d2dDevice->SetMaximumTextureMemory(trimmedTextures);
             d->d2dDevice->ClearResources(0);
         }
         say("addresses short (the largest free stretch %u MB): what the graphics processor keeps for use again is cut -- the kept bitmaps "
-            "%.1f MB to 16 at most, Direct2D's own textures to 8 MB, %.1f MB of spare canvases' bitmaps let go of -- so that the driver "
-            "needs no new block of 32 MB (the flag no-gpu-trim keeps them)", unsigned(largest), double(keptWas) / 1048576.0,
+            "%.1f MB to %u at most, Direct2D's own textures to %u MB, %.1f MB of spare canvases' bitmaps let go of -- so that the driver "
+            "needs no new block of 32 MB (the flag no-gpu-trim keeps them)", unsigned(largest), double(keptWas) / 1048576.0, unsigned(trimmedBudget >> 20), unsigned(trimmedTextures >> 20),
             double(spare) / 1048576.0);
     } else if (s.trimmed && largest >= 128) {
         {
@@ -6472,7 +6504,7 @@ void gpuTrimForAddresses() {
             s.trimmed = false;
         }
         keptBudgetNow.store(keptBudget, std::memory_order_relaxed);
-        if (d->d2dDevice) d->d2dDevice->SetMaximumTextureMemory(48ull << 20);
+        if (d->d2dDevice) d->d2dDevice->SetMaximumTextureMemory(keptBudget);
         say("addresses no longer short (the largest free stretch %u MB): the graphics processor keeps as before", unsigned(largest));
     }
 }
@@ -7595,7 +7627,7 @@ public:
     HRESULT STDMETHODCALLTYPE DrawGlyphRun(void*, FLOAT x, FLOAT y, DWRITE_MEASURING_MODE, const DWRITE_GLYPH_RUN* run, const DWRITE_GLYPH_RUN_DESCRIPTION*,
                                            IUnknown*) override {
         if (!run || !run->fontFace || !run->glyphCount || !run->glyphIndices) return S_OK;
-        try {
+        GFX_TRY {
             TextRun kept;
             kept.face.attach(run->fontFace);
             run->fontFace->AddRef();
@@ -7608,7 +7640,7 @@ public:
             kept.sideways = run->isSideways != FALSE;
             kept.bidi = run->bidiLevel;
             out_->push_back(std::move(kept));
-        } catch (const std::bad_alloc&) {
+        } GFX_CATCH(const std::bad_alloc&) {
             return E_OUTOFMEMORY;
         }
         return S_OK;
@@ -8321,14 +8353,14 @@ public:
 private:
     void put(int verb, const D2D1_POINT_2F* points, int n) {
         if (short_of_memory_) return;
-        try {
+        GFX_TRY {
             out_->push_back(float(verb));
             for (int i = 0; i < n; i++) {
                 const D2D1_POINT_2F p = m_.TransformPoint(points[i]);
                 out_->push_back(p.x);
                 out_->push_back(p.y);
             }
-        } catch (const std::bad_alloc&) {
+        } GFX_CATCH(const std::bad_alloc&) {
             short_of_memory_ = true;
         }
     }
@@ -8365,7 +8397,11 @@ bool textPath(void*, const uint16_t* text, int count, float x, float y, const me
                 return;
             }
         }
+#if defined(MG_WP81) && defined(__clang__)
+        if (writer->short_()) return;
+#else
         if (writer->short_()) throw std::bad_alloc();
+#endif
         given_ = stream.empty() || write(sink, stream.data(), stream.size() * sizeof(float));
     });
     return given_;
@@ -8591,9 +8627,9 @@ public:
     HRESULT STDMETHODCALLTYPE Write(const void* data, ULONG size, ULONG* written) override {
         if (written) *written = 0;
         if (size > limit_ || at_ > limit_ - size) return STG_E_MEDIUMFULL;
-        try {
+        GFX_TRY {
             if (at_ + size > bytes.size()) bytes.resize(at_ + size);
-        } catch (const std::bad_alloc&) {
+        } GFX_CATCH(const std::bad_alloc&) {
             return E_OUTOFMEMORY;
         }
         if (size) memcpy(bytes.data() + at_, data, size);
@@ -8611,9 +8647,9 @@ public:
     }
     HRESULT STDMETHODCALLTYPE SetSize(ULARGE_INTEGER size) override {
         if (size.QuadPart > limit_) return STG_E_MEDIUMFULL;
-        try {
+        GFX_TRY {
             bytes.resize(size_t(size.QuadPart));
-        } catch (const std::bad_alloc&) {
+        } GFX_CATCH(const std::bad_alloc&) {
             return E_OUTOFMEMORY;
         }
         return S_OK;
@@ -8678,6 +8714,52 @@ void premultiplyRows(uint8_t* pixels, int width, int height, int stride) {
             if ((row[x] >> 24) != 255) row[x] = premultiplied(row[x]);
     }
 }
+
+#ifdef MG_WP81
+// Clip before scaling. A vertical strip of a webtoon must never require
+// allocating a page-sized BGRA buffer for the other strips.
+bool imageRegion(void*, const void* data, size_t size, void* pixels, int width, int height, int stride,
+                 int x, int y, int w, int h) {
+    bool ok = false;
+    guarded("image_region", [&] {
+        if (!started() || !pixels || width <= 0 || height <= 0 || stride < width * 4) return;
+        IWICImagingFactory* factory = wic();
+        Ref<IWICBitmapFrameDecode> frame;
+        UINT fw = 0, fh = 0;
+        bool jpeg = false;
+        if (!factory || !openImage(data, size, frame, &jpeg) || FAILED(frame->GetSize(&fw, &fh)) ||
+            x < 0 || y < 0 || w <= 0 || h <= 0 || UINT(x) + UINT(w) > fw || UINT(y) + UINT(h) > fh) return;
+        Ref<IWICBitmapSource> src(frame);
+        WICRect area = {x, y, w, h};
+        const bool scaled = width != w || height != h;
+        if (scaled && (UINT(w) != fw || UINT(h) != fh)) {
+            Ref<IWICBitmapClipper> clip;
+            if (FAILED(factory->CreateBitmapClipper(clip.put())) || FAILED(clip->Initialize(frame.get(), &area))) return;
+            src = Ref<IWICBitmapSource>(clip);
+        }
+        // WIC can downsample a JPEG inside the decoder. For transparent
+        // formats, premultiply first to keep transparent colours out of the filter.
+        auto convert = [&]() {
+            Ref<IWICFormatConverter> converter;
+            if (FAILED(factory->CreateFormatConverter(converter.put())) ||
+                FAILED(converter->Initialize(src.get(), jpeg ? wic32bppBGRA : wic32bppPBGRA,
+                                             WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) return false;
+            src = Ref<IWICBitmapSource>(converter);
+            return true;
+        };
+        if (!jpeg && !convert()) return;
+        if (scaled) {
+            Ref<IWICBitmapScaler> scaler;
+            if (FAILED(factory->CreateBitmapScaler(scaler.put())) ||
+                FAILED(scaler->Initialize(src.get(), UINT(width), UINT(height), WICBitmapInterpolationModeFant))) return;
+            src = Ref<IWICBitmapSource>(scaler);
+        }
+        if (jpeg && !convert()) return;
+        ok = SUCCEEDED(src->CopyPixels(scaled ? nullptr : &area, UINT(stride), UINT(stride) * UINT(height), static_cast<BYTE*>(pixels)));
+    });
+    return ok;
+}
+#endif
 
 bool imageDecode(void*, const void* data, size_t size, void* pixels, int width, int height, int stride) {
     bool ok = false;
@@ -8972,11 +9054,11 @@ GpuDevice* makeGpuDevice(std::string* why) {
     // of it in use and no 16 MB stretch of addresses left (package 540). 48 MB is a screen of 1440x2560 three times over.
     const UINT64 kept = d->d2dDevice->GetMaximumTextureMemory();
     // (A device made again after a loss while the addresses run short keeps as little as the one before: gpuTrimForAddresses.)
-    d->d2dDevice->SetMaximumTextureMemory(s.trimmed ? 8ull << 20 : 48ull << 20);
+    d->d2dDevice->SetMaximumTextureMemory(s.trimmed ? trimmedTextures : keptBudget);
     if (!s.dev.load()) {
         const uint32_t combinedMbAfter = combinedMb(&combinedAfter);
-        say("Direct2D keeps at most 48 MB of textures for use again (it would have kept %llu MB); the graphics driver's write-combined memory "
-            "as its device was made: %u blocks, %u MB (%u, %u MB before)", static_cast<unsigned long long>(kept >> 20), unsigned(combinedAfter),
+        say("Direct2D keeps at most %u MB of textures for use again (it would have kept %llu MB); the graphics driver's write-combined memory "
+            "as its device was made: %u blocks, %u MB (%u, %u MB before)", unsigned((s.trimmed ? trimmedTextures : keptBudget) >> 20), static_cast<unsigned long long>(kept >> 20), unsigned(combinedAfter),
             unsigned(combinedMbAfter), unsigned(combinedBefore), unsigned(combinedMbBefore));
     }
     if (!drawsOnGpu(d.get())) {
@@ -9101,9 +9183,9 @@ void maybeRecover() {
     std::unique_lock<std::mutex> lock(s.recoverMutex, std::try_to_lock);
     if (!lock.owns_lock()) return;
     if (!s.gpuLost.load() || s.gaveUp.load() || ticksNow() < s.recoverAt.load()) return;
-    try {
+    GFX_TRY {
         recoverGpu();
-    } catch (...) {
+    } GFX_CATCH(...) {
         note("recover-exception", "making a new device of the graphics processor's ended in an exception: everything is drawn in memory (said once)");
         s.gaveUp = true;
     }
@@ -9114,7 +9196,7 @@ bool start() {
     std::lock_guard<std::mutex> lock(s.startMutex);
     if (s.started.load()) return s.started.load() > 0;
     bool ok = false;
-    try {
+    GFX_TRY {
         HRESULT hr = createDirect2D(s.d2d.put());
         if (FAILED(hr)) {
             say("Direct2D is not to be had (d2d1.dll, 0x%08lX): a Java app's views cannot be drawn", static_cast<unsigned long>(hr));
@@ -9128,7 +9210,14 @@ bool start() {
             s.locale = GetUserDefaultLocaleName(locale, LOCALE_NAME_MAX_LENGTH) > 0 && locale[0] ? locale : L"en-us";
             // The memory itself first; a bitmap of WIC's own, copied in and out, when Direct2D refuses that (or a test asks).
             s.copying = s.copyingAsked;
-            bool draws = drawsIntoMemory();
+#ifdef MG_WP81
+            // A phone can support DXGI targets even when the WIC software
+            // rasterizer is unavailable. startGpu checks actual readback.
+            const bool phoneGpu = startGpu();
+#else
+            const bool phoneGpu = false;
+#endif
+            bool draws = phoneGpu || drawsIntoMemory();
             if (!draws && !s.copying) {
                 s.copying = true;
                 draws = drawsIntoMemory();
@@ -9142,12 +9231,12 @@ bool start() {
                 s.resource->w = s.resource->h = 1;
                 s.resource->stride = 4;
                 s.defaultFace = faceByName("sans-serif", MEGLER_GFX_SANS, 400, false);
-                if (!s.resource->make() || !s.defaultFace) {
+                if ((!phoneGpu && !s.resource->make()) || !s.defaultFace) {
                     say("Direct2D and DirectWrite are there, but no brush or no text format can be made: a Java app's views cannot be drawn");
                 } else {
                     char name[96] = "";
                     WideCharToMultiByte(CP_UTF8, 0, s.defaultFace->family.c_str(), -1, name, sizeof(name), nullptr, nullptr);
-                    const bool gpu = startGpu();
+                    const bool gpu = phoneGpu || startGpu();
                     const std::string where = gpu ? "on the graphics processor (" + gpuDev()->name + "), read back into the app's bitmaps at each flush"
                                               : s.copying ? "into WIC bitmaps that are copied from and to the app's memory"
                                                           : "straight into the app's bitmaps";
@@ -9158,7 +9247,7 @@ bool start() {
                 }
             }
         }
-    } catch (...) {
+    } GFX_CATCH(...) {
         say("starting Direct2D and DirectWrite ended in an exception: a Java app's views cannot be drawn");
     }
     s.started.store(ok ? 1 : -1, std::memory_order_release);
@@ -9442,6 +9531,15 @@ void GfxHost::setProfiling(bool on) {
     G().profiling.store(on);
     if (on) say("the flag gfx-profile: every call is timed and what it drew flushed after it, so the drawing is slower; the calls by their time every 5 s");
 }
+
+#ifdef MG_WP81
+ID3D11Device* GfxHost::phoneDevice(ID2D1Factory** factory) {
+    if (!started() || !device() || !G().d2d.as<ID2D1Multithread>()) return nullptr;
+    *factory = G().d2d.get();
+    (*factory)->AddRef();
+    return device();
+}
+#endif
 
 ID3D11Device* GfxHost::device() {
     State& s = G();
@@ -9770,6 +9868,9 @@ megler_gfx_host GfxHost::callbacks() {
     host.shader_free = &shaderFree;
     host.image_size = &imageSize;
     host.image_decode = &imageDecode;
+#ifdef MG_WP81
+    host.image_region = &imageRegion;
+#endif
     host.image_encode = &imageEncode;
     host.bitmap_gone = &bitmapGone;
     host.present = &present;

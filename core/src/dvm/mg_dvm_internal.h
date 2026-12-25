@@ -292,7 +292,7 @@ mg_dvm_native_info *mg_dvm_native_of(mg_dvm_method *m);
  * The shapes of a whole body that a call does in place (mg_dvm_interp.c, "trivial methods"; mg_dvm_jit.c, inline_call), and
  * the parts of a method's shape word: the shape, the instruction that does the work, a constant.
  */
-enum { SHAPE_UNKNOWN, SHAPE_REGULAR, SHAPE_EMPTY, SHAPE_CONST, SHAPE_GETTER, SHAPE_SETTER, SHAPE_STATIC_GETTER };
+enum { SHAPE_UNKNOWN, SHAPE_REGULAR, SHAPE_EMPTY, SHAPE_CONST, SHAPE_GETTER, SHAPE_SETTER, SHAPE_STATIC_GETTER, SHAPE_GUARDED_RETURN };
 #define SHAPE_OF(w) ((w) & 0xFFu)
 #define SHAPE_OP(w) (((w) >> 8) & 0xFFu)
 #define SHAPE_VALUE(w) ((i32)(i16)((w) >> 16))

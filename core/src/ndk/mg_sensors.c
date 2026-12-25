@@ -695,6 +695,10 @@ static g_ndk_queue *g_sm_create_queue(void *m, void *looper, int ident, mg_addr 
     (void)m;
     nq->q = mg_sensor_queue_create("native code", true);
     nq->looper = looper;
+#ifdef MG_WP81
+    /* A native queue may be destroyed after its looper's thread exits. */
+    mg_looper_retain(looper);
+#endif
     if (looper) mg_looper_add_fd(looper, mg_sensor_queue_fd(nq->q), ident, 1, callback, data);
     else mg_note_once("sensors: native code made an event queue on no looper: it can read its events, but nothing tells it of them");
     return nq;
@@ -705,6 +709,9 @@ static int g_sm_destroy_queue(void *m, g_ndk_queue *nq)
     (void)m;
     if (!nq) return -GE_INVAL_;
     if (nq->looper) mg_looper_remove_fd(nq->looper, mg_sensor_queue_fd(nq->q));
+#ifdef MG_WP81
+    mg_looper_release(nq->looper);
+#endif
     mg_sensor_queue_destroy(nq->q);
     free(nq);
     return 0;

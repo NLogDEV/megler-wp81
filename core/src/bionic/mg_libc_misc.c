@@ -460,6 +460,11 @@ void mg_env_init(void)
     g_environ[0] = NULL;
     g_setenv("PATH", "/sbin:/system/sbin:/system/bin:/system/xbin", 1);
     g_setenv("ANDROID_BOOTLOGO", "1", 1);
+#ifdef MG_WP81
+    /* The phone package includes these three jars, in VMRuntime.bootClassPath
+       order. ProcessBuilder clients can copy the variable into their maps. */
+    g_setenv("BOOTCLASSPATH", "/system/framework/core-oj.jar:/system/framework/core-libart.jar:/system/framework/apache-xml.jar", 1);
+#endif
     g_setenv("ANDROID_ROOT", "/system", 1);
     g_setenv("ANDROID_ASSETS", "/system/app", 1);
     g_setenv("ANDROID_DATA", "/data", 1);
@@ -982,6 +987,16 @@ static gssize g_process_vm_writev(int pid, const g_vm_iovec *local, gulong nl, c
  * syscall(): the handful that code calls by number. ARM EABI numbers. Gecko's mozglue installs its signal handlers with
  * syscall(__NR_sigaction) (67), past libc's sigaction, whose old struct is bionic's 32-bit one.
  */
+/* The libc syscall entry is called with as few as zero arguments after
+ * nr. On ARM32 the extra words we read, as bionic does, can belong to the
+ * caller. A sibling call to mg_g_futex used to shuffle e and f into the
+ * incoming stack slots, overwriting WebView's saved r7 and lr on a
+ * three-argument FUTEX_WAKE_PRIVATE. Keep outgoing arguments in our frame. */
+#if MG_ARCH_ARM32 && defined(__clang__)
+__attribute__((disable_tail_calls))
+#elif MG_ARCH_ARM32 && defined(__GNUC__)
+__attribute__((optimize("no-optimize-sibling-calls")))
+#endif
 static long g_syscall(long nr, long a, long b, long c, long d, long e, long f)
 {
     typedef int (*gettime_fn)(int, void *);
@@ -1089,9 +1104,25 @@ static long g_syscall(long nr, long a, long b, long c, long d, long e, long f)
     }
     case 240: return mg_g_futex((volatile i32 *)(mg_addr)a, (int)b, (int)c, (const void *)(mg_addr)d, (volatile i32 *)(mg_addr)e, (int)f);   /* futex */
     case 263: return ((gettime_fn)mg_bionic_find("clock_gettime"))((int)a, (void *)(mg_addr)b);          /* clock_gettime */
+#ifdef MG_WP81
+    case 144: return ((madvise_fn)mg_bionic_find("msync"))((void *)(mg_addr)a,(size_t)b,(int)c);
+    case 163: {
+        typedef void *(*remap_fn)(void *,size_t,size_t,int);
+        return (long)(mg_addr)((remap_fn)mg_bionic_find("mremap"))((void *)(mg_addr)a,(size_t)b,(size_t)c,(int)d);
+    }
+#endif
     case 192: return (long)(mg_addr)mg_g_mmap2((void *)(mg_addr)a, (size_t)b, (int)c, (int)d, (int)e, (u32)f);   /* mmap2 */
     case 91: return ((munmap_fn)mg_bionic_find("munmap"))((void *)(mg_addr)a, (size_t)b);                         /* munmap */
+#ifdef MG_WP81
+    case 384:
+        if (c & ~7L) { mg_set_errno(GE_INVAL); return -1; }
+        if (!b) return 0;
+        if ((size_t)b > 0x7fffffffu || (mg_addr)a > SIZE_MAX-(size_t)b ||
+            !mg_mmap_writable((void *)(mg_addr)a,(size_t)b)) { mg_set_errno(GE_FAULT); return -1; }
+        mg_random((void *)(mg_addr)a,(size_t)b); return b;
+#else
     case 384: mg_random((void *)(mg_addr)a, (size_t)b); return b;          /* getrandom */
+#endif
     case 376: return (long)g_process_vm_readv((int)a, (const g_vm_iovec *)(mg_addr)b, (gulong)c, (const g_vm_iovec *)(mg_addr)d, (gulong)e, (gulong)f);   /* process_vm_readv */
     case 377: return (long)g_process_vm_writev((int)a, (const g_vm_iovec *)(mg_addr)b, (gulong)c, (const g_vm_iovec *)(mg_addr)d, (gulong)e, (gulong)f);  /* process_vm_writev */
     case 158: mg_g_sched_yield(); return 0;                                /* sched_yield */

@@ -564,9 +564,16 @@ static gbitmap *bm_make(i64 w, i64 h, bool say)
     b->id = g_next_id;
     g_bytes += (u64)b->stride * (u64)b->h;
     g_count++;
+#ifdef MG_WP81
+    mg_dvm_gc_pixels(g_bytes);
+#endif
     mg_lock_release(&g_lock);
-    /* Pixels a Bitmap object keeps alive: the collector counts them toward its next collection, as Android counts a bitmap's. */
+#ifdef MG_WP81
+    /* Dalvik uses the live count above. ART still needs allocation events. */
+    if (mg_artvm_routed()) mg_dvm_gc_native((i64)b->stride * (i64)b->h);
+#else
     mg_dvm_gc_native((i64)b->stride * (i64)b->h);
+#endif
     return b;
 }
 
@@ -683,6 +690,9 @@ static void bm_free(gbitmap *b)
     b->released = true;
     if (!kept) {
         g_bytes -= (u64)b->stride * (u64)b->h;
+#ifdef MG_WP81
+        mg_dvm_gc_pixels(g_bytes);
+#endif
         g_count--;
     }
     mg_lock_release(&g_lock);
@@ -704,6 +714,9 @@ static void bm_unref(gbitmap *b)
     last = --b->refs == 0 && b->released;
     if (last) {
         g_bytes -= (u64)b->stride * (u64)b->h;
+#ifdef MG_WP81
+        mg_dvm_gc_pixels(g_bytes);
+#endif
         g_count--;
     }
     mg_lock_release(&g_lock);
@@ -735,7 +748,7 @@ static void swap_red_blue(u8 *dst, const u8 *src, size_t pixels, bool opaque)
         const uint32x4_t a = vreinterpretq_u32_u8(vld1q_u8(src + 4 * i)), b = vreinterpretq_u32_u8(vld1q_u8(src + 4 * i + 16));
         const uint32x4_t c = vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(a)));
         const uint32x4_t d = vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(b)));
-#if defined(_MSC_VER)
+#if defined(_MSC_VER) && !defined(__clang__)
         __prefetch(src + 4 * i + 256);
 #else
         __builtin_prefetch(src + 4 * i + 256);
@@ -2309,7 +2322,12 @@ N(G_bmDecode)
     } else {
         bool sized = false;
         if (HAS(image_size)) GFX(sized = G.image_size(G.user, data, (size_t)n, &w, &h));
-        if (!sized || w <= 0 || h <= 0) return;
+        if (!sized || w <= 0 || h <= 0) {
+            /* A registered WIC callback does not guarantee that the phone
+               can instantiate its decoder. Keep Android's PNG dimensions. */
+            if (!mg_png_size(data, (size_t)n, &w, &h)) return;
+            png = true;
+        }
     }
     w = w / sample > 0 ? w / sample : 1;
     h = h / sample > 0 ? h / sample : 1;
@@ -2325,7 +2343,12 @@ N(G_bmDecode)
     if (!b) return;
     if (webp) decoded = mg_webp_decode(data, (size_t)n, b->px, b->w, b->h, b->stride);
     else if (png) decoded = mg_png_decode_bgra(data, (size_t)n, b->px, b->w, b->h, b->stride);
-    else GFX(decoded = G.image_decode(G.user, data, (size_t)n, b->px, b->w, b->h, b->stride));
+    else {
+        GFX(decoded = G.image_decode(G.user, data, (size_t)n, b->px, b->w, b->h, b->stride));
+        /* A header can succeed even when conversion of the pixels fails. */
+        if (!decoded && mg_png_size(data, (size_t)n, &w, &h))
+            decoded = mg_png_decode_bgra(data, (size_t)n, b->px, b->w, b->h, b->stride);
+    }
     if (!decoded) {
         bm_free(b);
         return;
@@ -2336,6 +2359,29 @@ N(G_bmDecode)
     }
     c->ret.j = handle(b);
 }
+
+#ifdef MG_WP81
+N(G_tile)
+{
+    const u8 *data = (const u8 *)elements(c->args[0].l, 'B', 1);
+    int n = c->args[1].i, x = c->args[2].i, y = c->args[3].i;
+    int w = c->args[4].i, h = c->args[5].i, sample = c->args[6].i;
+    bool ok = false;
+    gbitmap *b;
+    if (!data || n <= 0 || n > length_of(c->args[0].l) || x < 0 || y < 0 || w <= 0 || h <= 0 || sample <= 0) return;
+    b = bm_new(1 + (w - 1) / sample, 1 + (h - 1) / sample);
+    if (!b) return;
+    if (mg_webp_available() && mg_webp_is(data, n)) {
+        ok = mg_webp_region(data, n, b->px, b->w, b->h, b->stride, x, y, w, h);
+    } else {
+        if (G.image_region)
+            GFX(ok = G.image_region(G.user, data, n, b->px, b->w, b->h, b->stride, x, y, w, h));
+        if (!ok) ok = mg_png_region(data, n, b->px, b->w, b->h, b->stride, x, y, w, h);
+    }
+    if (ok) c->ret.j = handle(b);
+    else bm_free(b);
+}
+#endif
 
 typedef struct gbytes {
     u8 *data;
@@ -5668,6 +5714,18 @@ static u64 frame_draw(gcanvas *v, gdlist *l, const i32 part[4], u32 cull)
 static void frame_present(gbitmap *b, const i32 part[4], u64 draw_ns)
 {
     const u64 t1 = mg_time_monotonic_ns();
+#ifdef MG_WP81
+    /* ViewRoot can clear the screen between windows without showing it.
+       Damage for the next frame is relative to that clear, not the last
+       picture sent to the phone. Only the serial frame presenter uses this. */
+    static bool hidden_clear;
+    static const i32 full[4] = {0};
+    if (part[2] == -1) hidden_clear = true;
+    else if (hidden_clear) {
+        part = full;
+        hidden_clear = false;
+    }
+#endif
     if (part[2] != -1) {
         if (g_present_part) g_present_part(part);
         if (g_present.fn) present_bitmap(b);
@@ -5889,6 +5947,9 @@ static const mg_jhle k_gfx[] = {
     { "megler/Gfx", "bmRaw", "(JJZ)V", G_bmRaw },
     { "megler/Gfx", "bmOpaque", "(J)V", G_bmOpaque },
     { "megler/Gfx", "bmAddress", "(J)J", G_bmAddress },
+#ifdef MG_WP81
+    { "android/graphics/BitmapRegionDecoder", "tile", "([BIIIIII)J", G_tile },
+#endif
     { "megler/Gfx", "bmDecode", "([BIII[IZ)J", G_bmDecode },
     { "megler/Gfx", "bmCompress", "(JII)[B", G_bmCompress },
     { "megler/Gfx", "bmCopy", "(JIIII[FZ)J", G_bmCopy },

@@ -1248,15 +1248,25 @@ done:
 
 bool mg_png_decode_bgra(const void *data, size_t size, void *pixels, int width, int height, int stride)
 {
+    int w, h;
+    return mg_png_size(data, size, &w, &h) && mg_png_region(data, size, pixels, width, height, stride, 0, 0, w, h);
+}
+
+bool mg_png_region(const void *data, size_t size, void *pixels, int width, int height, int stride, int left, int top, int w, int h)
+{
     image img = {0};
     int x, y;
     if (!data || !pixels || width <= 0 || height <= 0 || width > 4096 || height > 4096 || stride < width * 4 ||
         !png_decode((const u8 *)data, size, &img)) return false;
+    if (left < 0 || top < 0 || w <= 0 || h <= 0 || left > img.w - w || top > img.h - h) {
+        free(img.rgba);
+        return false;
+    }
     for (y = 0; y < height; y++) {
-        const u8 *row = img.rgba + (size_t)(y * img.h / height) * img.w * 4;
+        const u8 *row = img.rgba + ((size_t)(top + y * h / height) * img.w + left) * 4;
         u8 *dst = (u8 *)pixels + (size_t)y * stride;
         for (x = 0; x < width; x++, dst += 4) {
-            const u8 *src = row + (x * img.w / width) * 4;
+            const u8 *src = row + (x * w / width) * 4;
             dst[0] = (u8)((src[2] * src[3] + 127) / 255);
             dst[1] = (u8)((src[1] * src[3] + 127) / 255);
             dst[2] = (u8)((src[0] * src[3] + 127) / 255);

@@ -1673,11 +1673,34 @@ static int host_by_name(const char *name, int af, g_hostent *ent, u8 *buf, size_
     return 0;
 }
 
+static MG_THREAD_LOCAL host_store *host_result;
+#ifdef MG_WP81
+static void MG_HOSTCB host_result_end(void *value)
+{
+    host_result = NULL;
+    free(value);
+}
+#endif
+
 static host_store *store_of_thread(void)
 {
-    static MG_THREAD_LOCAL host_store *s;
-    if (!s) s = (host_store *)mg_alloc(sizeof(host_store) + HOST_ROOM);
-    return s;
+    if (host_result) return host_result;
+    host_result = (host_store *)mg_alloc(sizeof(host_store) + HOST_ROOM);
+#ifdef MG_WP81
+    /* The legacy resolver's borrowed result is valid until the next
+       lookup on this thread. Release it even on threads Windows created. */
+    static mg_lock lock = MG_LOCK_INIT;
+    static bool ready;
+    static u32 key;
+    mg_lock_acquire(&lock);
+    if (!ready) {
+        key = mg_tls_alloc_ending(host_result_end);
+        ready = true;
+    }
+    mg_lock_release(&lock);
+    mg_tls_set_ending(key, host_result);
+#endif
+    return host_result;
 }
 
 static g_hostent *g_gethostbyname2(const char *name, int af)

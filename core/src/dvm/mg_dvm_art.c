@@ -2360,6 +2360,21 @@ N(VMRuntime_registerNativeFree) { mg_dvm_gc_native(-(i64)c->args[0].i); }
  */
 N(UNIXProcess_forkAndExec)
 {
+#ifdef MG_WP81
+    /* There is no Android log daemon on Phone. Give readers such as
+     * BravePipe's startup log viewer an empty, finished stream. Never
+     * start a child or expose host logs. -1 selects libcore's null streams. */
+    mg_jobj *prog = c->args[0].l, *fds = c->args[6].l;
+    if (prog && fds && prog->kind == MG_J_PRIM_ARRAY && fds->kind == MG_J_PRIM_ARRAY &&
+        fds->u.arr.len == 3 && fds->u.arr.esz == sizeof(i32) &&
+        ((prog->u.arr.len == sizeof("logcat") && !memcmp(prog->u.arr.data, "logcat", sizeof("logcat"))) ||
+         (prog->u.arr.len == sizeof("/system/bin/logcat") &&
+          !memcmp(prog->u.arr.data, "/system/bin/logcat", sizeof("/system/bin/logcat"))))) {
+        memset(fds->u.arr.data, 0xff, 3 * sizeof(i32));
+        c->ret.i = 0;
+        return;
+    }
+#endif
     mg_dvm_throw("java/io/IOException", "error=2, No such file or directory");
     c->ret.i = -1;
 }
@@ -2371,6 +2386,10 @@ N(UNIXProcess_forkAndExec)
  * to be ready for, nor a PATH to search: nothing to do, and the exec then fails as above.
  */
 N(UNIXProcess_initIDs) { (void)c; }
+#ifdef MG_WP81
+N(UNIXProcess_waitForProcessExit) { c->ret.i = 0; }
+N(UNIXProcess_destroyProcess) { (void)c; }
+#endif
 N(Package_getSystemPackages0) { c->ret.l = mg_dvm_new_array("[Ljava/lang/String;", 0); }
 
 /* ---------------------------------------------------------------- the rest */
@@ -2744,6 +2763,10 @@ static const mg_jhle k_art[] = {
     { "dalvik/system/VMRuntime", "registerNativeFree", NULL, VMRuntime_registerNativeFree },
     { "java/lang/UNIXProcess", "forkAndExec", NULL, UNIXProcess_forkAndExec },
     { "java/lang/UNIXProcess", "initIDs", NULL, UNIXProcess_initIDs },
+#ifdef MG_WP81
+    { "java/lang/UNIXProcess", "waitForProcessExit", "(I)I", UNIXProcess_waitForProcessExit },
+    { "java/lang/UNIXProcess", "destroyProcess", "(I)V", UNIXProcess_destroyProcess },
+#endif
     { "java/lang/Package", "getSystemPackage0", NULL, Class_null },
     { "java/lang/Package", "getSystemPackages0", NULL, Package_getSystemPackages0 },
     { "dalvik/system/VMStack", "getClosestUserClassLoader", NULL, VMStack_getClosestUserClassLoader },

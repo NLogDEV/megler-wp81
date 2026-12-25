@@ -16,6 +16,10 @@ enum { MG_STUB_ARM_SPIN = 1, MG_STUB_ARM_ONCE, MG_STUB_ARM_ONCE_ENTRY, MG_STUB_R
    where the host's thread pointer could not be written into it. */
 void *mg_stub(int which);
 bool mg_stubs_once_target(mg_addr pc, mg_addr *target);
+#ifdef MG_WP81
+mg_addr mg_wp81_translate_fault(mg_addr pc,mg_addr *regs,u32 *flags,const char **error);
+void mg_wp81_retry_release(void);
+#endif
 
 /*
  * The words of a thread's block for system calls (MG_TCB_SYSCALL, ld/mg_tls.c), at the top of its stack for them, which

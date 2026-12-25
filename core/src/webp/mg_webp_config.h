@@ -2,7 +2,7 @@
  * How libwebp's files are compiled here (mg_webp.h): included first by each
  * mg_webp_*.c that compiles one of them, and by nothing else.
  *
- * Plain C on every host. libwebp decides by itself which processor it is
+ * Plain C except on the ARMv7 Phone target. libwebp decides by itself which processor it is
  * built for and switches its NEON or SSE code on (for MSVC on ARM without
  * being asked), which would need those files compiled too, with the right
  * options for each compiler, and a question to the processor at run time.
@@ -27,6 +27,11 @@
 #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
 #endif
 
+#ifdef MG_WP81
+/* Windows Phone ARMv7 requires NEON. The Phone build links the matching
+ * decoder DSP sources, including the scalar tails for short scanlines. */
+#define WEBP_USE_THREAD 1
+#endif
 #include "src/dsp/cpu.h"
 
 #undef WEBP_USE_SSE2
@@ -35,10 +40,12 @@
 #undef WEBP_HAVE_SSE41
 #undef WEBP_USE_AVX2
 #undef WEBP_HAVE_AVX2
+#ifndef MG_WP81
 #undef WEBP_USE_NEON
 #undef WEBP_HAVE_NEON
 #undef WEBP_ANDROID_NEON
 #undef WEBP_USE_INTRINSICS
+#endif
 #undef WEBP_USE_MIPS32
 #undef WEBP_USE_MIPS32_R2
 #undef WEBP_USE_MIPS_DSP_R2

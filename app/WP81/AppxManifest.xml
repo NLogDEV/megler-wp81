@@ -1,0 +1,48 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/2010/manifest"
+         xmlns:m3="http://schemas.microsoft.com/appx/2014/manifest"
+         xmlns:mp="http://schemas.microsoft.com/appx/2014/phone/manifest">
+  <Identity Name="Megler.Phone81" Version="0.1.957.30" ProcessorArchitecture="arm" Publisher="CN=Megler Phone 81 Development" />
+  <mp:PhoneIdentity PhoneProductId="6af6143d-383c-4cdb-a34b-9a506943d30e" PhonePublisherId="00000000-0000-0000-0000-000000000000" />
+  <Properties>
+    <DisplayName>Megler</DisplayName>
+    <PublisherDisplayName>Megler WP8.1 port</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+  </Properties>
+  <Prerequisites>
+    <OSMinVersion>6.3.1</OSMinVersion>
+    <OSMaxVersionTested>6.3.1</OSMaxVersionTested>
+  </Prerequisites>
+  <Resources>
+    <Resource Language="en-US" />
+  </Resources>
+  <Dependencies>
+    <PackageDependency Name="Microsoft.VCLibs.120.00.Phone" Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US" MinVersion="12.0.30113.0" />
+  </Dependencies>
+  <Applications>
+    <Application Id="App" Executable="Megler.exe" EntryPoint="Megler.Phone.App">
+      <m3:VisualElements DisplayName="Megler" Description="Open Android APKs with Megler"
+          Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png"
+          ForegroundText="light" BackgroundColor="#10171e">
+        <m3:DefaultTile Square71x71Logo="Assets\Square71x71Logo.png" Wide310x150Logo="Assets\Wide310x150Logo.png" />
+        <m3:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#000000" />
+        <m3:InitialRotationPreference>
+          <m3:Rotation Preference="portrait" />
+        </m3:InitialRotationPreference>
+      </m3:VisualElements>
+      <Extensions>
+        <Extension Category="windows.fileTypeAssociation">
+          <FileTypeAssociation Name="megler_apk">
+            <DisplayName>Android application</DisplayName>
+            <SupportedFileTypes>
+              <FileType ContentType="application/vnd.android.package-archive">.apk</FileType>
+            </SupportedFileTypes>
+          </FileTypeAssociation>
+        </Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities>
+    <Capability Name="internetClient" />
+  </Capabilities>
+</Package>

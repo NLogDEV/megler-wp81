@@ -40,6 +40,9 @@
 #include "../src/arm/mg_kuser.h"
 #include "../src/artvm/mg_aot.h"
 #include "../src/arm/mg_stubs.h"
+#ifdef MG_WP81
+#include "../src/arm/mg_wp81_context.h"
+#endif
 #include "../src/bionic/mg_bionic.h"
 #include "../src/bionic/mg_fd.h"
 #include "../src/drivers/mg_agsl.h"
@@ -3704,6 +3707,51 @@ static void test_syscall_fds(const char *scratch)
     }
 }
 
+#if defined(MG_WP81) && MG_ARCH_ARM32
+static void test_wp81_code(void)
+{
+    typedef void *(*mmap_fn)(void *, size_t, int, int, int, goff);
+    typedef int (*mprotect_fn)(void *, size_t, int);
+    typedef int (*munmap_fn)(void *, size_t);
+    mmap_fn mmap_ = (mmap_fn)mg_bionic_find("mmap");
+    mprotect_fn mprotect_ = (mprotect_fn)mg_bionic_find("mprotect");
+    munmap_fn munmap_ = (munmap_fn)mg_bionic_find("munmap");
+    enum { NONE = 0, RW = 3, RX = 5, PRIVATE = 2, ANONYMOUS = 32 };
+    say("WP81: only live guest mappings qualify for the executable page check");
+    CHECK(mmap_ && mprotect_ && munmap_);
+    if (!mmap_ || !mprotect_ || !munmap_) return;
+    CHECK(!mg_mmap_live_page(&mmap_));
+    u8 *p = (u8 *)mmap_(NULL, 3 * MG_PAGE, RW, PRIVATE | ANONYMOUS, -1, 0);
+    CHECK(p && p != (u8 *)(mg_addr)-1);
+    if (!p || p == (u8 *)(mg_addr)-1) return;
+    /* RedReader .25, guest PC 747a9a08. Also exercise the last word of an RX page. */
+    mg_wr32(p + 0xa08, 0xe739f213);
+    mg_wr32(p + 0xa0c, 0xe0653299);
+    mg_wr32(p + MG_PAGE - 4, 0xe739f213);
+    mg_wr32(p + 0x6b0, 0xe79ac00c);
+    mg_wr32(p + 0x6b4, 0xe12fff3c);
+    CHECK(mprotect_(p, MG_PAGE, RX) == 0);
+    CHECK(mg_mmap_live_page(p + 0x6b0));
+    CHECK(mprotect_(p + MG_PAGE, MG_PAGE, NONE) == 0);
+    CHECK(!mg_mmap_live_page(p + MG_PAGE));
+    {
+        mg_addr regs[16] = {0, 0, 12, 0xa10, 12, 0x75adeb11, 0, 0, 0x1420, 11};
+        u32 flags = 0x20000010;
+        const u8 *last = p + MG_PAGE - 4, *pair = p + 0xa08;
+        CHECK(wp_context_div(mg_rd32(last), last, 4, (mg_addr)last, regs, &flags) == (mg_addr)p + MG_PAGE);
+        CHECK(regs[9] == 214 && regs[5] == 0x75adeb11 && flags == 0x20000010);
+        regs[9] = 11;
+        CHECK(wp_context_div(mg_rd32(pair), pair, 8, (mg_addr)pair, regs, &flags) == (mg_addr)p + 0xa10);
+        CHECK(regs[9] == 214 && regs[5] == 8 && flags == 0x20000010);
+    }
+    CHECK(munmap_(p + MG_PAGE, MG_PAGE) == 0);
+    CHECK(!mg_mmap_live_page(p + MG_PAGE));
+    CHECK(mg_mmap_live_page(p + MG_PAGE - 4) && mg_mmap_live_page(p + 2 * MG_PAGE));
+    CHECK(munmap_(p, 3 * MG_PAGE) == 0);
+    CHECK(!mg_mmap_live_page(p + 0x6b0));
+}
+#endif
+
 static void test_mmap_commit(void)
 {
     typedef void *(*mmap_fn)(void *, size_t, int, int, int, goff);
@@ -4118,6 +4166,16 @@ static void test_trim_level(void)
     CHECK(back);
     CHECK_INT(mg_java_trim_level(false, 0, 0, (u64)1300 << 20, (u64)1536 << 20, &back), 5);
     CHECK_INT(mg_java_trim_level(true, 301, 131, (u64)1400 << 20, (u64)1536 << 20, &back), 10);
+#ifdef MG_WP81
+    CHECK_INT(mg_java_trim_level(false, 0, 0, 230, 390, &back), 0);
+    CHECK(back);
+    CHECK_INT(mg_java_trim_level(false, 0, 0, 250, 390, &back), 0);
+    CHECK(!back);
+    CHECK_INT(mg_java_trim_level(false, 0, 0, 266, 390, &back), 5);
+    CHECK_INT(mg_java_trim_level(false, 0, 0, 301, 390, &back), 10);
+    CHECK_INT(mg_java_trim_level(false, 0, 0, 332, 390, &back), 15);
+    CHECK_INT(mg_java_trim_level(true, 120, 60, 266, 390, &back), 15);
+#endif
     CHECK_INT(mg_java_trim_level(false, 0, 0, 0, 0, &back), 0);
     CHECK(back);
 }
@@ -4428,6 +4486,53 @@ static void test_mmap_shared_view(const char *scratch)
 out:
     free(data);
     free(path);
+}
+
+static void test_time_monotonic_and_clocks(void)
+{
+    typedef int (*clock_gettime_fn)(int, void *);
+    typedef int (*gettimeofday_fn)(void *, void *);
+    typedef long (*time_fn)(long *);
+    clock_gettime_fn clock_gettime_ = (clock_gettime_fn)mg_bionic_find("clock_gettime");
+    gettimeofday_fn gettimeofday_ = (gettimeofday_fn)mg_bionic_find("gettimeofday");
+    time_fn time_ = (time_fn)mg_bionic_find("time");
+    u64 t0, t1, prev, ticks0, ticks1, dt_ns, dt_ticks;
+    int i;
+    bool mono = true;
+    say("host/time: monotonic clock, mg_ticks_ns and bionic time calls are monotonic and consistent");
+    prev = mg_time_monotonic_ns();
+    for (i = 0; i < 50000; i++) {
+        u64 cur = mg_time_monotonic_ns();
+        if (cur < prev) { mono = false; break; }
+        prev = cur;
+    }
+    CHECK(mono);
+    ticks0 = mg_time_ticks();
+    t0 = mg_time_monotonic_ns();
+    mg_sleep_ns(20000000ull);
+    t1 = mg_time_monotonic_ns();
+    ticks1 = mg_time_ticks();
+    dt_ns = t1 - t0;
+    dt_ticks = mg_ticks_ns(ticks1 - ticks0);
+    CHECK(dt_ns >= 15000000ull && dt_ns < 500000000ull);
+    CHECK(dt_ticks >= 15000000ull && dt_ticks < 500000000ull);
+    CHECK((dt_ticks > dt_ns ? dt_ticks - dt_ns : dt_ns - dt_ticks) < 5000000ull);
+    CHECK(clock_gettime_ && gettimeofday_ && time_);
+    if (clock_gettime_ && gettimeofday_ && time_) {
+        g_timespec ts_m, ts_r;
+        struct { long tv_sec; long tv_usec; } tv;
+        u64 rt0 = mg_time_realtime_ns();
+        long s = time_(NULL);
+        CHECK(clock_gettime_(1 /* CLOCK_MONOTONIC */, &ts_m) == 0);
+        CHECK(clock_gettime_(0 /* CLOCK_REALTIME */, &ts_r) == 0);
+        CHECK(gettimeofday_(&tv, NULL) == 0);
+        CHECK(ts_m.tv_nsec >= 0 && ts_m.tv_nsec < 1000000000L);
+        CHECK(ts_r.tv_nsec >= 0 && ts_r.tv_nsec < 1000000000L);
+        CHECK(tv.tv_usec >= 0 && tv.tv_usec < 1000000L);
+        CHECK((u64)ts_r.tv_sec >= rt0 / 1000000000ull && (u64)ts_r.tv_sec <= rt0 / 1000000000ull + 2);
+        CHECK(tv.tv_sec >= ts_r.tv_sec - 1 && tv.tv_sec <= ts_r.tv_sec + 1);
+        CHECK(s >= ts_r.tv_sec - 1 && s <= ts_r.tv_sec + 1);
+    }
 }
 
 /*
@@ -7788,6 +7893,70 @@ static void key_freed(void *key)
     g_keys_freed++;
 }
 
+/*
+ * strlen and strcmp as the app's code has them (bionic/mg_libc_str.c: sixteen bytes at a time on 32-bit ARM): at every
+ * alignment, of lengths up to and past four times sixteen, with bytes above 127, and at the very end of a page whose next
+ * may not be read.
+ */
+static void test_guest_strings(void)
+{
+    typedef size_t (*len_fn)(const char *);
+    typedef int (*cmp_fn)(const char *, const char *);
+    len_fn len_ = (len_fn)mg_bionic_find("strlen");
+    cmp_fn cmp_ = (cmp_fn)mg_bionic_find("strcmp");
+    enum { PAGE = MG_PAGE, MOST = 70 };
+    u8 *pages, *a, *b;
+    int off, n, k, wrong = 0;
+    say("strings: strlen and strcmp at every alignment, to a page's end");
+    CHECK(len_ && cmp_);
+    pages = (u8 *)mg_mem_reserve(16 * PAGE);
+    CHECK(pages != NULL);
+    if (!len_ || !cmp_ || !pages) return;
+    /* Two pages to use, each with one after it that may not be read. */
+    CHECK(mg_mem_commit(pages, PAGE, MG_PROT_RW) && mg_mem_commit(pages + 8 * PAGE, PAGE, MG_PROT_RW));
+    a = pages;
+    b = pages + 8 * PAGE;
+    memset(a, 'x', PAGE);
+    memset(b, 'x', PAGE);
+    /* In the middle of a page, at each alignment; and ending with the page. */
+    for (off = 0; off < 33; off++) {
+        for (n = 0; n <= MOST; n++) {
+            char *s = (char *)a + 512 + off, *t = (char *)b + 512 + (off * 7) % 32, *e = (char *)a + PAGE - 1 - n, *g = (char *)b + PAGE - 1 - n;
+            for (k = 0; k < n; k++) s[k] = t[k] = (char)(1 + (k * 37 + off) % 255);
+            s[n] = t[n] = 0;
+            if (len_(s) != (size_t)n || cmp_(s, t) != 0) wrong++;
+            /* A byte of one other than the other's: the first such says which is the greater, as unsigned. */
+            for (k = 0; k < n; k += 1 + n / 9) {
+                const char was = t[k];
+                t[k] = (char)(was ^ 0x80);
+                if (!t[k]) t[k] = 1;
+                if (t[k] != was && ((cmp_(s, t) < 0) != ((u8)s[k] < (u8)t[k]) || (cmp_(t, s) < 0) != ((u8)t[k] < (u8)s[k]) || !cmp_(s, t))) wrong++;
+                t[k] = was;
+            }
+            /* One the beginning of the other. */
+            if (n) {
+                t[n - 1] = 0;
+                if (cmp_(s, t) <= 0 || cmp_(t, s) >= 0) wrong++;
+                t[n - 1] = s[n - 1];
+            }
+            memset(s, 'x', (size_t)n + 1);
+            memset(t, 'x', (size_t)n + 1);
+            /* The last byte of the page its end: nothing of the next page read. */
+            for (k = 0; k < n; k++) e[k] = g[k] = (char)('a' + k % 26);
+            e[n] = g[n] = 0;
+            if (len_(e) != (size_t)n || cmp_(e, g) != 0 || cmp_(g, e) != 0) wrong++;
+            memcpy(s, e, (size_t)n + 1);
+            if (cmp_(s, g) != 0 || cmp_(g, s) != 0) wrong++;
+            memset(s, 'x', (size_t)n + 1);
+            memset(e, 'x', (size_t)n + 1);
+            memset(g, 'x', (size_t)n + 1);
+        }
+    }
+    say("  33 alignments of 0 to %d bytes: %d wrong", (int)MOST, wrong);
+    CHECK(wrong == 0);
+    mg_mem_release(pages, 16 * PAGE);
+}
+
 static void test_libc_odds(void)
 {
     const u32 *size = (const u32 *)mg_bionic_find("__page_size"), *shift = (const u32 *)mg_bionic_find("__page_shift");
@@ -7939,7 +8108,12 @@ static void test_libc_odds(void)
         getenv_fn env = (getenv_fn)mg_bionic_find("getenv");
         const char *storage = env ? env("ANDROID_STORAGE") : NULL, *assets = env ? env("ANDROID_ASSETS") : NULL, *data = env ? env("ANDROID_DATA") : NULL;
         CHECK(storage && !strcmp(storage, "/storage") && assets && !strcmp(assets, "/system/app") && data && !strcmp(data, "/data"));
-        CHECK(env && env("ASEC_MOUNTPOINT") && env("ANDROID_BOOTLOGO") && env("ANDROID_ROOT") && env("EXTERNAL_STORAGE") && !env("BOOTCLASSPATH"));
+        CHECK(env && env("ASEC_MOUNTPOINT") && env("ANDROID_BOOTLOGO") && env("ANDROID_ROOT") && env("EXTERNAL_STORAGE"));
+#ifdef MG_WP81
+        CHECK(env && env("BOOTCLASSPATH") && strstr(env("BOOTCLASSPATH"), "/system/framework/core-oj.jar"));
+#else
+        CHECK(env && !env("BOOTCLASSPATH"));
+#endif
     }
     /* bionic's exec family, all of it there and failing with ENOSYS, no program being started here: WhatsApp's libessential.so
        imports execle, which was not provided (0.1.0.734). */
@@ -8620,6 +8794,139 @@ static void test_threads_by_name(void)
     setname(self(), "");
 }
 
+#if defined(_WIN32)
+/* (Declared by hand: this file has no windows.h.) */
+__declspec(dllimport) void *__stdcall GetCurrentProcess(void);
+__declspec(dllimport) void *__stdcall GetCurrentThread(void);
+__declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
+__declspec(dllimport) void *__stdcall OpenThread(unsigned long access, int inherit, unsigned long id);
+__declspec(dllimport) int __stdcall CloseHandle(void *handle);
+__declspec(dllimport) unsigned long __stdcall SuspendThread(void *thread);
+__declspec(dllimport) unsigned long __stdcall ResumeThread(void *thread);
+__declspec(dllimport) void *__stdcall GetModuleHandleW(const unsigned short *name);
+__declspec(dllimport) void *__stdcall GetProcAddress(void *module, const char *name);
+__declspec(dllimport) int __stdcall GetThreadPriority(void *thread);
+__declspec(dllimport) int __stdcall SetThreadPriority(void *thread, int level);
+__declspec(dllimport) int __stdcall ReadProcessMemory(void *process, const void *from, void *to, size_t n, size_t *got);
+
+/*
+ * A detached thread that has ended before pthread_create comes back to its maker: the thread's record went with it, and the
+ * maker writes nothing there any more (it put the host's handle there, by then into another block's memory or into a page
+ * given back: one of fourteen starts of Instagram Lite on an HP Elite x3). Each thread's work is sem_post itself. A third
+ * thread wakes by it, holds the maker where it is, inside pthread_create, until the new one has ended, and notes what the
+ * record's memory holds then (its address is the thread's id, given before the thread runs); the maker finds the same there
+ * as pthread_create comes back. All on one processor, the maker at the lowest level, or it would mostly be back before the
+ * third thread has its turn: such rounds do not count, and enough others are wanted. (The two functions of the process's
+ * processors are looked for as it runs: an app's import library, the self-check's, has them not.)
+ */
+enum { QUICK_MOST = 400, QUICK_WANTED = 40, QUICK_HEAP = 64 /* bytes at a freed block's start, the heap's own */ };
+typedef struct quick_watch {
+    int (*wait)(void *);
+    void *sem;
+    void *maker;                          /* its thread, to hold */
+    void *volatile id;                    /* of the thread just made */
+    volatile int inside;                  /* the round whose pthread_create the maker is in, 0 outside */
+    volatile int seen;                    /* the round whose record `was` holds */
+    volatile int over;
+    u8 was[sizeof(mg_gthread)];
+} quick_watch;
+
+/* (Memory that may be the heap's again, or no one's: read as another process's is.) */
+static bool quick_record(const void *id, u8 *out)
+{
+    size_t got = 0;
+    return id && ReadProcessMemory(GetCurrentProcess(), id, out, sizeof(mg_gthread), &got) && got == sizeof(mg_gthread);
+}
+
+static MG_HOSTCB void quick_watch_main(void *p)
+{
+    quick_watch *q = (quick_watch *)p;
+    int i;
+    SetThreadPriority(GetCurrentThread(), 2);                         /* (above the threads made) */
+    for (;;) {
+        q->wait(q->sem);
+        if (q->over) return;
+        SuspendThread(q->maker);
+        /* (`detached` is 2 from where a thread lets go of its record, just before it is freed: thread_finish.) */
+        for (i = 0; q->inside && i < 50; i++) {
+            const bool gone = quick_record(q->id, q->was) && ((const mg_gthread *)(const void *)q->was)->detached == 2;
+            mg_sleep_ns(1000000);
+            if (!gone) continue;
+            if (quick_record(q->id, q->was)) q->seen = q->inside;
+            break;
+        }
+        ResumeThread(q->maker);
+    }
+}
+
+static void test_thread_record(void)
+{
+    int (*init)(void *, int, unsigned) = (int (*)(void *, int, unsigned))mg_bionic_find("sem_init");
+    int (*post)(void *) = (int (*)(void *))mg_bionic_find("sem_post");
+    int (*attr_init)(void *) = (int (*)(void *))mg_bionic_find("pthread_attr_init");
+    int (*attr_detached)(void *, int) = (int (*)(void *, int))mg_bionic_find("pthread_attr_setdetachstate");
+    int (*create)(void **, const void *, mg_addr, void *) = (int (*)(void **, const void *, mg_addr, void *))mg_bionic_find("pthread_create");
+    static quick_watch q;
+    static u8 now[sizeof(mg_gthread)];
+    static u64 sem[8], attr[16];
+    void *kernel = GetModuleHandleW(L"kernel32.dll");
+    int (__stdcall *get_processors)(void *, size_t *, size_t *) = NULL;
+    int (__stdcall *set_processors)(void *, size_t) = NULL;
+    size_t process = 0, system = 0, k, at = 0;
+    const int level = GetThreadPriority(GetCurrentThread());
+    int i, made = 0, looked = 0, changed = 0;
+    mg_thread *watch;
+    if (kernel) {
+        get_processors = (int (__stdcall *)(void *, size_t *, size_t *))GetProcAddress(kernel, "GetProcessAffinityMask");
+        set_processors = (int (__stdcall *)(void *, size_t))GetProcAddress(kernel, "SetProcessAffinityMask");
+    }
+    if (!get_processors || !set_processors) {
+        say("threads that end before their maker goes on: not looked at, nothing keeps the process on one processor here");
+        return;
+    }
+    memset(&q, 0, sizeof(q));
+    q.wait = (int (*)(void *))mg_bionic_find("sem_wait");
+    q.sem = sem;
+    CHECK(init && post && attr_init && attr_detached && create && q.wait);
+    if (!init || !post || !attr_init || !attr_detached || !create || !q.wait) return;
+    init(sem, 0, 0);
+    attr_init(attr);
+    attr_detached(attr, 1);
+    q.maker = OpenThread(2u /* THREAD_SUSPEND_RESUME */, 0, GetCurrentThreadId());
+    CHECK(q.maker && get_processors(GetCurrentProcess(), &process, &system));
+    CHECK(set_processors(GetCurrentProcess(), process & (0 - process)));
+    watch = mg_thread_start(quick_watch_main, &q, 256u * 1024u, "quick-watch");
+    CHECK(watch != NULL);
+    SetThreadPriority(GetCurrentThread(), -2);                        /* (the lowest) */
+    for (i = 1; watch && i <= QUICK_MOST && looked < QUICK_WANTED; i++) {
+        q.id = NULL;
+        q.inside = i;
+        made += create((void **)&q.id, attr, mg_bionic_find("sem_post"), sem) == 0;
+        q.inside = 0;
+        if (q.seen != i || !quick_record(q.id, now)) continue;
+        looked++;
+        for (k = QUICK_HEAP; k < sizeof(mg_gthread) && now[k] == q.was[k]; k++) {}
+        if (k < sizeof(mg_gthread)) {
+            changed++;
+            at = k;
+        }
+    }
+    SetThreadPriority(GetCurrentThread(), level);
+    set_processors(GetCurrentProcess(), process);
+    q.over = 1;
+    post(sem);
+    if (watch) mg_thread_join(watch);
+    CloseHandle(q.maker);
+    say("threads that end before their maker goes on: %d made, the records of %d looked at once they had ended, %d changed after that (at byte "
+        "%u; the host's handle is at %u of a record's %u)", made, looked, changed, (unsigned)at, (unsigned)offsetof(mg_gthread, host),
+        (unsigned)sizeof(mg_gthread));
+    CHECK_INT(looked, QUICK_WANTED);
+    CHECK_INT(changed, 0);
+}
+#else
+static void test_thread_record(void) {}
+#endif
+
 static void test_malloc_threads(void)
 {
     malloc_fns fn;
@@ -9086,6 +9393,29 @@ static void test_codec_nv12_exact(void)
     CHECK_INT(bad, 0);
 }
 
+static void test_codec_rgb_rows(void)
+{
+    /* Two vectors plus a tail. Source and destination both have padding. */
+    u8 src[2*144], dst[2*152], expected[2*152];
+    megler_codec_picture p = {0};
+    p.data = src;
+    p.width = 35;
+    p.height = 2;
+    p.stride = 144;
+    for (int i = 0; i < (int)sizeof(src); ++i) src[i] = (u8)(i * 23);
+    for (int red = 0; red <= 2; red += 2) {
+        p.format = red ? MEGLER_CODEC_BGRA : MEGLER_CODEC_RGBA;
+        memset(dst, 0x55, sizeof(dst));
+        memset(expected, 0x55, sizeof(expected));
+        for (int y = 0; y < 2; ++y) for (int x = 0; x < p.width; ++x) {
+            const u8 *s = src + y * p.stride + 4*x;
+            u8 *d = expected + y * 152 + 4*x;
+            d[0] = s[2-red]; d[1] = s[1]; d[2] = s[red]; d[3] = 255;
+        }
+        CHECK(mg_mcodec_render(&p, dst, p.width, 2, 152) && !memcmp(dst, expected, sizeof(dst)));
+    }
+}
+
 /* NV12 to the bitmaps' colours: red in BT.601 and BT.709 at video range, and at full range; and RGBA as it is. */
 static void test_codec_colours(void)
 {
@@ -9146,6 +9476,7 @@ static void test_codecs(void)
     test_codec_pictures();
     test_codec_sound();
     test_codec_colours();
+    test_codec_rgb_rows();
     test_codec_nv12_exact();
     mg_java_media_set_host(NULL);
 }
@@ -9183,7 +9514,7 @@ static void test_compat_profiles(void)
     mg_java_media_set_host(&host);
     g_compat_hevc_gpu = false;
     CHECK(mg_mcodec_gpu_decodes(MEGLER_CODEC_H265) == 0 && mg_mcodec_gpu_decodes(MEGLER_CODEC_H264) == 1);
-    mg_java_compat_decide("com.zhiliaoapp.musically.go");
+    mg_java_compat_decide("com.zhiliaoapp.musically.go", 0);
     model[0] = 0;
     mg_java_compat_props_each(compat_prop, model);
     CHECK(mg_java_compat_sdk() == 31 && mg_java_compat_name() && !strcmp(mg_java_compat_name(), "TikTok Lite"));
@@ -9192,18 +9523,18 @@ static void test_compat_profiles(void)
         if (!strcmp(from, "x-tt-lite-enable-h265")) swapped = !strcmp(to, "x-tt-lite-enable-h26x") && strstr(why, "TikTok Lite") != NULL;
     CHECK(swapped);
     /* Another app, a phone that decodes H.265 there, one whose shell cannot say: nothing. */
-    mg_java_compat_decide("com.zhiliaoapp.musically");
+    mg_java_compat_decide("com.zhiliaoapp.musically", 0);
     CHECK(mg_java_compat_sdk() == 0 && !mg_java_compat_name());
     g_compat_hevc_gpu = true;
     CHECK(mg_mcodec_gpu_decodes(MEGLER_CODEC_H265) == 1);
-    mg_java_compat_decide("com.zhiliaoapp.musically.go");
+    mg_java_compat_decide("com.zhiliaoapp.musically.go", 0);
     model[0] = 0;
     mg_java_compat_props_each(compat_prop, model);
     CHECK(mg_java_compat_sdk() == 0 && !mg_java_compat_name() && !model[0]);
     host.limits = NULL;
     mg_java_media_set_host(&host);
     CHECK(mg_mcodec_gpu_decodes(MEGLER_CODEC_H265) == -1);
-    mg_java_compat_decide("com.zhiliaoapp.musically.go");
+    mg_java_compat_decide("com.zhiliaoapp.musically.go", 0);
     CHECK(mg_java_compat_sdk() == 0);
     /* The flag no-compat-profile keeps it off where it would be on. */
     host.limits = compat_limits;
@@ -9217,15 +9548,27 @@ static void test_compat_profiles(void)
         mg_path_mkdirs(flags);
         f = fopen(flag, "w");
         if (f) fclose(f);
-        mg_java_compat_decide("com.zhiliaoapp.musically.go");
+        mg_java_compat_decide("com.zhiliaoapp.musically.go", 0);
         CHECK(mg_java_compat_sdk() == 0 && !mg_java_compat_name());
         mg_path_remove(flag, NULL);
-        mg_java_compat_decide("com.zhiliaoapp.musically.go");
+        mg_java_compat_decide("com.zhiliaoapp.musically.go", 0);
         CHECK(mg_java_compat_sdk() == 31);
     } else {
         say("  (no data folder for the flag no-compat-profile: not tried)");
     }
-    mg_java_compat_decide(NULL);
+#ifdef MG_WP81
+    mg_java_compat_decide("org.draken.usagi", 21);
+    CHECK(mg_java_compat_sdk() == 28 && !strcmp(mg_java_compat_name(), "Usagi"));
+    mg_java_compat_decide("org.draken.usagi", 29);
+    CHECK(!mg_java_compat_sdk());
+    mg_java_compat_decide("org.draken.usagi.other", 21);
+    CHECK(!mg_java_compat_sdk());
+    mg_java_compat_decide("com.facebook.lite", 23);
+    CHECK(mg_java_compat_sdk() == 25);
+    mg_java_compat_decide("com.facebook.lite", 26);
+    CHECK(!mg_java_compat_sdk());
+#endif
+    mg_java_compat_decide(NULL, 0);
     CHECK(mg_java_compat_sdk() == 0);
     mg_java_media_set_host(NULL);
 }
@@ -10194,6 +10537,56 @@ static MG_HOSTCB void looper_waiter(void *arg)
     close_(b[0]);
     close_(b[1]);
 }
+
+#ifdef MG_WP81
+typedef struct looper_case { void *held; bool ok, early; } looper_case;
+static MG_HOSTCB void looper_cycle(void *arg)
+{
+    looper_case *c = (looper_case *)arg;
+    void *(*prepare)(int) = (void *(*)(int))mg_bionic_find("ALooper_prepare");
+    void *(*instance)(void) = (void *(*)(void))mg_bionic_find("AChoreographer_getInstance");
+    void (*acquire)(void *) = (void (*)(void *))mg_bionic_find("ALooper_acquire");
+    void *l = prepare(0);
+    c->ok = l && instance() != NULL;
+    if (c->early) {
+        acquire(l);
+        c->held = l;
+        mg_thread_exit();
+    }
+}
+
+/* fd_new chooses the lowest free number. A missing timer or wake close
+   would cause it to advance after every pair of worker threads. */
+static void test_looper_lifetime(void)
+{
+    void (*release)(void *) = (void (*)(void *))mg_bionic_find("ALooper_release");
+    void (*wake)(void *) = (void (*)(void *))mg_bionic_find("ALooper_wake");
+    int i, next = -1, fd = mg_fd_eventfd(0, 0);
+    CHECK(fd >= 3);
+    if (fd < 0) return;
+    mg_fd_close(fd);
+    for (i = 0; i < 64; i++) {
+        looper_case c = { NULL, false, (i & 1) != 0 };
+        mg_thread *t = mg_thread_start(looper_cycle, &c, 256 * 1024, "looper-cycle");
+        CHECK(t != NULL);
+        if (!t) return;
+        mg_thread_join(t);
+        CHECK(c.ok);
+        if (c.held) {
+            next = mg_fd_eventfd(0, 0);
+            CHECK(next > fd);
+            if (next >= 0) mg_fd_close(next);
+            wake(c.held);
+            release(c.held);
+        }
+        next = mg_fd_eventfd(0, 0);
+        CHECK_INT(next, fd);
+        if (next >= 0) mg_fd_close(next);
+        if (next != fd) break;
+    }
+    say("  %d looper and choreographer lifetimes, next descriptor %d, expected %d", i, next, fd);
+}
+#endif
 
 static void test_looper_wake(void)
 {
@@ -15875,11 +16268,16 @@ int mg_tests_run(const char *libdir, const char *scratch, mg_test_sink sink, voi
     GROUP("camera_ndk", test_camera_ndk());
     GROUP("battery", test_battery());
     GROUP("network", test_network());
+#if defined(MG_WP81) && MG_ARCH_ARM32
+    GROUP("wp81_code", test_wp81_code());
+#endif
     GROUP("libc_odds", test_libc_odds());
+    GROUP("guest_strings", test_guest_strings());
     GROUP("malloc_threads", test_malloc_threads());
     GROUP("malloc_made", test_malloc_made());
     GROUP("malloc_map_from", test_malloc_map_from());
     GROUP("threads_by_name", test_threads_by_name());
+    GROUP("thread_record", test_thread_record());
     GROUP("appx_manifest", test_appx_manifest());
     GROUP("appx_pri", test_appx_pri());
     GROUP("arsc", test_arsc(libdir));
@@ -15898,6 +16296,7 @@ int mg_tests_run(const char *libdir, const char *scratch, mg_test_sink sink, voi
     GROUP("mmap_file", test_mmap_file(scratch));
     GROUP("mmap_cow", test_mmap_cow(scratch));
     GROUP("mmap_shared_view", test_mmap_shared_view(scratch));
+    GROUP("time_clocks", test_time_monotonic_and_clocks());
     GROUP("mmap_zero_lazy", test_mmap_zero_lazy(scratch));
     GROUP("aot_census", test_aot_census());
     GROUP("aot_plan", test_aot_plan());
@@ -15930,6 +16329,9 @@ int mg_tests_run(const char *libdir, const char *scratch, mg_test_sink sink, voi
     GROUP("alloc_fit", test_alloc_fit());
     GROUP("input", test_input());
     GROUP("looper_wake", test_looper_wake());
+#ifdef MG_WP81
+    GROUP("looper_lifetime", test_looper_lifetime());
+#endif
     GROUP("choreographer", test_choreographer());
     GROUP("thermal", test_thermal());
     GROUP("audio_callback_stack", test_audio_callback_stack());

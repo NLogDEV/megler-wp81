@@ -14,9 +14,23 @@ static char g_local_name[16] = "LOC";
 
 /* ------------------------------------------------------------- the clocks */
 
+/* Exact unsigned division by 1,000,000,000 (2^9 * 5^9) without 64-bit software division on 32-bit ARM.
+   Proof: floor(n / 10^9) = floor((n >> 9) / 1953125); M = ceil(2^84 / 1953125) = 0x89705f4136b4a598, and
+   (M * 1953125 - 2^84) * (2^55 - 1) < 2^21 * 2^55 = 2^76 << 2^84, so exact for every u64 in [0, 2^64 - 1]. */
+static u64 div_1e9(u64 n)
+{
+    const u64 a = n >> 9;
+    const u64 a0 = (u32)a, a1 = a >> 32;
+    const u64 m0 = 0x36b4a598ull, m1 = 0x89705f41ull;
+    const u64 p00 = a0 * m0, p01 = a0 * m1, p10 = a1 * m0, p11 = a1 * m1;
+    const u64 mid = (p00 >> 32) + (u32)p01 + (u32)p10;
+    const u64 hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    return hi >> 20;
+}
+
 static gtime g_time(gtime *out)
 {
-    gtime t = (gtime)(mg_time_realtime_ns() / 1000000000ull);
+    gtime t = (gtime)div_1e9(mg_time_realtime_ns());
     if (out) *out = t;
     return t;
 }
@@ -26,8 +40,9 @@ static int g_gettimeofday(g_timeval *tv, void *tz)
     u64 now = mg_time_realtime_ns();
     (void)tz;
     if (tv) {
-        tv->tv_sec = (gtime)(now / 1000000000ull);
-        tv->tv_usec = (glong)(now % 1000000000ull / 1000);
+        const u64 sec = div_1e9(now);
+        tv->tv_sec = (gtime)sec;
+        tv->tv_usec = (glong)((u32)(now - sec * 1000000000ull) / 1000u);
     }
     return 0;
 }
@@ -72,8 +87,11 @@ static int g_clock_gettime(int clock, g_timespec *ts)
         }
         break;
     }
-    ts->tv_sec = (gtime)(now / 1000000000ull);
-    ts->tv_nsec = (glong)(now % 1000000000ull);
+    {
+        const u64 sec = div_1e9(now);
+        ts->tv_sec = (gtime)sec;
+        ts->tv_nsec = (glong)(now - sec * 1000000000ull);
+    }
     return 0;
 }
 

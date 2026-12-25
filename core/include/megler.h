@@ -505,6 +505,10 @@ typedef struct megler_media_host {
     int (MEGLER_CB *read_audio)(void *user, void *media, int16_t *samples, int max_frames, int64_t *time_us);
     bool (MEGLER_CB *seek)(void *user, void *media, int64_t time_us);
     void (MEGLER_CB *close)(void *user, void *media);
+#ifdef MG_WP81
+    /* Optional direct MediaPlayer output. NDK clients still request RGBA. */
+    int (MEGLER_CB *read_video_bgra)(void *user, void *media, uint8_t *bgra, int stride, int64_t *time_us);
+#endif
 } megler_media_host;
 
 /*
@@ -1619,6 +1623,11 @@ typedef struct megler_gfx_host {
      * that shell, and a plain colour's colour filter of one of them is done by the core either way.
      */
     int blend_max;
+#ifdef MG_WP81
+    /* Source rectangle in original pixels, output in premultiplied BGRA. */
+    bool (MEGLER_CB *image_region)(void *user, const void *data, size_t size, void *pixels, int width, int height,
+                                   int stride, int x, int y, int w, int h);
+#endif
 } megler_gfx_host;
 
 /*
@@ -2563,6 +2572,10 @@ typedef struct megler_run_config {
     /* The app has ended: by its own exit (status), by a crash (reason names it), or by megler_stop. Called once, from any thread. */
     void (MEGLER_CB *on_exit)(void *user, int status, const char *reason);
     void *user;
+#ifdef MG_WP81
+    /* One launch only. Keep app data and existing code caches intact. */
+    bool wp81_safe_start;
+#endif
 } megler_run_config;
 
 /*

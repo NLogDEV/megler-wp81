@@ -68,6 +68,10 @@ bool mg_flag(const char *name)
     char path[700];
     mg_stat st;
     bool on;
+#ifdef MG_WP81
+    if (mg_run_config()->wp81_safe_start &&
+        (!strcmp(name,"no-jit") || !strcmp(name,"no-jit-cache") || !strcmp(name,"no-render-thread"))) return true;
+#endif
     if (!g_data_dir[0]) return false;
     snprintf(path, sizeof(path), "%s/flags", g_data_dir);
     mg_lock_acquire(&g_flags_lock);

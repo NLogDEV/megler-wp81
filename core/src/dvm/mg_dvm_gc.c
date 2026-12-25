@@ -295,6 +295,10 @@ static volatile i32 g_hurry, g_hurry_asked;
 static bool memory_pressed(void)
 {
     const u64 available = mg_mem_available();
+#ifdef MG_WP81
+    const u64 cap = mg_mem_limit();
+    if (cap && cap <= (512ull << 20) && mg_mem_usage() > cap * 2 / 3) return true;
+#endif
     if (available) return available < PRESSED_BELOW;
     {
         const u64 limit = mg_mem_limit(), used = mg_mem_usage();
@@ -1685,6 +1689,17 @@ static bool g_enabled, g_poison;
  */
 #define MIN_BUDGET (8u << 20)
 static volatile i32 g_since, g_native_since;
+#ifdef MG_WP81
+/* Net pixel growth since marking started. Recycled tiles no longer need
+ * finalization, and must not use up the Java allocation budget. A display
+ * list may still own them, so use the renderer's actual retained bytes.
+ * Separate snapshots avoid racing a concurrent sweep's native0 subtraction. */
+static volatile i32 g_pixels, g_pixels_base;
+void mg_dvm_gc_pixels(u64 live)
+{
+    mg_atomic_xchg(&g_pixels, live > 0x7FFFFFFFu ? 0x7FFFFFFF : (i32)live);
+}
+#endif
 static u64 g_budget = MIN_BUDGET, g_min_budget = MIN_BUDGET;
 /* What lived through the last collection as it traced it (the base of the budget, budget_after); 0 before the first. */
 static u64 g_live;
@@ -1768,7 +1783,15 @@ void mg_dvm_gc_native(i64 bytes)
     if (bytes > 0) count(&g_native_since, (u64)bytes);
 }
 
-static u64 made_since(void) { return (u64)(u32)g_since + (u64)(u32)g_native_since; }
+static u64 made_since(void)
+{
+    u64 made = (u64)(u32)g_since + (u64)(u32)g_native_since;
+#ifdef MG_WP81
+    const i32 growth = g_pixels - g_pixels_base;
+    if (growth > 0) made += (u32)growth;
+#endif
+    return made;
+}
 static bool due(void) { return made_since() >= g_budget; }
 
 void mg_dvm_gc_set_address_probe(u64 (*free_bytes)(void))
@@ -1821,6 +1844,22 @@ static u64 budget_after(u64 live)
         u64 addresses = g_addresses_free > ADDR_KEEP ? (g_addresses_free - ADDR_KEEP) / 4 : 0;
         if (addresses < room) room = addresses;
     }
+#ifdef MG_WP81
+    /* Free system RAM can be plentiful even at the Phone app limit.
+       Leave 32 MiB for native/graphics growth during a collection. */
+    const u64 cap = mg_mem_limit();
+    if (cap && cap <= (512ull << 20)) {
+        const u64 used = mg_mem_usage(), reserve = 32ull << 20;
+        const u64 headroom = used < cap ? cap - used : 0;
+        const u64 share = headroom > reserve ? (headroom - reserve) / 3 : 0;
+        if (share < room) room = share;
+        /* Give allocation bursts an extra 4 MiB only with ample room for
+           both the app and the system. Keep explicit test budgets intact. */
+        if (g_min_budget == MIN_BUDGET && budget < (12ull << 20) &&
+            headroom >= (128ull << 20) && room >= (24ull << 20))
+            budget = 12ull << 20;
+    }
+#endif
     if (budget > room) budget = room > g_min_budget ? room : g_min_budget;
     return budget;
 }
@@ -2076,6 +2115,9 @@ static bool collect(const char *reason, bool sweep, mg_dvm_gc_result *out)
         out->arenas_released = budget_set(out->live_bytes);
         mg_atomic_xchg(&g_since, 0);
         mg_atomic_xchg(&g_native_since, 0);
+#ifdef MG_WP81
+        mg_atomic_xchg(&g_pixels_base, g_pixels);
+#endif
         /* What the large objects are, when they are many (at most once in 30 s): Play Store's took 156 MB. */
         if (t3 - g_large_said_ns > 30000000000ull && mg_dvm_heap_large_report(large, sizeof(large), 6)) g_large_said_ns = t3;
         classes_report(classes, sizeof(classes), t3, out->live_bytes);
@@ -3014,6 +3056,9 @@ static void collect_alongside(void)
     /* (tw the write watch started again, tm the marks cleared, tp the written pages' objects followed, td what they reach, tq the references.) */
     u64 t0, tl, t1, t2, t3, t4, t5, t7, tw, tm = 0, tp = 0, td = 0, tq = 0, frozen0, frozen2 = 0, frozen4 = 0, frozen7 = 0;
     u64 faults0, faults1 = 0, faults2 = 0, faults3 = 0;   /* the process's page faults at each stop's start and end */
+#ifdef MG_WP81
+    i32 pixels0 = 0;
+#endif
     u32 objects, written = 0, released = 0, since0 = 0, native0 = 0, followed = 0, precleaned = 0, passes = 0, ahead = 0;
     u64 held = 0, black = 0, traced = 0, tr = 0, tc = 0;
     const bool later = roots_later(), preclean = preclean_on(), decide_ahead = ahead_on();
@@ -3075,6 +3120,9 @@ static void collect_alongside(void)
         /* (What was made before it: what was made while it marks is the difference at its end.) */
         since0 = (u32)g_since;
         native0 = (u32)g_native_since;
+#ifdef MG_WP81
+        pixels0 = g_pixels;
+#endif
         roots_pushed(&first, !later, !later);
         if (later && !stop_lost()) {
             g_held_slots = mg_dvm_interned_hold();
@@ -3211,6 +3259,9 @@ static void collect_alongside(void)
         released = budget_set(traced);
         mg_atomic_add(&g_since, -(i32)since0);
         mg_atomic_add(&g_native_since, -(i32)native0);
+#ifdef MG_WP81
+        mg_atomic_xchg(&g_pixels_base, pixels0);
+#endif
         if (t8 - g_large_said_ns > 30000000000ull && mg_dvm_heap_large_report(large, sizeof(large), 6)) g_large_said_ns = t8;
         classes_report(classes, sizeof(classes), t8, traced);
     }

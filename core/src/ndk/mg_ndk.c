@@ -7,6 +7,7 @@
 #include "../bionic/mg_fd.h"
 #include "../jni/mg_jni.h"
 #include "../mg_core.h"
+#include "../drivers/mg_java.h"
 #include "../run/mg_run.h"
 #include "../zip/mg_zip.h"
 
@@ -228,7 +229,21 @@ static mg_looper *g_looper_for_thread(void) { return t_looper || !t_java_looper 
 void mg_looper_java_thread(void) { t_java_looper = true; }
 
 static void g_looper_acquire(mg_looper *l) { if (l) mg_atomic_add(&l->refs, 1); }
-static void g_looper_release(mg_looper *l) { if (l) mg_atomic_add(&l->refs, -1); }
+static void g_looper_release(mg_looper *l)
+{
+    if (!l || mg_atomic_add(&l->refs, -1) != 0) return;
+#ifdef MG_WP81
+    /* Only wake_fd belongs to the looper. The app owns the watched descriptors. */
+    if (l->wake_fd >= 0) mg_fd_close(l->wake_fd);
+    free(l->fds);
+    free(l);
+#endif
+}
+
+#ifdef MG_WP81
+void mg_looper_retain(void *l) { g_looper_acquire(l); }
+void mg_looper_release(void *l) { g_looper_release(l); }
+#endif
 
 /*
  * The looper's thread made to look at its descriptors again: one was added or removed, from whichever thread. Android's
@@ -424,6 +439,26 @@ typedef struct mg_choreographer {
 } mg_choreographer;
 
 static MG_THREAD_LOCAL mg_choreographer *t_choreographer;
+
+#ifdef MG_WP81
+/* Run on the owner after the last poll. Other threads can still hold an
+   acquired ALooper. No timer callback may refer to the departing thread. */
+void mg_looper_thread_end(void)
+{
+    mg_choreographer *c = t_choreographer;
+    mg_looper *l = t_looper;
+    t_choreographer = NULL;
+    t_looper = NULL;
+    t_java_looper = false;
+    if (c) {
+        g_looper_remove_fd(c->looper, c->timer);
+        mg_fd_close(c->timer);
+        free(c->frames);
+        free(c);
+    }
+    g_looper_release(l);
+}
+#endif
 
 /* The timer set for the first callback due, or disarmed. Called with the lock held. */
 static void choreo_arm(mg_choreographer *c)
@@ -1112,6 +1147,7 @@ static void g_cfg_set_str(g_config *c, const char *v) { (void)c; (void)v; }
 static int g_cfg_orientation(const g_config *c) { return c->width >= c->height ? 2 : 1; }   /* LAND, PORT */
 static int g_cfg_touchscreen(const g_config *c) { (void)c; return 3; }                      /* FINGER */
 static int g_cfg_density(const g_config *c) { return c->density; }
+static int g_cfg_night(const g_config *c) { (void)c; return mg_java_night() ? 2 : 1; }
 static int g_cfg_one(const g_config *c) { (void)c; return 1; }                              /* NOKEYS, NONAV, *_NO, UI_MODE_TYPE_NORMAL */
 static int g_cfg_sdk(const g_config *c) { (void)c; return mg_sdk_level(); }
 static int g_cfg_screen_size(const g_config *c) { (void)c; return 2; }                      /* NORMAL */
@@ -2029,7 +2065,7 @@ const mg_sym mg_tab_ndk[] = {
     N("AConfiguration_getDensity", g_cfg_density), N("AConfiguration_getKeyboard", g_cfg_one), N("AConfiguration_getNavigation", g_cfg_one),
     N("AConfiguration_getKeysHidden", g_cfg_one), N("AConfiguration_getNavHidden", g_cfg_one), N("AConfiguration_getSdkVersion", g_cfg_sdk),
     N("AConfiguration_getScreenSize", g_cfg_screen_size), N("AConfiguration_getScreenLong", g_cfg_screen_long),
-    N("AConfiguration_getUiModeType", g_cfg_one), N("AConfiguration_getUiModeNight", g_cfg_one),
+    N("AConfiguration_getUiModeType", g_cfg_one), N("AConfiguration_getUiModeNight", g_cfg_night),
     N("AConfiguration_getScreenWidthDp", g_cfg_width_dp), N("AConfiguration_getScreenHeightDp", g_cfg_height_dp),
     N("AConfiguration_getSmallestScreenWidthDp", g_cfg_smallest_dp), N("AConfiguration_getLayoutDirection", g_cfg_zero),
     N("AConfiguration_setOrientation", g_cfg_set), N("AConfiguration_setDensity", g_cfg_set), N("AConfiguration_setSdkVersion", g_cfg_set),

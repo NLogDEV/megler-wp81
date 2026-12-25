@@ -57,6 +57,7 @@ void mg_java_keyboard_height(int pixels);
 /* How much of each edge of the surface the phone's bars cover (megler.h, megler_set_insets). Kept for the next app when none runs. */
 void mg_java_set_insets(int left, int top, int right, int bottom);
 /* The phone's accent colour and night (megler.h, megler_set_theme), for the next app to read as it starts. */
+bool mg_java_night(void);
 void mg_java_set_theme(uint32_t accent_argb, bool night);
 /*
  * Memory running short, told to the app as Android tells it (mg_java.c, memory_look): the onTrimMemory level for the
@@ -110,7 +111,7 @@ int mg_mcodec_gpu_decodes(int kind);
  * with the flag no-compat-profile. Then the name of the one applied (NULL: none), its API level (0: none) and its system
  * properties, the user's props.txt to go over them.
  */
-void mg_java_compat_decide(const char *package);
+void mg_java_compat_decide(const char *package, int min_sdk);
 const char *mg_java_compat_name(void);
 int mg_java_compat_sdk(void);
 void mg_java_compat_props_each(void (*fn)(const char *name, const char *value, void *user), void *user);

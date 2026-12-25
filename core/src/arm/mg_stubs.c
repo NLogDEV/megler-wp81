@@ -80,6 +80,289 @@ static bool svc_entry_teb_checked(void)
 }
 #endif
 
+#ifdef MG_WP81
+#include "mg_wp81_cache.h"
+#include "mg_wp81_context.h"
+
+/* Reserve address space, commit only on demand. No waiting on another
+   faulting thread. Publish a page only after RX protection and flush. */
+static u8 *retry_pages;
+/* A sparse index bounds probing even when the committed page budget
+   has been spent. Only touched pages consume physical memory. */
+#define RETRY_LIMIT 2048
+static volatile i32 retry_pc[4096], retry_used;
+_Static_assert(sizeof(wp_retry_page)<=MG_PAGE && MG_PAGE%WP_SPAN==0,"retry page layout");
+
+/* Six unused pairs of pages in the original 64 KiB allocation. Each
+   immutable Thumb slot reads two aligned PC values from a separate RW
+   page. One CAS publishes the pair, including for concurrent callers. */
+#define RETURN_CODE 57344
+#define ROOT_FIRST (2*MG_PAGE)
+#define ROOT_SLOTS ((RETURN_CODE-ROOT_FIRST)/32)
+_Static_assert(MG_PAGE==4096 && sizeof(mg_stubs_blob)<=ROOT_FIRST,"root stub layout");
+
+/* Prebuild two banks of immutable Thumb code, 64 KiB each including
+   destinations. They are independent of the general translation cache.
+   A published destination never changes, even if V8 recycles the PC. */
+#define BANK_BYTES (16*MG_PAGE)
+static u8 *branch_bank, *frame_bank;
+
+static u8 *make_bank(bool frames)
+{
+    u8 *bank = (u8 *)mg_mem_alloc(BANK_BYTES);
+    if (!bank) return NULL;
+    for (size_t i=0; i<BANK_BYTES; i+=2*MG_PAGE) {
+        u8 *code=bank+i;
+        memset(code+MG_PAGE,0,MG_PAGE);
+        for (size_t j=0; j<MG_PAGE; j+=frames?16:4) {
+            if (frames) wp_frame_stub(code+j);
+            else mg_wr32(code+j,0xfffcf8df);
+        }
+        if (!mg_mem_protect(code,MG_PAGE,MG_PROT_RX)) {
+            mg_mem_release(bank,BANK_BYTES);
+            return NULL;
+        }
+        mg_icache_flush(code,MG_PAGE);
+    }
+    return bank;
+}
+
+static mg_addr bank_slot(u8 *bank,u32 pc,bool frame)
+{
+    if (!bank || !pc) return 0;
+    u32 stride=frame?16:4, slots=BANK_BYTES/(2*stride);
+    u32 hash=((pc>>2)*2654435761u)>>(frame?21:19);
+    for (u32 probe=0; probe<32; probe++) {
+        size_t offset=((hash+probe)&(slots-1))*stride;
+        u8 *code=bank+offset+(offset/MG_PAGE)*MG_PAGE;
+        volatile i32 *target=(volatile i32 *)(code+MG_PAGE+(frame?8:0));
+        u32 old=(u32)mg_atomic_cas(target,0,(i32)pc);
+        if (!old || old==pc) return (mg_addr)code|1u;
+    }
+    return 0;
+}
+
+static mg_addr root_slot(u64 destinations)
+{
+    u32 hash=(u32)(destinations^(destinations>>32))*2654435761u;
+    hash^=(u32)destinations>>2;
+    for (u32 probe=0;probe<ROOT_SLOTS;probe++) {
+        size_t offset=16*((hash+probe)%ROOT_SLOTS);
+        u8 *stub=g_code+ROOT_FIRST+offset+(offset/MG_PAGE)*MG_PAGE;
+        u64 old=(u64)mg_atomic_cas64((volatile i64 *)(stub+MG_PAGE+8),0,(i64)destinations);
+        if (!old || old==destinations) return (mg_addr)stub|1u;
+    }
+    return 0;
+}
+
+/* Never recycle a published shared page: another CPU may be executing it.
+   Overflow pages are reached only on exception return on their owning
+   thread. Each slot leaves for guest code, without a return address into
+   the slot. Only a fresh fault at a guest A32 PC may replace it. */
+#define PRIVATE_SPANS 8
+#define PRIVATE_BYTES ((PRIVATE_SPANS+2)*MG_PAGE)
+typedef struct wp_private_cache {
+    u8 *pages;
+    u32 base[PRIVATE_SPANS];
+    unsigned victim;
+    bool busy, return_ready;
+} wp_private_cache;
+static MG_THREAD_LOCAL wp_private_cache local_retry;
+
+void mg_wp81_retry_release(void)
+{
+    wp_private_cache *cache=&local_retry;
+    if (cache->pages) mg_mem_release(cache->pages,PRIVATE_BYTES);
+    memset(cache,0,sizeof(*cache));
+}
+
+static bool private_begin(wp_private_cache *cache)
+{
+    if (cache->busy) return false;
+    cache->busy=true;
+    if (!cache->pages) cache->pages=(u8 *)mg_mem_reserve(PRIVATE_BYTES);
+    if (cache->pages) return true;
+    cache->busy=false;
+    return false;
+}
+
+static mg_addr private_retry(const u8 *src,u32 pos,u32 base,size_t left,const char **error)
+{
+    wp_private_cache *cache=&local_retry;
+    const u8 *slot=NULL;
+    *error="no private retry space";
+    if (!private_begin(cache)) return 0;
+    unsigned i=cache->victim;
+    for (unsigned j=0;j<PRIVATE_SPANS;j++) {
+        if (cache->base[j]!=base) continue;
+        i=j;
+        const wp_retry_page *hit=(const wp_retry_page *)(cache->pages+i*MG_PAGE);
+        slot=wp_cached_slot(hit,src,pos,left);
+        if (slot) goto done;
+        /* A context-only operation needs no repeated code generation. */
+        if (!hit->valid[pos/4] && !wp_float_literal(mg_rd32(src)) &&
+            mg_rd32(src)==mg_rd32(hit->source+pos)) {
+            *error="unsupported instruction";
+            goto done;
+        }
+        break; /* Rebuild a changed JIT span in place. */
+    }
+    wp_retry_page *page=(wp_retry_page *)(cache->pages+i*MG_PAGE);
+    if (!cache->base[i] && !mg_mem_commit(page,MG_PAGE,MG_PROT_RW)) {
+        /* Near the process limit, keep going with the pages we have. */
+        *error="retry commit failed";
+        unsigned j=0;
+        while (j<PRIVATE_SPANS && !cache->base[j]) j++;
+        if (j==PRIVATE_SPANS) goto done;
+        i=j;
+        page=(wp_retry_page *)(cache->pages+i*MG_PAGE);
+    }
+    if (cache->base[i]) {
+        *error="retry page not writable";
+        if (!mg_mem_protect(page,MG_PAGE,MG_PROT_RW)) goto done;
+        cache->base[i]=0;
+    }
+    wp_fill_page(page,src-pos,base,left+pos);
+    if (!mg_mem_protect(page,MG_PAGE,MG_PROT_RX)) {
+        *error="retry page not executable";
+        mg_mem_decommit(page,MG_PAGE);
+        goto done;
+    }
+    mg_icache_flush(page,sizeof(page->code));
+    cache->base[i]=base;
+    if (i==cache->victim) cache->victim=(i+1)%PRIVATE_SPANS;
+    slot=wp_cached_slot(page,src,pos,left);
+    if (!slot) *error=page->valid[pos/4]?"guest code changed":"unsupported instruction";
+done:
+    cache->busy=false;
+    return slot?((mg_addr)slot|1u):0;
+}
+
+mg_addr mg_wp81_translate_fault(mg_addr pc,mg_addr *regs,u32 *flags,const char **error)
+{
+    bool committed;
+    int prot;
+    const u8 *src=(const u8 *)pc;
+    size_t left=MG_PAGE-(pc&(MG_PAGE-1));
+    *error="invalid or non-executable page";
+    if (pc<MG_PAGE || (pc&3) || !mg_mem_page_state(src,&committed,&prot) ||
+        !committed || (prot!=MG_PROT_RX && prot!=MG_PROT_RWX)) return 0;
+    u32 w=mg_rd32(src);
+    u32 next=wp_context_div(w,src,left,(u32)pc,regs,flags);
+    if (next) return next;
+    if ((w&0x0f000000)==0x0a000000 && flags) {
+        mg_addr slot=bank_slot(branch_bank,wp_branch_target(w,(u32)pc,*flags),false);
+        if (slot) return slot;
+    }
+    if (wp_frame_entry(src,left)) {
+        mg_addr slot=bank_slot(frame_bank,(u32)pc+8,true);
+        if (slot) return slot;
+    }
+    u32 address;
+    u64 destinations;
+    if (g_code && regs && (w&0xfffff000u)==0xe51ac000 &&
+        wp_root_test(src,left,(u32)pc,(u32)regs[10],&address,&destinations)) {
+        mg_addr slot=root_slot(destinations);
+        if (slot) {
+            regs[12]=address; /* The load overwrites ip. Do not read guest data in the handler. */
+            return slot;
+        }
+    }
+    if (left>=8 && w==0xe51ff004 && (mg_rd32(src+4)&1)) return mg_rd32(src+4);
+    /* Some WebView constants live just beyond the current page. */
+    size_t literal=wp_float_literal(w);
+    if (literal && literal+8>left && pc<=(mg_addr)-1-left &&
+        mg_mem_page_state(src+left,&committed,&prot) && committed &&
+        (prot==MG_PROT_R || prot==MG_PROT_RX)) left+=MG_PAGE;
+    if (literal && literal+((w&256)?8:4)>left) {
+        *error="unreadable literal";
+        return 0;
+    }
+    u32 pos=pc&(WP_SPAN-1), base=(u32)pc-pos;
+    size_t start=((base>>8)*2654435761u)>>20;
+    if (retry_pages && base) for (size_t probe=0; probe<64; probe++) {
+        size_t i=(start+probe)%MG_COUNT(retry_pc);
+        wp_retry_page *page=(wp_retry_page *)(retry_pages+i*MG_PAGE);
+        i32 old=mg_atomic_cas(retry_pc+i,0,0);
+        if (!old) {
+            if (retry_used>=RETRY_LIMIT) break;
+            old=mg_atomic_cas(retry_pc+i,0,-1);
+        }
+        if ((u32)old==base) {
+            const u8 *slot=wp_cached_slot(page,src,pos,left);
+            if (slot) return (mg_addr)slot|1u;
+            /* Do not spend another shared page every time a JIT patches code. */
+            if (!page->valid[pos/4] && !literal && w==mg_rd32(page->source+pos)) {
+                *error="unsupported instruction";
+                return wp_context_alu(w,(u32)pc,regs,flags);
+            }
+            break;
+        }
+        if (old) continue;
+        if (mg_atomic_add(&retry_used,1)>RETRY_LIMIT || !mg_mem_commit(page,MG_PAGE,MG_PROT_RW)) {
+            mg_atomic_add(&retry_used,-1);
+            mg_atomic_xchg(retry_pc+i,0);
+            break;
+        }
+        wp_fill_page(page,src-pos,base,left+pos);
+        if (!mg_mem_protect(page,MG_PAGE,MG_PROT_RX)) {
+            mg_mem_decommit(page,MG_PAGE);
+            mg_atomic_add(&retry_used,-1);
+            mg_atomic_xchg(retry_pc+i,0);
+            break;
+        }
+        mg_icache_flush(page,sizeof(page->code));
+        mg_atomic_xchg(retry_pc+i,(i32)base);
+        const u8 *slot=wp_cached_slot(page,src,pos,left);
+        if (slot) return (mg_addr)slot|1u;
+        if (!page->valid[pos/4]) {
+            *error="unsupported instruction";
+            return wp_context_alu(w,(u32)pc,regs,flags);
+        }
+        break;
+    }
+    mg_addr retry=private_retry(src,pos,base,left,error);
+    if (retry) return retry;
+    return wp_context_alu(w,(u32)pc,regs,flags);
+}
+
+/* WP resumes exceptions in Thumb. Each immutable Thumb LDR.W pc,[pc,#4092]
+ * reads its own aligned destination on the following non-executable page.
+ * Claim slots once so concurrent and nested returns cannot race. */
+mg_addr mg_wp81_resume_arm(mg_addr pc)
+{
+    if (!g_code || !pc || (pc & 3)) return pc;
+    mg_addr slot=bank_slot(branch_bank,(u32)pc,false);
+    if (slot) return slot;
+    u32 start=(pc>>2)^(pc>>12);
+    for (u32 i=0; i<1024; i++) {
+        u8 *stub=g_code+RETURN_CODE+4*((start+i)&1023);
+        u32 old=(u32)mg_atomic_cas((volatile i32 *)(stub+4096),0,(i32)pc);
+        if (!old || old==pc) return (mg_addr)stub|1u;
+    }
+    /* Both shared banks are full. Only the destination word changes
+       between returns, and only the current thread can use this pair. */
+    wp_private_cache *cache=&local_retry;
+    if (!private_begin(cache)) return pc;
+    u8 *code=cache->pages+PRIVATE_SPANS*MG_PAGE;
+    if (!cache->return_ready && mg_mem_commit(code,2*MG_PAGE,MG_PROT_RW)) {
+        mg_wr32(code,0xfffcf8df);
+        if (mg_mem_protect(code,MG_PAGE,MG_PROT_RX)) {
+            mg_icache_flush(code,4);
+            cache->return_ready=true;
+        } else {
+            mg_mem_decommit(code,2*MG_PAGE);
+        }
+    }
+    if (cache->return_ready) {
+        mg_atomic_xchg((volatile i32 *)(code+MG_PAGE),(i32)pc);
+        pc=(mg_addr)code|1u;
+    }
+    cache->busy=false;
+    return pc;
+}
+#endif
+
 bool mg_stubs_init(void)
 {
 #if MG_HOST_ARM32
@@ -95,13 +378,30 @@ bool mg_stubs_init(void)
     mg_wr32(g_code + MG_SLOT_LDIVMOD_OFFSET, (u32)(mg_addr)mg_aeabi_ldivmod);
     mg_wr32(g_code + MG_SLOT_ARM_ONCE_OFFSET, (u32)(mg_addr)(g_code + MG_STUB_ARM_ONCE_LANDING_OFFSET) | 1u);
     svc = svc_entry_write();
+#ifdef MG_WP81
+    for (int i=0; i<4096; i+=4) mg_wr32(g_code+RETURN_CODE+i,0xfffcf8dfu);
+    bool ready=mg_mem_protect(g_code,ROOT_FIRST,MG_PROT_RX);
+    for (u32 off=ROOT_FIRST; ready && off<RETURN_CODE; off+=2*MG_PAGE) {
+        for (u32 pos=0;pos<MG_PAGE;pos+=16) wp_root_stub(g_code+off+pos);
+        ready=mg_mem_protect(g_code+off,MG_PAGE,MG_PROT_RX);
+        if (ready) mg_icache_flush(g_code+off,MG_PAGE);
+    }
+    if (!ready || !mg_mem_protect(g_code+RETURN_CODE,MG_PAGE,MG_PROT_RX)) {
+#else
     if (!mg_mem_protect(g_code, 65536, MG_PROT_RX)) {
+#endif
         mg_err("stubs: executable memory was refused -- is the codeGeneration capability granted?");
         mg_mem_release(g_code, 65536);
         g_code = NULL;
         return false;
     }
     mg_icache_flush(g_code, sizeof(mg_stubs_blob));
+#ifdef MG_WP81
+    mg_icache_flush(g_code+RETURN_CODE,4096);
+    branch_bank=make_bank(false);
+    frame_bank=make_bank(true);
+    retry_pages=(u8 *)mg_mem_reserve(MG_COUNT(retry_pc)*MG_PAGE);
+#endif
     g_svc_ready = svc && svc_entry_teb_checked();
     (void)empty;
     table[n].name = "setjmp"; table[n++].addr = THUMB(MG_STUB_SETJMP_OFFSET);

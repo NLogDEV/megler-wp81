@@ -1,0 +1,101 @@
+// c++ -std=c++17 -O2 app/WP81/test_display.cpp -Icore/include -o /tmp/display && /tmp/display
+#include "PhoneDisplay.h"
+#include <cassert>
+#include <cstdio>
+#include <vector>
+#include <random>
+using namespace phone;
+
+static void check(int w, int h, int pad, int turn) {
+    int stride = w*4 + pad;
+    std::vector<unsigned char> src(stride*h), dst(w*h*4);
+    for (int i=0;i<w*h;++i)
+        std::memcpy(src.data() + (i/w)*stride + 4*(i%w), &i, 4);
+    copyFrame(dst.data(), src.data(), w, h, stride, turn);
+    int pw = turn & 1 ? h : w, ph = turn & 1 ? w : h;
+    for (int y=0; y<ph; ++y)
+        for (int x=0; x<pw; ++x) {
+            float u=(x+.5f)/pw, v=(y+.5f)/ph;
+            guestPoint(turn,u,v);
+            int pixel;
+            std::memcpy(&pixel, dst.data()+4*(y*pw+x), 4);
+            assert(pixel == int(v*h)*w + int(u*w));
+        }
+}
+static void changesTest() {
+    std::vector<unsigned char> src, pending, front;
+    std::mt19937 rng(24);
+    FrameChanges history;
+    size_t total=0, copied=0;
+    for (int n=0;n<1200;++n) {
+        int w=n%300<150?480:320, h=200, stride=w*4+13;
+        src.resize(stride*h);
+        pending.resize(w*h*4);
+        if (!(n%107)) history={}; // intervening GPU frame or rotation
+        int x=rng()%(w-32), y=rng()%(h-24);
+        for (int i=y; i<y+24; ++i)
+            std::memset(src.data()+i*stride+x*4,n,32*4);
+        Damage change={x,y,32,24};
+        if (!(n%53)) change={-1,0,5,5}; // fallback for invalid damage
+        copied+=history.copy(pending.data(),src.data(),w,h,stride,change);
+        total+=w*h*4;
+        for (int i=0;i<h;++i)
+            assert(!std::memcmp(src.data()+i*stride,pending.data()+i*w*4,w*4));
+        if (rng()%3) {
+            front.swap(pending);
+            history.swapped();
+        }
+    }
+    assert(copied<total/2);
+    std::printf("1200 partial frames, %zu of %zu bytes copied\n",copied,total);
+}
+
+// Multiple partial updates can arrive before a display tick. At a window
+// change, the first update after a hidden clear must replace every pixel.
+// Exercise a padded source, including the first and last rows of a list.
+static void retainedFrameTest() {
+    std::mt19937 rng(28);
+    for (int turn=0;turn<4;++turn) {
+        const int w=turn&1?319:193, h=turn&1?193:319, stride=4*w+11;
+        std::vector<unsigned char> src(stride*h), pending, front, ref(w*h*4);
+        FrameChanges cpu;
+        for (int n=0;n<600;++n) {
+            bool newPage=n%23==0;
+            if (newPage) std::fill(src.begin(),src.end(),n);
+            for (int k=1+rng()%3;k;--k) {
+                int x=rng()%(w-31),y=n%2?h-17:0;
+                for (int i=y;i<y+17;++i)
+                    std::memset(src.data()+i*stride+x*4,n+k,31*4);
+                pending.resize(w*h*4);
+                cpu.copy(pending.data(),src.data(),w,h,stride,
+                         newPage?Damage{0,0,w,h}:Damage{x,y,31,17},turn);
+                newPage=false;
+            }
+            front.swap(pending);
+            cpu.swapped();
+            copyFrame(ref.data(),src.data(),w,h,stride,turn);
+            assert(front==ref);
+        }
+    }
+    puts("2400 retained frames with page and edge changes passed");
+}
+
+int main() {
+    retainedFrameTest();
+    changesTest();
+    for (int turn=0;turn<4;++turn) {
+        assert(requestedTurn(MEGLER_ORIENTATION_LOCKED,turn)==turn);
+        assert(requestedTurn(MEGLER_ORIENTATION_NOSENSOR,turn)==0);
+        assert(requestedTurn(MEGLER_ORIENTATION_SENSOR_LANDSCAPE,turn)==1);
+        assert(requestedTurn(MEGLER_ORIENTATION_PORTRAIT,turn)==0);
+        assert(requestedTurn(MEGLER_ORIENTATION_REVERSE_PORTRAIT,turn)==2);
+        assert(requestedTurn(MEGLER_ORIENTATION_REVERSE_LANDSCAPE,turn)==3);
+        for (int pad : {0, 13}) {
+            check(1,1,pad,turn);
+            check(33,19,pad,turn);
+            check(800,480,pad,turn);
+            check(853,480,pad,turn);
+        }
+    }
+    puts("All four display rotations and inverse touch mappings passed");
+}

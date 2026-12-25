@@ -4,6 +4,14 @@
 #include "../host/mg_host.h"
 #include "../run/mg_run.h"
 
+/* NEON where the compiler has it, as in mg_java_gfx.c and mg_java_camera.c. */
+#if (MG_ARCH_ARM32 && defined(_MSC_VER)) || (defined(__GNUC__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)))
+#define MG_AUDIO_NEON 1
+#include <arm_neon.h>
+#else
+#define MG_AUDIO_NEON 0
+#endif
+
 const char *megler_data_dir(void);
 
 #define MAX_QUEUE 64
@@ -112,24 +120,52 @@ void mg_audio_limit(const float *mix, i16 *out, int frames, float *gain)
     const int n = frames * 2;
     const float from = *gain;
     float peak = 0.0f, want, to;
-    int i;
-    for (i = 0; i < n; i++) {
+    int i = 0;
+#if MG_AUDIO_NEON
+    {
+        float32x4_t vp = vdupq_n_f32(0.0f);
+        for (; i + 4 <= n; i += 4) vp = vmaxq_f32(vp, vabsq_f32(vld1q_f32(mix + i)));
+        {
+            float32x2_t p2 = vmax_f32(vget_low_f32(vp), vget_high_f32(vp));
+            p2 = vpmax_f32(p2, p2);
+            peak = vget_lane_f32(p2, 0);
+        }
+    }
+#endif
+    for (; i < n; i++) {
         const float a = mix[i] < 0 ? -mix[i] : mix[i];
         if (a > peak) peak = a;
     }
     want = peak > 1.0f ? 1.0f / peak : 1.0f;
     to = want < from ? want : from + (want - from) * 0.04f;
-    for (i = 0; i < n; i++) {
-        const float g = from + (to - from) * (float)(i / 2 + 1) / (float)frames;
-        float x = mix[i] * g, a = x < 0 ? -x : x, s;
-        if (a > 0.98f) {
-            /* (0.98 to 1 and beyond into 0.98 to 1: a + k / (1 + k) with k the excess over 0.98, scaled.) */
-            const float k = (a - 0.98f) * 50.0f;
-            a = 0.98f + 0.02f * k / (1.0f + k);
-            x = x < 0 ? -a : a;
+    if (from == 1.0f && to == 1.0f && peak <= 0.98f) {
+        /* Common case: within 0.98 full scale and unity gain, convert directly to 16-bit PCM. */
+        i = 0;
+#if MG_AUDIO_NEON
+        {
+            const float32x4_t scale = vdupq_n_f32(32767.0f);
+            for (; i + 8 <= n; i += 8) {
+                const int32x4_t a = vcvtq_s32_f32(vmulq_f32(vld1q_f32(mix + i), scale));
+                const int32x4_t b = vcvtq_s32_f32(vmulq_f32(vld1q_f32(mix + i + 4), scale));
+                vst1q_s16(out + i, vcombine_s16(vqmovn_s32(a), vqmovn_s32(b)));
+            }
         }
-        s = x * 32767.0f;
-        out[i] = (i16)(s > 32767.0f ? 32767 : s < -32768.0f ? -32768 : (i32)s);
+#endif
+        for (; i < n; i++) out[i] = (i16)(i32)(mix[i] * 32767.0f);
+    } else {
+        const float dg = frames > 0 ? (to - from) / (float)frames : 0.0f;
+        for (i = 0; i < n; i++) {
+            const float g = from + dg * (float)(i / 2 + 1);
+            float x = mix[i] * g, a = x < 0 ? -x : x, s;
+            if (a > 0.98f) {
+                /* (0.98 to 1 and beyond into 0.98 to 1: a + k / (1 + k) with k the excess over 0.98, scaled.) */
+                const float k = (a - 0.98f) * 50.0f;
+                a = 0.98f + 0.02f * k / (1.0f + k);
+                x = x < 0 ? -a : a;
+            }
+            s = x * 32767.0f;
+            out[i] = (i16)(s > 32767.0f ? 32767 : s < -32768.0f ? -32768 : (i32)s);
+        }
     }
     *gain = to;
 }
@@ -162,8 +198,64 @@ static u32 mix_voice(mg_voice *v, float *mix, int from, int frames, bool tell_fi
 {
     const float gl = v->gain * v->gain_l * g_stream_gain[v->stream], gr = v->gain * v->gain_r * g_stream_gain[v->stream];
     u32 ended = 0, step;
-    int i;
-    for (i = from; i < frames; i++) {
+    int i = from;
+    /* Fast path for 16-bit PCM at the mixer's own rate (44.1 kHz stereo or mono): contiguous runs without per-sample dispatch. */
+    if (v->bits == 16 && v->step == 0x10000u && v->frac == 0u && !v->carried && (v->channels == 1 || v->channels == 2)) {
+        const float sl = gl * (1.0f / 32768.0f), sr = gr * (1.0f / 32768.0f);
+        while (i < frames) {
+            u32 avail, run;
+            while (v->count && v->pos >= v->queue[v->head].frames) {
+                dequeue(v);
+                ended++;
+            }
+            if ((ended && tell_first) || !v->count) break;
+            avail = v->queue[v->head].frames - v->pos;
+            run = (u32)(frames - i) < avail ? (u32)(frames - i) : avail;
+            if (v->channels == 2) {
+                const i16 *s = (const i16 *)(const void *)(v->queue[v->head].data + (size_t)v->pos * 4u);
+                float *d = mix + (size_t)i * 2u;
+                u32 k = 0;
+#if MG_AUDIO_NEON
+                {
+                    const float gains[4] = { sl, sr, sl, sr };
+                    const float32x4_t vg = vld1q_f32(gains);
+                    for (; k + 4u <= run; k += 4u) {
+                        const int16x8_t raw = vld1q_s16(s + k * 2u);
+                        const float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(raw)));
+                        const float32x4_t f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(raw)));
+                        vst1q_f32(d + k * 2u, vmlaq_f32(vld1q_f32(d + k * 2u), f0, vg));
+                        vst1q_f32(d + k * 2u + 4u, vmlaq_f32(vld1q_f32(d + k * 2u + 4u), f1, vg));
+                    }
+                }
+#endif
+                for (; k < run; k++) {
+                    d[k * 2u] += (float)s[k * 2u] * sl;
+                    d[k * 2u + 1u] += (float)s[k * 2u + 1u] * sr;
+                }
+            } else {
+                const i16 *s = (const i16 *)(const void *)(v->queue[v->head].data + (size_t)v->pos * 2u);
+                float *d = mix + (size_t)i * 2u;
+                u32 k;
+                for (k = 0; k < run; k++) {
+                    const float x = (float)s[k];
+                    d[k * 2u] += x * sl;
+                    d[k * 2u + 1u] += x * sr;
+                }
+            }
+            i += (int)run;
+            v->pos += run;
+            v->position += run;
+        }
+        if (i == frames)
+            while (v->count && v->pos >= v->queue[v->head].frames) {
+                dequeue(v);
+                ended++;
+            }
+        if (!v->count) v->pos = v->frac = 0;
+        v->mixed_to = (u32)i;
+        return ended;
+    }
+    for (; i < frames; i++) {
         float l, r;
         if (!v->carried) {
             while (v->count && v->pos >= v->queue[v->head].frames) {
@@ -171,6 +263,35 @@ static u32 mix_voice(mg_voice *v, float *mix, int from, int frames, bool tell_fi
                 ended++;
             }
             if ((ended && tell_first) || !v->count) break;
+            /* Fast inner run for resampled 16-bit stereo PCM while pos + 1 stays inside the current buffer. */
+            if (v->bits == 16 && v->channels == 2 && v->pos + 1 < v->queue[v->head].frames) {
+                const i16 *s = (const i16 *)(const void *)v->queue[v->head].data;
+                const u32 limit = v->queue[v->head].frames - 1u;
+                const float sl = gl * (1.0f / 32768.0f), sr = gr * (1.0f / 32768.0f);
+                const float inv65536 = 1.0f / 65536.0f;
+                u32 pos = v->pos, frac = v->frac;
+                const u32 vstep = v->step;
+                u64 moved = 0;
+                for (; i < frames && pos < limit; i++) {
+                    const float t = (float)frac * inv65536;
+                    const float l0 = (float)s[pos * 2u], r0 = (float)s[pos * 2u + 1u];
+                    const float l1 = (float)s[pos * 2u + 2u], r1 = (float)s[pos * 2u + 3u];
+                    mix[i * 2] += (l0 + (l1 - l0) * t) * sl;
+                    mix[i * 2 + 1] += (r0 + (r1 - r0) * t) * sr;
+                    frac += vstep;
+                    step = frac >> 16;
+                    frac &= 0xFFFFu;
+                    pos += step;
+                    moved += step;
+                }
+                v->pos = pos;
+                v->frac = frac;
+                v->position += moved;
+                if (i >= frames) break;
+                /* Re-evaluate the boundary frame i with the general path (carry / dequeue). */
+                i--;
+                continue;
+            }
             {
                 const u8 *frame = v->queue[v->head].data + (size_t)v->pos * v->frame_bytes;
                 l = sample_at(v, frame, 0);

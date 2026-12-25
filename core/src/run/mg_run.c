@@ -767,7 +767,7 @@ void mg_run_services_key_store(const char *storage_dir)
 
 bool mg_run_clear_data_if_asked(const char *data_dir, const char *storage_dir, const char *package)
 {
-    char *ask = mg_sprintf("%s/clear-data/%s", storage_dir, package), *internal, *own, *external;
+    char *ask = mg_sprintf("%s/clear-data/%s", storage_dir, package), *internal, *own, *external, *jit;
     struct tree t;
     mg_stat st;
     if (!mg_path_stat(ask, &st, NULL)) {
@@ -777,12 +777,15 @@ bool mg_run_clear_data_if_asked(const char *data_dir, const char *storage_dir, c
     internal = internal_dir(data_dir, storage_dir, package);
     own = mg_run_own_storage(storage_dir, package);
     external = mg_sprintf("%s/Android/data/%s", own, package);
+    jit = mg_sprintf("%s/apps/%s/jit-cache", data_dir, package);
     memset(&t, 0, sizeof(t));
     if (mg_path_stat(internal, &st, NULL)) remove_tree(internal, &t);
     if (mg_path_stat(external, &st, NULL)) remove_tree(external, &t);
+    if (mg_path_stat(jit, &st, NULL)) remove_tree(jit, &t);
     mg_path_remove(ask, NULL);
     if (t.failed) mg_warn("run: the app's data was cleared, as asked, but for %d file(s) or folder(s) that could not be removed (%d files removed)", t.failed, t.files);
-    else mg_info("run: the app's data was cleared, as asked: %d files removed from %s and %s", t.files, internal, external);
+    else mg_info("run: the app's data was cleared, as asked: %d files removed from %s, %s and %s", t.files, internal, external, jit);
+    free(jit);
     if (!strcmp(package, "com.google.android.gms") && !g_services_microg) sign_google_accounts_out(storage_dir);
     free(ask);
     free(internal);

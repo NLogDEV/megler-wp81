@@ -621,7 +621,7 @@ static MG_HOSTCB void thread_main(void *p)
     t->tp = tp;
     tp[1] = t;                                 /* (slot 2 is the app's: mg_gthread_self) */
     mg_thread_stack_bounds(&t->stack_lo, &t->stack_hi);
-    t->sig_thread = mg_thread_current();
+    t->host = t->sig_thread = mg_thread_current();
     /* The process's hardware breakpoints, if a library left as the file has it was loaded (arm/mg_patch.c). */
     mg_gthread_take_breakpoints(t);
     /* (An app's thread, which the watch of starved threads may lift: below normal from here where they give way.) */
@@ -806,6 +806,7 @@ size_t mg_pthread_stack_cap_said(char *out, size_t cap)
 static int g_create(mg_gthread **out, const g_attr *attr, mg_addr start, void *arg)
 {
     mg_gthread *t = (mg_gthread *)mg_alloc(sizeof(*t));
+    mg_thread *host = NULL;
     size_t stack = attr && attr->stack_size ? attr->stack_size : 1024 * 1024;
     t->start = start;
     t->arg = arg;
@@ -832,28 +833,34 @@ static int g_create(mg_gthread **out, const g_attr *attr, mg_addr start, void *a
     t->tid = mg_gthread_take_tid(t);
     /* Before the thread runs: pthread_create's caller may use the id at once, and so may the new thread. */
     *out = t;
+    /*
+     * From here on the record is the new thread's, which notes its host thread there itself (thread_main): where it is
+     * detached and ends before this one runs on, the record is gone with it. The host's handle was put into it here, into
+     * another block's memory then, or into a page the heap had given back: one of fourteen starts of Instagram Lite on an
+     * HP Elite x3 ended on that (0.1.0.988). Under ART every Java thread is detached.
+     */
 #if MG_HOST_ARM32
     /* (On a stack of the threads' stacks' region where it has room, region_main; its own of the host's where not.) */
     if (region_can() && mg_stack_region_take(stack, &t->region_lo, &t->region_hi)) {
-        t->host = mg_thread_start(region_main, t, REGION_HOST_STACK, "guest");
-        if (!t->host) {
+        host = mg_thread_start(region_main, t, REGION_HOST_STACK, "guest");
+        if (!host) {
             mg_stack_region_give(t->region_lo);
             t->region_lo = t->region_hi = NULL;
         }
     }
-    if (!t->host)
+    if (!host)
 #endif
     /* (And on Windows ARM64 room below what the app asked for, for an exception's frame and the fault handler: mg_host.h.) */
-    t->host = mg_thread_start(thread_main, t, stack + MG_STACK_FAULT_ROOM, "guest");
+    host = mg_thread_start(thread_main, t, stack + MG_STACK_FAULT_ROOM, "guest");
     /* (An app's thread for the watch of starved threads from its start: mg_thread_set_app.) */
-    if (t->host && mg_app_threads_give_way()) mg_thread_set_app(t->host);
-    if (!t->host) {
+    if (host && mg_app_threads_give_way()) mg_thread_set_app(host);
+    if (!host) {
         mg_gthread_release_tid(t->tid);
         free(t);
         *out = NULL;
         return G_EAGAIN;
     }
-    mg_thread_detach(t->host);
+    mg_thread_detach(host);
     return 0;
 }
 

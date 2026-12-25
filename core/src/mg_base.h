@@ -396,7 +396,7 @@ static inline void mg_wr32(void *p, u32 v) { memcpy(p, &v, 4); }
  * [sp]; ldr r0, [sp]` after it, in package 668's g_roundf) -- so there the bits are moved by its intrinsics, one `vmov`
  * each. GCC makes the memcpy a `vmov` itself.
  */
-#if defined(_MSC_VER) && defined(_M_ARM)
+#if defined(_MSC_VER) && defined(_M_ARM) && !defined(__clang__)
 #include <intrin.h>
 static inline float mg_f(u32 bits) { return _CopyFloatFromInt32((__int32)bits); }
 static inline u32 mg_fb(float f) { return (u32)_CopyInt32FromFloat(f); }

@@ -12,6 +12,10 @@
 #endif
 #define _FILE_OFFSET_BITS 64
 #include "mg_host.h"
+#ifdef MG_WP81
+/* ARM Linux tests exercise the phone looper's thread lifetime. */
+extern void mg_looper_thread_end(void);
+#endif
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -1422,6 +1426,9 @@ static void *thread_main(void *p)
     list_join(t);
     t->fn(t->arg);
     if (g_end_hook) g_end_hook();
+#ifdef MG_WP81
+    mg_looper_thread_end();
+#endif
     list_leave(t);
     while (mg_atomic_cas(&t->users, 0, 0) != 0) sched_yield();
     return NULL;
@@ -1954,6 +1961,9 @@ void mg_thread_detach(mg_thread *t)
 void mg_thread_exit(void)
 {
     if (g_end_hook) g_end_hook();
+#ifdef MG_WP81
+    mg_looper_thread_end();
+#endif
     list_leave(t_current);
     pthread_exit(NULL);
 }

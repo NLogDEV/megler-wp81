@@ -983,6 +983,40 @@ static void make_display(made_display *m)
         mg_warn("egl: Mesa made no display%s%s", m->whose ? " for " : "", m->whose ? m->whose : "");
         return;
     }
+#if defined(MG_WP81)
+    /* ANGLE.WindowsStore's Phone build predates the feature override
+       attributes. Its default display already chooses the phone's D3D11. */
+    {
+        typedef EGLDisplay (*fn_default_display)(void *);
+        fn_default_display plain = A(fn_default_display, "eglGetDisplay");
+        EGLDisplay d = plain ? plain(NULL) : NULL;
+        if (d && init(d, &m->major, &m->minor)) {
+            mg_strlcpy(m->how, "Phone ANGLE", sizeof(m->how));
+            m->d = d;
+            return;
+        }
+    }
+#endif
+#ifdef MG_WP81
+    // ANGLE.WindowsStore exports the EGL 1.5 entry but predates
+    // EGL_ANGLE_feature_control. Use only its supported attributes.
+    get_attrib = NULL;
+    if (get) {
+        static const EGLint phone[] = {
+            EGL_PLATFORM_ANGLE_TYPE_ANGLE, EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE,
+            EGL_PLATFORM_ANGLE_MAX_VERSION_MAJOR_ANGLE, 9,
+            EGL_PLATFORM_ANGLE_MAX_VERSION_MINOR_ANGLE, 3, EGL_NONE
+        };
+        EGLDisplay d = get(EGL_PLATFORM_ANGLE_ANGLE, m->native, phone);
+        if (d && init(d, &m->major, &m->minor)) {
+            mg_strlcpy(m->how, "Phone ANGLE 9_3", sizeof(m->how));
+            m->d = d;
+            return;
+        }
+        fn_get_error error = A(fn_get_error, "eglGetError");
+        mg_warn("egl: Phone display failed (0x%x)", error ? error() : 0);
+    }
+#endif
     if (!get) return;
     for (i = 0; i < MG_COUNT(tries); i++) {
         EGLDisplay d;
@@ -4695,7 +4729,12 @@ typedef void (*fn_bind_framebuffer)(u32 target, u32 framebuffer);
 static mg_lock g_readback_lock = MG_LOCK_INIT;
 static u8 *g_readback, *g_readback_rgba;
 static size_t g_readback_size;
-static int g_read_bgra = -1;   /* glReadPixels gives B, G, R, A here (GL_EXT_read_format_bgra): 1, 0, -1 not asked */
+#ifdef MG_WP81
+/* Use the guaranteed ES2 RGBA/UNSIGNED_BYTE pair on Phone ANGLE. */
+static int g_read_bgra = 0;
+#else
+static int g_read_bgra = -1;
+#endif   /* glReadPixels gives B, G, R, A here (GL_EXT_read_format_bgra): 1, 0, -1 not asked */
 
 static void mesa_present(int width, int height)
 {
@@ -4707,7 +4746,13 @@ static void mesa_present(int width, int height)
     fn_bind_framebuffer bind_fb = A(fn_bind_framebuffer, "glBindFramebuffer");
     size_t row = (size_t)width * 4, size = row * (size_t)height;
     int pack = 0, pbo = 0, fb = 0, y;
-    if (!read || !store || !get || width <= 0 || height <= 0 || !run->window.present_pixels) return;
+    if (!read || !store || !get || width <= 0 || height <= 0 || !run->window.present_pixels) {
+#ifdef MG_WP81
+        mg_note_once("egl: readback failed, %dx%d, read %d store %d get %d output %d", width, height,
+                     !!read, !!store, !!get, !!run->window.present_pixels);
+#endif
+        return;
+    }
     mg_lock_acquire(&g_readback_lock);
     if (size > g_readback_size) {
         free(g_readback);
@@ -4719,10 +4764,22 @@ static void mesa_present(int width, int height)
     if (g_readback_size) {
         /* The app's own state is put back as it was: its pack alignment, a pack buffer it has bound, the framebuffer it reads. */
         get(GL_PACK_ALIGNMENT_, &pack);
+#if defined(MG_WP81)
+        /* ES 2 has a single framebuffer binding and no pack buffer. */
+        typedef const u8 *(*fn_version)(u32);
+        fn_version version = A(fn_version, "glGetString");
+        const char *es = version ? (const char *)version(0x1F02) : NULL;
+        bool es3 = es && strstr(es, "OpenGL ES 3");
+        if (es3) get(GL_PIXEL_PACK_BUFFER_BINDING_, &pbo);
+        get(es3 ? GL_READ_FRAMEBUFFER_BINDING_ : 0x8CA6, &fb);
+        u32 target = es3 ? GL_READ_FRAMEBUFFER_ : 0x8D40;
+#else
+        u32 target = GL_READ_FRAMEBUFFER_;
         get(GL_PIXEL_PACK_BUFFER_BINDING_, &pbo);
         get(GL_READ_FRAMEBUFFER_BINDING_, &fb);
+#endif
         if (pbo && bind_buffer) bind_buffer(GL_PIXEL_PACK_BUFFER_, 0);
-        if (fb && bind_fb) bind_fb(GL_READ_FRAMEBUFFER_, 0);
+        if (fb && bind_fb) bind_fb(target, 0);
         store(GL_PACK_ALIGNMENT_, 4);
         if (g_read_bgra < 0) {
             typedef const u8 *(*fn_get_string_)(u32);
@@ -4733,7 +4790,7 @@ static void mesa_present(int width, int height)
         read(0, 0, width, height, g_read_bgra ? 0x80E1 : GL_RGBA_, GL_UNSIGNED_BYTE_, g_readback_rgba);
         store(GL_PACK_ALIGNMENT_, pack ? pack : 4);
         if (pbo && bind_buffer) bind_buffer(GL_PIXEL_PACK_BUFFER_, (u32)pbo);
-        if (fb && bind_fb) bind_fb(GL_READ_FRAMEBUFFER_, (u32)fb);
+        if (fb && bind_fb) bind_fb(target, (u32)fb);
         for (y = 0; y < height; y++) {
             const u8 *from = g_readback_rgba + (size_t)(height - 1 - y) * row;
             u8 *to = g_readback + (size_t)y * row;
@@ -5221,7 +5278,12 @@ static EGLBoolean g_eglSwapBuffers(EGLDisplay d, EGLSurface handle)
         fn_gl_void flush = A(fn_gl_void, "glFlush");
         if (flush) flush();
         if (run->window.present) run->window.present(run->window.user);
+#if defined(MG_WP81)
+    } else if (s->window) {
+        /* Phone ANGLE has no EGL_D3D_TEXTURE_ANGLE. Present the pbuffer. */
+#else
     } else if (s->window && mg_egl_is_mesa()) {
+#endif
         mesa_present(s->width, s->height);
 #else
     mg_lock_acquire(&g_host_target_lock);

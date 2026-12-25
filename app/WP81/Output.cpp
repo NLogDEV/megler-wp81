@@ -1,0 +1,362 @@
+#include "Output.h"
+#include "player/GfxHost.h"
+#include "PhoneDisplay.h"
+#include <cstring>
+#include <windows.ui.viewmanagement.h>
+#include <wrl/wrappers/corewrappers.h>
+
+namespace phone {
+// Only the view thread uses DXGI. Keep the newest frame while off screen.
+static SRWLOCK lock = SRWLOCK_INIT;
+static std::vector<unsigned char> pending, front, scaled;
+static std::vector<int> from;
+static int pw, ph, turn;
+static FrameChanges changes;
+static volatile LONG ready;
+static ComPtr<ID3D11Texture2D> picture;
+static int screenW, screenH;
+static bool gpuPending, refresh = true;
+static decltype(megler_gfx_host::present) drawCanvas;
+using megler::app::GfxHost;
+
+// D2D already serializes its calls on the shared factory. Cover external
+// uses of the immediate context and DXGI with that same recursive lock.
+struct DeviceGuard {
+    ID2D1Multithread* guard;
+    explicit DeviceGuard(ID2D1Multithread* g) : guard(g) { if (guard) guard->Enter(); }
+    ~DeviceGuard() { if (guard) guard->Leave(); }
+};
+
+static void publish() {
+    InterlockedExchange(&ready, 1);
+    WakeByAddressSingle((void*)&ready);
+}
+
+void Output::waitFrame() {
+    LONG idle = 0;
+    // Wake immediately on a picture. Bound time away from the input dispatcher.
+    WaitOnAddress(&ready, &idle, sizeof(idle), 5);
+}
+
+// Called synchronously by GfxHost::present while the frame lock is held.
+// Preserve the complete picture between updates, including across skipped
+// frames. Only the view thread touches the swap chain.
+static ID3D11Texture2D* canvasTarget(void*, int w, int h) {
+    if ((turn & 1 ? h : w) != screenW || (turn & 1 ? w : h) != screenH) return nullptr;
+    return picture.Get();
+}
+
+static bool canvas(void* user, void* source, int x, int y, int w, int h) {
+    AcquireSRWLockExclusive(&lock);
+    bool shown = picture && (refresh ? drawCanvas(user,source,0,0,0,0) : drawCanvas(user,source,x,y,w,h));
+    refresh = !shown;
+    if (shown) {
+        changes = {};
+        gpuPending = true;
+        pw = 0;
+        publish();
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return shown;
+}
+
+void Output::connect(megler_gfx_host& gfx) {
+    if (!gfx.present) return;
+    GfxHost::Window sink{};
+    sink.target = canvasTarget;
+    sink.phoneTurn = [] { return turn; };
+    sink.show = [](void*) {};
+    GfxHost::shared().setWindow(sink);
+    drawCanvas = gfx.present;
+    gfx.present = canvas;
+}
+
+// Called with lock held. Keep the displayed image until its replacement.
+static void resetFrames() {
+    changes = {};
+    gpuPending = false;
+    refresh = true;
+    InterlockedExchange(&ready, 0);
+    pw = 0;
+}
+
+void Output::turnTo(int rotation) {
+    AcquireSRWLockExclusive(&lock);
+    turn = rotation;
+    resetFrames();
+    ReleaseSRWLockExclusive(&lock);
+}
+
+void Output::pixels(void*, const void* src, int w, int h, int stride) {
+    pixelsPart(nullptr, src, w, h, stride, 0, 0, w, h);
+}
+
+void Output::pixelsPart(void*, const void* src, int w, int h, int stride, int x, int y, int dx, int dy) {
+    if (!src || w <= 0 || h <= 0 || w > 4096 || h > 4096 || stride < w * 4) return;
+    AcquireSRWLockExclusive(&lock);
+    pending.resize(size_t(w) * h * 4);
+    // A queued portrait frame can still arrive after a resize.
+    int rotation = ((turn & 1) != 0) == (w > h) ? turn : 0;
+    changes.copy(pending.data(), static_cast<const BYTE*>(src), w, h, stride, {x,y,dx,dy}, rotation);
+    pw = rotation & 1 ? h : w;
+    ph = rotation & 1 ? w : h;
+    gpuPending = false;
+    refresh = true;
+    publish();
+    ReleaseSRWLockExclusive(&lock);
+}
+
+#define CHECK(call) do { HRESULT hr_ = (call); if (FAILED(hr_)) return hr_; } while (0)
+HRESULT Output::create(ICoreWindow* window) {
+    // Some Phone drivers can render offscreen but cannot create a
+    // CoreWindow chain on the video device. Retain the dedicated path.
+    AcquireSRWLockExclusive(&lock);
+    picture.Reset();
+    resetFrames();
+    ReleaseSRWLockExclusive(&lock);
+    HRESULT result = createDevice(window, true);
+    return SUCCEEDED(result) ? result : createDevice(window, false);
+}
+
+HRESULT Output::createDevice(ICoreWindow* window, bool shared) {
+    const bool previousNight = night;
+    const UINT32 previousAccent = accent;
+    *this = Output();
+    night = previousNight;
+    accent = previousAccent;
+    ABI::Windows::Foundation::Rect bounds{};
+    CHECK(window->get_Bounds(&bounds));
+    if (bounds.Width <= 0 || bounds.Height <= 0) return E_FAIL;
+    height = 360 * bounds.Height / bounds.Width;
+    heightPx = int(widthPx * height / 360 + 0.5f);
+    if (shared) {
+        auto& gfx = GfxHost::shared();
+        gfx.setDrawing(GfxHost::Drawing::graphicsProcessor);
+        device = gfx.phoneDevice(&factory);
+        if (!device) return E_FAIL;
+        CHECK(factory.As(&deviceLock));
+    } else CHECK(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                            nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr));
+    ComPtr<IDXGIDevice> dxgi;
+    ComPtr<IDXGIAdapter> adapter;
+    ComPtr<IDXGIFactory2> dx;
+    CHECK(device.As(&dxgi));
+    CHECK(dxgi->GetAdapter(&adapter));
+    CHECK(adapter->GetParent(IID_PPV_ARGS(&dx)));
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    desc.Width = widthPx;
+    desc.Height = heightPx;
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.SampleDesc.Count = 1;
+    desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    desc.BufferCount = 2;
+    desc.Scaling = DXGI_SCALING_STRETCH;
+    desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+    desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    CHECK(dx->CreateSwapChainForCoreWindow(device.Get(), window, &desc, nullptr, &chain));
+    // Bound queued frames so a swipe is not replayed several refreshes late.
+    ComPtr<IDXGIDevice1> pacing;
+    if (SUCCEEDED(device.As(&pacing))) pacing->SetMaximumFrameLatency(1);
+    device->GetImmediateContext(&context);
+    CHECK(chain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)));
+    ComPtr<IDXGISurface> surface;
+    CHECK(chain->GetBuffer(0, IID_PPV_ARGS(&surface)));
+    if (!factory) CHECK(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf()));
+    CHECK(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                              reinterpret_cast<IUnknown**>(fonts.GetAddressOf())));
+    auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+        D2D1::PixelFormat(desc.Format, D2D1_ALPHA_MODE_IGNORE), 128, 128);
+    CHECK(factory->CreateDxgiSurfaceRenderTarget(surface.Get(), &props, &target));
+    CHECK(target->CreateSolidColorBrush(D2D1::ColorF(0xffffff), &brush));
+    if (shared) {
+        D3D11_TEXTURE2D_DESC image{};
+        image.Width = widthPx;
+        image.Height = heightPx;
+        image.MipLevels = image.ArraySize = image.SampleDesc.Count = 1;
+        image.Format = desc.Format;
+        image.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        ComPtr<ID3D11Texture2D> texture;
+        if (SUCCEEDED(device->CreateTexture2D(&image, nullptr, &texture))) {
+            AcquireSRWLockExclusive(&lock);
+            screenW = widthPx;
+            screenH = heightPx;
+            picture = texture;
+            ReleaseSRWLockExclusive(&lock);
+        }
+    }
+    return S_OK;
+}
+
+void Output::trim() {
+    retries = 0;
+    // Keep the displayed picture and any queued upload for resume. If an
+    // idle back buffer goes away, the next partial update needs a full copy.
+    AcquireSRWLockExclusive(&lock);
+    if (!pw) {
+        std::vector<BYTE>().swap(pending);
+        changes = {};
+    }
+    ReleaseSRWLockExclusive(&lock);
+    if (gpuFront || !frames) std::vector<BYTE>().swap(front);
+    std::vector<BYTE>().swap(scaled);
+    std::vector<int>().swap(from);
+    DeviceGuard guard(deviceLock.Get());
+    ComPtr<IDXGIDevice3> dx;
+    if (device && SUCCEEDED(device.As(&dx))) dx->Trim();
+}
+
+void Output::label(const wstring& s, float x, float y, float size, UINT32 rgb, float width, float lines) {
+    // Rows reuse a small set of immutable sizes while scrolling.
+    const bool single = lines < 2;
+    auto& format = formats[{size, single}];
+    if (!format && FAILED(fonts->CreateTextFormat(L"Segoe UI", nullptr, size >= 28 ? DWRITE_FONT_WEIGHT_LIGHT : DWRITE_FONT_WEIGHT_NORMAL,
+            DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"en-US", &format))) return;
+    if (single && format->GetWordWrapping() != DWRITE_WORD_WRAPPING_NO_WRAP) format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    brush->SetColor(D2D1::ColorF(rgb));
+    target->DrawText(s.c_str(), UINT32(s.size()), format.Get(),
+        D2D1::RectF(x, y, x + width, y + lines * size), brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
+}
+
+void Output::readTheme() {
+    namespace VM = ABI::Windows::UI::ViewManagement;
+    ComPtr<IInspectable> object;
+    ComPtr<VM::IUISettings> settings;
+    Microsoft::WRL::Wrappers::HStringReference name(L"Windows.UI.ViewManagement.UISettings");
+    if (SUCCEEDED(RoActivateInstance(name.Get(), &object)) && SUCCEEDED(object.As(&settings))) {
+        ABI::Windows::UI::Color color{};
+        auto rgb = [&]() -> UINT32 { return (color.R<<16) | (color.G<<8) | color.B; };
+        // Phone 8.1 exposes these through UIElementColor. GetColorValue is Windows 10 only.
+        if (SUCCEEDED(settings->UIElementColor(VM::UIElementType_PageBackground, &color)) && color.A)
+            night = brightness(rgb()) < 128000;
+        else if (SUCCEEDED(settings->UIElementColor(VM::UIElementType_TextHigh, &color)) && color.A)
+            night = brightness(rgb()) >= 128000;
+        if (SUCCEEDED(settings->UIElementColor(VM::UIElementType_AccentColor, &color)) && color.A)
+            accent = rgb();
+    }
+    megler_set_theme(0xff000000u | accent, night);
+    dirty = true;
+}
+
+void Output::frame() {
+    if (!ready) return;
+    AcquireSRWLockExclusive(&lock);
+    InterlockedExchange(&ready, 0);
+    int w = pw, h = ph;
+    if (gpuPending) {
+        gpuPending = false;
+        gpuFront = picture;
+        w = screenW;
+        h = screenH;
+    } else if (w) {
+        gpuFront.Reset();
+        front.swap(pending);
+        changes.swapped();
+        pw = 0;
+    }
+    ReleaseSRWLockExclusive(&lock);
+    if (w) {
+        frameWidth = w;
+        frameHeight = h;
+        ++frames;
+        dirty = true;
+    }
+}
+
+void Output::uploadFrame() {
+    if (gpuFront) {
+        // Only our retained picture has known contents. DXGI can supply a
+        // different buffer after a flip, visibility change or composition.
+        // Copy the complete picture while the producer cannot update it.
+        AcquireSRWLockExclusive(&lock);
+        if (gpuPending) {
+            gpuPending = false;
+            InterlockedExchange(&ready, 0);
+        }
+        {
+            DeviceGuard guard(deviceLock.Get());
+            context->CopyResource(backBuffer.Get(), gpuFront.Get());
+        }
+        ReleaseSRWLockExclusive(&lock);
+        return;
+    }
+    // BGRA, top row first. Transfer straight to the swap chain, avoiding
+    // a second bitmap, its alpha conversion and its DPI-dependent draw.
+    const BYTE* src = front.data();
+    if (frameWidth != widthPx || frameHeight != heightPx) {
+        scaled.resize(size_t(widthPx) * heightPx * 4);
+        // Divide once per column instead of once per pixel.
+        from.resize(widthPx);
+        for (int x=0;x<widthPx;++x) from[x]=(x*frameWidth/widthPx)*4;
+        for (int y = 0; y < heightPx; ++y) {
+            auto row = src + size_t(y * frameHeight / heightPx) * frameWidth * 4;
+            for (int x = 0; x < widthPx; ++x)
+                memcpy(scaled.data() + (size_t(y) * widthPx + x) * 4, row + from[x], 4);
+        }
+        src = scaled.data();
+    }
+    DeviceGuard guard(deviceLock.Get());
+    context->UpdateSubresource(backBuffer.Get(), 0, nullptr, src, widthPx * 4, 0);
+}
+
+HRESULT Output::present(bool drawing) {
+    if (drawing) {
+        CHECK(target->EndDraw());
+    }
+    dirty = false;
+    return submit();
+}
+
+HRESULT Output::submit() {
+    // A busy swap chain must not hold the render thread's D2D lock for
+    // the whole refresh. Retry the prepared buffer after pumping input.
+    DeviceGuard guard(deviceLock.Get());
+    HRESULT hr = chain->Present(1, nonblocking ? DXGI_PRESENT_DO_NOT_WAIT : 0);
+    if (nonblocking && (hr == DXGI_ERROR_INVALID_CALL || hr == DXGI_ERROR_UNSUPPORTED || hr == E_INVALIDARG)) {
+        nonblocking = false;
+        hr = chain->Present(1, 0);
+    }
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING && nonblocking) {
+        if (++retries <= 4) return S_FALSE;
+        hr = chain->Present(1, 0);
+    }
+    retries = 0;
+    return hr;
+}
+
+// The mixer calls these serially. XAudio borrows each buffer until it is consumed.
+struct Sound {
+    ComPtr<IXAudio2> engine;
+    IXAudio2MasteringVoice* master = nullptr;
+    IXAudio2SourceVoice* voice = nullptr;
+    std::vector<short> slots[5];
+    int next = 0;
+    static bool open(void* context, int rate) {
+        auto& s = *static_cast<Sound*>(context);
+        WAVEFORMATEX fmt = {WAVE_FORMAT_PCM, 2, DWORD(rate), DWORD(rate * 4), 4, 16, 0};
+        return SUCCEEDED(XAudio2Create(&s.engine, 0, XAUDIO2_DEFAULT_PROCESSOR)) &&
+               SUCCEEDED(s.engine->CreateMasteringVoice(&s.master)) &&
+               SUCCEEDED(s.engine->CreateSourceVoice(&s.voice, &fmt)) && SUCCEEDED(s.voice->Start());
+    }
+    static void write(void* context, const int16_t* samples, int n) {
+        auto& s = *static_cast<Sound*>(context);
+        XAUDIO2_VOICE_STATE state{};
+        for (int i = 0; ; ++i) {
+            s.voice->GetState(&state, XAUDIO2_VOICE_NOSAMPLESPLAYED);
+            if (state.BuffersQueued < 5) break;
+            if (i >= 100) return;
+            Sleep(2);
+        }
+        auto& slot = s.slots[s.next];
+        slot.assign(samples, samples + n * 2);
+        XAUDIO2_BUFFER b{};
+        b.AudioBytes = n * 4;
+        b.pAudioData = reinterpret_cast<const BYTE*>(slot.data());
+        if (SUCCEEDED(s.voice->SubmitSourceBuffer(&b))) s.next = (s.next + 1) % 5;
+    }
+};
+
+megler_audio_host audio() {
+    static Sound* sound = new Sound;
+    return {sound, Sound::open, Sound::write, nullptr, nullptr};
+}
+}

@@ -33,7 +33,7 @@
  * gdi32.dll): a Megler.exe that imported them would have to find them on every Windows it starts on. Windows alone;
  * elsewhere one line says so.
  */
-#if defined(_WIN32)
+#if defined(_WIN32) && !defined(MG_WP81)
 
 /* (NCrypt's and the certificate store's declarations are the SDK's desktop partition's; they are all loaded by name.) */
 #include <winapifamily.h>
@@ -1307,7 +1307,7 @@ void mg_host_tpm_probe(const char *data_dir, void(MG_HOSTCB *line)(const char *t
 void mg_host_tpm_probe(const char *data_dir, void(MG_HOSTCB *line)(const char *text, void *user), void *user)
 {
     (void)data_dir;
-    line("tpm: the TPM's probe is Windows' alone", user);
+    line("tpm: this target does not include the TPM probe", user);
 }
 
 #endif

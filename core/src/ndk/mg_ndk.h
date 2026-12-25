@@ -142,6 +142,11 @@ void mg_input_queue_destroy(mg_input_queue *q);
  * so a message loop nobody's native code is interested in costs nothing;
  * mg_looper_poll_thread answers whether the thread has one.
  */
+#ifdef MG_WP81
+void mg_looper_thread_end(void);
+void mg_looper_retain(void *looper);
+void mg_looper_release(void *looper);
+#endif
 void mg_looper_java_thread(void);
 bool mg_looper_poll_thread(void);
 /* ALooper_addFd and ALooper_removeFd, for the NDK's other objects that watch a descriptor on an app's looper (mg_sensors.c's event queues). */

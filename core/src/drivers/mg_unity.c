@@ -18,6 +18,7 @@
 
 #include "../bionic/mg_bionic.h"
 #include "../mg_core.h"
+#include "../drivers/mg_java.h"
 #include "../host/mg_host.h"
 #include "../jni/mg_jni.h"
 #include "../jni/mg_jni_android.h"
@@ -951,7 +952,7 @@ static void unity_java_setup(const mg_apk_info *info)
     v.i = 3; mg_jni_set_field(g_configuration, "touchscreen", 'I', v);
     v.i = 1; mg_jni_set_field(g_configuration, "navigation", 'I', v);
     v.i = 0x12; mg_jni_set_field(g_configuration, "screenLayout", 'I', v);    /* SIZE_NORMAL | LONG_NO */
-    v.i = 0x11; mg_jni_set_field(g_configuration, "uiMode", 'I', v);          /* TYPE_NORMAL | NIGHT_NO */
+    v.i = mg_java_night() ? 0x21 : 0x11; mg_jni_set_field(g_configuration, "uiMode", 'I', v);
     v.j = 0; v.f = 1.0f; mg_jni_set_field(g_configuration, "fontScale", 'F', v);
 }
 

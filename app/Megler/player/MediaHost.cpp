@@ -1,9 +1,16 @@
+#ifdef MG_WP81
+#include "../../WP81/PhoneMedia.h"
+#include "../../WP81/PhoneAvc.h"
+#include "player/MediaHost.h"
+extern "C" bool mg_mcodec_render(const megler_codec_picture*, void*, int32_t, int32_t, int32_t);
+#else
 #include "pch.h"
 
 #include "player/MediaHost.h"
 
 #include "shell/ShellLog.h"
 #include "shell/Strings.h"
+#endif
 
 #include <mfapi.h>
 #include <mferror.h>
@@ -70,6 +77,81 @@ struct MediaHost::Film {
     bool nv12 = false; // else RGB32
     bool hardware = false;
 
+#ifdef MG_WP81
+    std::unique_ptr<PhoneAvc> avc;
+    std::vector<uint8_t> header, pixels;
+    bool firstUnit = true, draining = false;
+
+    // A file played via MediaPlayer bypasses MediaCodec. Let MF demux it
+    // without activating a video transform, then decode its Annex B samples.
+    bool useAvc(IMFSourceReader* reader) {
+        winrt::com_ptr<IMFMediaType> type;
+        GUID subtype{};
+        UINT32 w=0, h=0;
+        if (FAILED(reader->GetNativeMediaType(videoStream,0,type.put())) ||
+            FAILED(type->GetGUID(MF_MT_SUBTYPE,&subtype)) || subtype!=MFVideoFormat_H264 ||
+            FAILED(MFGetAttributeSize(type.get(),MF_MT_FRAME_SIZE,&w,&h)) ||
+            !w || !h || w>1920 || h>1920 || w*h>1920*1088 || ((w|h)&1)) return false;
+        auto decoder = std::make_unique<PhoneAvc>();
+        if (!decoder->reset() || FAILED(reader->SetCurrentMediaType(videoStream,nullptr,type.get()))) return false;
+        UINT32 size=0;
+        if (SUCCEEDED(type->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER,&size)) && size>=4 && size<=65536) {
+            header.resize(size);
+            if (FAILED(type->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER,header.data(),size,nullptr)) ||
+                header[0] || header[1] || (header[2]!=1 && (header[2] || header[3]!=1))) header.clear();
+        }
+        width=frameWidth=int(w);
+        height=frameHeight=int(h);
+        nv12=true;
+        avc=std::move(decoder);
+        return true;
+    }
+
+    int readAvc(uint8_t* rgba, int64_t* timeUs, int bitmapStride) {
+        for (int tries=0; tries<2000; ++tries) {
+            megler_codec_picture frame{};
+            int result=0;
+            if (!draining) {
+                DWORD flags=0;
+                LONGLONG time=0;
+                winrt::com_ptr<IMFSample> sample;
+                if (FAILED(video->ReadSample(videoStream,0,nullptr,&flags,&time,sample.put())) ||
+                    (flags & MF_SOURCE_READERF_ERROR)) return -1;
+                draining=(flags & MF_SOURCE_READERF_ENDOFSTREAM)!=0;
+                if (!sample) continue;
+                winrt::com_ptr<IMFMediaBuffer> buffer;
+                if (FAILED(sample->ConvertToContiguousBuffer(buffer.put()))) return -1;
+                BYTE* data=nullptr;
+                DWORD length=0;
+                if (FAILED(buffer->Lock(&data,nullptr,&length))) return -1;
+                if (data && length && length <= (8u<<20)) {
+                    if (firstUnit && !header.empty()) {
+                        auto unit=header;
+                        unit.insert(unit.end(),data,data+length);
+                        result=avc->decode(unit.data(),unit.size(),time/10,pixels,frame);
+                    } else result=avc->decode(data,length,time/10,pixels,frame);
+                    firstUnit=false;
+                } else result=-1;
+                buffer->Unlock();
+            } else {
+                result=avc->decode(nullptr,0,0,pixels,frame);
+                if (!result) return 0;
+            }
+            if (result<0) return -1;
+            if (!result || (skipVideoUntilUs>=0 && frame.time_us+frameUs/2<skipVideoUntilUs)) continue;
+            if ((frame.width|frame.height)&1) return -1;
+            skipVideoUntilUs=-1;
+            frameWidth=frame.width;
+            frameHeight=frame.height;
+            copyPicture(frame.data,frame.stride,rgba,bitmapStride);
+            *timeUs=frame.time_us;
+            ++pictures;
+            return 1;
+        }
+        return -1;
+    }
+#endif
+
     // Sound decoded and not yet handed over, and the time of its first frame.
     std::vector<int16_t> pending;
     size_t pendingAt = 0;
@@ -84,7 +166,7 @@ struct MediaHost::Film {
     /// A reader on the file with one stream selected; null and `why` when
     /// there is no such stream or it cannot be decoded, and `absent` set when
     /// the file has no stream of that kind at all.
-    static winrt::com_ptr<IMFSourceReader> makeReader(const std::wstring& url, bool video, bool hardware, std::string& why, bool* absent = nullptr) {
+    static winrt::com_ptr<IMFSourceReader> makeReader(const std::wstring& url, bool video, bool hardware, std::string& why, bool* absent = nullptr, bool compressed = false) {
         winrt::com_ptr<IMFAttributes> attributes;
         winrt::com_ptr<IMFSourceReader> reader;
         HRESULT hr = MFCreateAttributes(attributes.put(), 2);
@@ -92,7 +174,7 @@ struct MediaHost::Film {
             why = format("MFCreateAttributes 0x%08X", unsigned(hr));
             return nullptr;
         }
-        if (video) {
+        if (video && !compressed) {
             // The decoder's YUV to RGB32, and any size it rounds up to cut back to the picture's.
             attributes->SetUINT32(MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, TRUE);
             if (hardware) attributes->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
@@ -164,10 +246,24 @@ struct MediaHost::Film {
         bool noPicture = false;
         // The software decoder first: these are small pictures, and a phone's
         // hardware decoder is at its best with a Direct3D device this has none of.
-        for (int attempt = 0; attempt < 2 && !film->video && !noPicture; attempt++) {
+#ifdef MG_WP81
+        // Prefer CPU decoding for Lite and safe start. Else try it when
+        // neither of the system transforms could be opened.
+        const int first = platform::preferSoftwareAvc ? -1 : 0;
+        const int end = first < 0 ? 2 : 3;
+#else
+        const int first = 0, end = 2;
+#endif
+        for (int attempt = first; attempt < end && !film->video && !noPicture; attempt++) {
             std::string whyNot;
-            auto reader = makeReader(url, true, attempt == 1, whyNot, &noPicture);
+            auto reader = makeReader(url, true, attempt == 1, whyNot, &noPicture, attempt < 0 || attempt == 2);
             if (noPicture) break;
+#ifdef MG_WP81
+            if (attempt < 0 || attempt == 2) {
+                if (reader && film->useAvc(reader.get())) film->video = reader;
+                continue;
+            }
+#endif
             HRESULT hr = E_FAIL;
             if (reader) {
                 hr = setOutput(reader.get(), videoStream, MFMediaType_Video, MFVideoFormat_RGB32);
@@ -244,18 +340,39 @@ struct MediaHost::Film {
         return us;
     }
 
-    /// One row-ordered copy of the picture's visible part into the core's RGBA.
-    void copyPicture(const uint8_t* top, int pitch, uint8_t* rgba) const {
+    /// Nonzero bitmapStride requests BGRA directly in the Android bitmap.
+    void copyPicture(const uint8_t* top, int pitch, uint8_t* rgba, int bitmapStride) const {
         const int w = std::min(width, frameWidth - cropX), h = std::min(height, frameHeight - cropY);
-        if (w < width || h < height) memset(rgba, 0, size_t(width) * size_t(height) * 4);
+        const int step = bitmapStride ? bitmapStride : width * 4;
+        if (w < width || h < height)
+            for (int y = 0; y < height; ++y) memset(rgba + size_t(y)*step, 0, size_t(width)*4);
+#ifdef MG_WP81
+        // Share MediaCodec's two-row NEON conversion. Odd crop origins
+        // need the scalar loop below to preserve the UV sample phase.
+        if (bitmapStride && pitch>0 && (!nv12 || !((cropX|cropY)&1))) {
+            megler_codec_picture p{};
+            p.width=w;
+            p.height=h;
+            p.format=nv12 ? MEGLER_CODEC_NV12 : MEGLER_CODEC_BGRA;
+            p.stride=pitch;
+            p.data=top+size_t(cropY)*pitch+cropX*(nv12 ? 1 : 4);
+            if (nv12) {
+                p.matrix=MEGLER_CODEC_BT601;
+                p.chroma_stride=pitch;
+                p.chroma=top+size_t(frameHeight+cropY/2)*pitch+cropX;
+            }
+            if (mg_mcodec_render(&p,rgba,w,h,step)) return;
+        }
+#endif
+        const int red = bitmapStride ? 2 : 0;
         if (!nv12) {
             for (int y = 0; y < h; y++) {
                 const uint8_t* s = top + ptrdiff_t(cropY + y) * pitch + size_t(cropX) * 4;
-                uint8_t* d = rgba + size_t(y) * size_t(width) * 4;
+                uint8_t* d = rgba + size_t(y) * step;
                 for (int x = 0; x < w; x++, s += 4, d += 4) {
-                    d[0] = s[2];
+                    d[red] = s[2];
                     d[1] = s[1];
-                    d[2] = s[0];
+                    d[2-red] = s[0];
                     d[3] = 255;
                 }
             }
@@ -267,21 +384,24 @@ struct MediaHost::Film {
             const int sy = cropY + y;
             const uint8_t* ys = top + ptrdiff_t(sy) * pitch + cropX;
             const uint8_t* uv = chroma + ptrdiff_t(sy / 2) * pitch;
-            uint8_t* d = rgba + size_t(y) * size_t(width) * 4;
+            uint8_t* d = rgba + size_t(y) * step;
             for (int x = 0; x < w; x++, d += 4) {
                 const int sx = cropX + x;
                 const int c = 298 * (int(ys[x]) - 16), u = int(uv[sx & ~1]) - 128, v = int(uv[(sx & ~1) + 1]) - 128;
-                d[0] = clamp8((c + 409 * v + 128) >> 8);
+                d[red] = clamp8((c + 409 * v + 128) >> 8);
                 d[1] = clamp8((c - 100 * u - 208 * v + 128) >> 8);
-                d[2] = clamp8((c + 516 * u + 128) >> 8);
+                d[2-red] = clamp8((c + 516 * u + 128) >> 8);
                 d[3] = 255;
             }
         }
     }
 
     /// 1 and the next picture, 0 at the end, -1 when the decoder fails.
-    int readVideo(uint8_t* rgba, int64_t* timeUs) {
+    int readVideo(uint8_t* rgba, int64_t* timeUs, int bitmapStride = 0) {
         if (!video) return 0; // sound alone
+#ifdef MG_WP81
+        if (avc) return readAvc(rgba,timeUs,bitmapStride);
+#endif
         for (int tries = 0; tries < 2000; tries++) {
             DWORD flags = 0;
             LONGLONG time = 0;
@@ -311,7 +431,7 @@ struct MediaHost::Film {
                 BYTE* top = nullptr;
                 LONG pitch = 0;
                 if (SUCCEEDED(planar->Lock2D(&top, &pitch)) && top) {
-                    copyPicture(top, int(pitch), rgba);
+                    copyPicture(top, int(pitch), rgba, bitmapStride);
                     planar->Unlock2D();
                     copied = true;
                 }
@@ -323,7 +443,7 @@ struct MediaHost::Film {
                 const size_t rowBytes = size_t(stride < 0 ? -stride : stride);
                 const size_t rows = nv12 ? size_t(frameHeight) * 3 / 2 : size_t(frameHeight);
                 if (rowBytes && length >= rowBytes * rows) {
-                    copyPicture(stride < 0 ? data + rowBytes * size_t(frameHeight - 1) : data, stride, rgba);
+                    copyPicture(stride < 0 ? data + rowBytes * size_t(frameHeight - 1) : data, stride, rgba, bitmapStride);
                     copied = true;
                 }
                 buffer->Unlock();
@@ -408,6 +528,13 @@ struct MediaHost::Film {
             const HRESULT sound = audio->SetCurrentPosition(noTimeFormat, position);
             if (!video) hr = sound;
         }
+#ifdef MG_WP81
+        if (avc) {
+            firstUnit=true;
+            draining=false;
+            if (!avc->reset()) return false;
+        }
+#endif
         pending.clear();
         pendingAt = 0;
         audioEnded = false;
@@ -437,6 +564,13 @@ megler_media_host MediaHost::callbacks() {
     host.user = this;
     host.open = &openThunk;
     host.read_video = &readVideoThunk;
+#ifdef MG_WP81
+    host.read_video_bgra = [](void* user, void* media, uint8_t* bgra, int stride, int64_t* timeUs) {
+        int result = -1;
+        static_cast<MediaHost*>(user)->run([&] { result = static_cast<Film*>(media)->readVideo(bgra, timeUs, stride); });
+        return result;
+    };
+#endif
     host.read_audio = &readAudioThunk;
     host.seek = &seekThunk;
     host.close = &closeThunk;

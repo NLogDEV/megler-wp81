@@ -1344,6 +1344,11 @@ void mg_cpu_start(void)
         return;
     }
     C.dense = (env && !strcmp(env, "dense")) || mg_flag("cpu-profile");
+#ifdef MG_WP81
+    /* Profiling suspends native threads to sample their PCs. Keep it
+       available on request without interrupting normal rendering. */
+    if (!C.dense && (!env || !*env)) return;
+#endif
     C.period_ns = C.dense ? 5000000ull : 25000000ull;
     C.window_ns = C.dense ? 10000000000ull : 20000000000ull;
     if (C.dense) {

@@ -1,0 +1,960 @@
+// A Windows Phone 8.1 CoreApplication. Keep WinRT at the ABI boundary so the
+// launcher does not depend on the Windows 10 C++/WinRT projection or XAML.
+#include "Keyboard.h"
+#include "PhoneDisplay.h"
+#include "PhoneCache.h"
+#include <windows.ui.viewmanagement.h>
+#include "PhoneMedia.h"
+#include "player/MediaHost.h"
+#include "player/CodecHost.h"
+#include "player/PickerFilter.h"
+#include "player/GfxHost.h"
+#include <windows.applicationmodel.core.h>
+#include <windows.applicationmodel.activation.h>
+#include <windows.phone.ui.input.h>
+#include <windows.ui.input.h>
+#include <windows.storage.pickers.h>
+#include <windows.data.json.h>
+#include <windows.system.h>
+#include <wrl/wrappers/corewrappers.h>
+#include <windows.ui.startscreen.h>
+#include <windows.networking.connectivity.h>
+#include <cmath>
+#include <algorithm>
+#include <cstdio>
+
+namespace phone {
+using namespace Microsoft::WRL;
+using namespace Microsoft::WRL::Wrappers;
+namespace W = ABI::Windows;
+namespace A = W::ApplicationModel;
+namespace F = W::Foundation;
+namespace C = A::Core;
+namespace S = W::Storage;
+namespace U = W::UI::Core;
+namespace B = W::Phone::UI::Input;
+namespace J = W::Data::Json;
+namespace Net = W::Networking::Connectivity;
+using std::string;
+
+#define CHECK(call) do { HRESULT hr_ = (call); if (FAILED(hr_)) return hr_; } while (0)
+#define HS(literal) HStringReference(literal).Get()
+
+static string utf8(const wstring& in) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, in.data(), int(in.size()), nullptr, 0, nullptr, nullptr);
+    string s(n, 0);
+    if (n) WideCharToMultiByte(CP_UTF8, 0, in.data(), int(in.size()), s.data(), n, nullptr, nullptr);
+    return s;
+}
+static wstring wide(const char* in) {
+    if (!in || !*in) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, in, -1, nullptr, 0);
+    wstring s(n, 0);
+    if (n) {
+        MultiByteToWideChar(CP_UTF8, 0, in, -1, s.data(), n);
+        s.pop_back();
+    }
+    return s;
+}
+static HRESULT path(S::IStorageFolder* folder, wstring& out) {
+    ComPtr<S::IStorageItem> item;
+    CHECK(folder->QueryInterface(IID_PPV_ARGS(&item)));
+    HString value;
+    CHECK(item->get_Path(value.GetAddressOf()));
+    out = value.GetRawBuffer(nullptr);
+    return out.empty() ? E_FAIL : S_OK;
+}
+
+static HANDLE logFile = INVALID_HANDLE_VALUE;
+static SRWLOCK logLock = SRWLOCK_INIT;
+static DWORD logBytes;
+static char launchStage[96], launchMethod[240], launchStack[4096];
+static unsigned mainThread;
+static char lastTLS[420];
+static bool collectingMain;
+static void logLine(int, const char* s, void*) {
+    if (!s) return;
+    AcquireSRWLockExclusive(&logLock);
+    // Preserve the host and final issuer only, never request URLs or headers.
+    constexpr char tlsPrefix[] = "W/Megler: TLS: ";
+    if (!strncmp(s,tlsPrefix,sizeof(tlsPrefix)-1)) {
+        const char* name = s+sizeof(tlsPrefix)-1;
+        const char* refused = strstr(name,"'s certificates refused (");
+        const char* issuer = refused ? strstr(refused,"the last issued by ") : nullptr;
+        const char* end = issuer ? strstr(issuer,"): ") : nullptr;
+        if (end && !strpbrk(name,"\r\n") && strcspn(name,"/?#@") >= size_t(refused-name))
+            snprintf(lastTLS,sizeof(lastTLS),"%.*s",int(end-name+1),name);
+    }
+    if (!strncmp(s,"wp81-start: ",12)) {
+        snprintf(launchStage,sizeof(launchStage),"%s",s+12);
+        launchMethod[0] = 0;
+    } else if (!strncmp(s,"wp81-main: ",11)) {
+        snprintf(launchMethod,sizeof(launchMethod),"%s",s+11);
+    }
+    // Keep only the main thread's frame names from the requested stack
+    // sample. Do not display arbitrary app logs or thread names.
+    if (!strncmp(s,"wp81-thread: ",13)) {
+        sscanf(s+13,"%u",&mainThread);
+    } else if (!strncmp(s,"stacks: thread ",15)) {
+        unsigned id = 0;
+        collectingMain = mainThread && sscanf(s+15,"%u",&id)==1 && id==mainThread;
+        if (collectingMain) launchStack[0] = 0;
+    } else if (collectingMain && !strncmp(s,"stacks:   ",10)) {
+        size_t used = strlen(launchStack);
+        snprintf(launchStack+used,sizeof(launchStack)-used,"\n%s",s+10);
+    }
+    if (logFile != INVALID_HANDLE_VALUE && logBytes < 4 * 1024 * 1024) {
+        DWORD n = 0;
+        WriteFile(logFile, s, DWORD(strlen(s)), &n, nullptr);
+        logBytes += n;
+        WriteFile(logFile, "\r\n", 2, &n, nullptr);
+        logBytes += n;
+    }
+    ReleaseSRWLockExclusive(&logLock);
+}
+
+// Deliver changes to Android's ConnectivityManager, including after resume.
+// The event may arrive on any thread. Keep WinRT calls on the view thread.
+static volatile LONG networkDirty = 1;
+struct Network {
+    ComPtr<Net::INetworkInformationStatics> info;
+    EventRegistrationToken token{};
+    bool watching = false;
+    int access = -1;
+    void start() {
+        if (FAILED(RoGetActivationFactory(HS(L"Windows.Networking.Connectivity.NetworkInformation"),
+                                         IID_PPV_ARGS(&info)))) return;
+        watching = SUCCEEDED(info->add_NetworkStatusChanged(
+            Callback<Net::INetworkStatusChangedEventHandler>([](IInspectable*) -> HRESULT {
+                InterlockedExchange(&networkDirty,1);
+                return S_OK;
+            }).Get(), &token));
+        update();
+    }
+    void update() {
+        if (!info || !InterlockedExchange(&networkDirty,0)) return;
+        ComPtr<Net::IConnectionProfile> profile;
+        if (FAILED(info->GetInternetConnectionProfile(&profile))) return;
+        megler_network state{};
+        state.transport = MEGLER_NETWORK_WIFI;
+        if (profile) {
+            Net::NetworkConnectivityLevel level{};
+            if (FAILED(profile->GetNetworkConnectivityLevel(&level))) return;
+            state.access = int(level);
+            ComPtr<Net::IConnectionProfile2> details;
+            boolean mobile = false;
+            if (SUCCEEDED(profile.As(&details))) details->get_IsWwanConnectionProfile(&mobile);
+            if (mobile) state.transport = MEGLER_NETWORK_CELLULAR;
+            ComPtr<Net::IConnectionCost> cost;
+            Net::NetworkCostType type{};
+            boolean roaming = false, over = false;
+            if (SUCCEEDED(profile->GetConnectionCost(&cost)) && cost) {
+                cost->get_NetworkCostType(&type);
+                cost->get_Roaming(&roaming);
+                cost->get_OverDataLimit(&over);
+            }
+            state.roaming = !!roaming;
+            state.metered = roaming || over || type == Net::NetworkCostType_Fixed ||
+                            type == Net::NetworkCostType_Variable || (!type && mobile);
+        }
+        access = state.access;
+        megler_set_network(&state);
+    }
+    void stop() {
+        if (watching) info->remove_NetworkStatusChanged(token);
+    }
+};
+
+static ComPtr<W::System::IMemoryManagerStatics> memory;
+static uint64_t limit() {
+    UINT64 n = 0;
+    if (memory) memory->get_AppMemoryUsageLimit(&n);
+    return n;
+}
+static uint64_t usage() {
+    UINT64 n = 0;
+    if (memory) memory->get_AppMemoryUsage(&n);
+    return n;
+}
+
+struct Report {
+    wstring title, package, engine, abi, error;
+    bool runnable = false;
+    void read(const char* json) {
+        error = L"Could not read the APK report.";
+        if (!json) return;
+        ComPtr<J::IJsonObjectStatics> parser;
+        ComPtr<J::IJsonObject> obj;
+        auto text = wide(json);
+        HString input;
+        if (FAILED(input.Set(text.c_str(), UINT32(text.size()))) ||
+            FAILED(RoGetActivationFactory(HS(L"Windows.Data.Json.JsonObject"), IID_PPV_ARGS(&parser))) ||
+            FAILED(parser->Parse(input.Get(), &obj))) return;
+        auto field = [&](HSTRING key) -> wstring {
+            HString v;
+            if (FAILED(obj->GetNamedString(key, v.GetAddressOf()))) return {};
+            return v.GetRawBuffer(nullptr);
+        };
+        auto yes = [&](HSTRING key) {
+            boolean b = false;
+            return SUCCEEDED(obj->GetNamedBoolean(key, &b)) && b;
+        };
+        title = field(HS(L"label"));
+        if (yes(HS(L"ok"))) package = field(HS(L"package"));
+        engine = field(HS(L"engine"));
+        abi = field(HS(L"abi"));
+        runnable = yes(HS(L"ok")) && yes(HS(L"runnable")) && yes(HS(L"supported"));
+        error = field(HS(L"error"));
+        if (!runnable && error.empty()) error = field(HS(L"reason"));
+        if (!runnable && error.empty()) error = L"This APK needs a different processor or engine.";
+    }
+};
+
+#include "Library.h"
+#include "GuestPicker.h"
+
+// megler_run owns its threads until process exit. Give callbacks process
+// lifetime too, and never recycle the runtime for a second APK.
+struct Session {
+    Keyboard keyboard;
+    GuestPicker guestPicker;
+    string apk;
+    Report report;
+    bool safeStart = false;
+    int width, height, rotation = 0;
+    volatile LONG orientation = MEGLER_ORIENTATION_UNSPECIFIED, bars = 0;
+    static void orient(void* ctx, int request) {
+        InterlockedExchange(&static_cast<Session*>(ctx)->orientation, request);
+    }
+    static void systemBars(void* ctx, int requested) {
+        InterlockedExchange(&static_cast<Session*>(ctx)->bars, requested);
+    }
+    HANDLE worker = nullptr;
+    volatile LONG ended = 0;
+    char endText[4096]{};
+    static void exited(void* ctx, int code, const char* reason) {
+        auto* s = static_cast<Session*>(ctx);
+        if (reason && *reason) snprintf(s->endText, sizeof(s->endText), "%s\n\nExit code %d", reason, code);
+        else if (code) snprintf(s->endText, sizeof(s->endText), "Exit code %d", code);
+        InterlockedExchange(&s->ended, 1);
+    }
+    static DWORD WINAPI inspect(void* ctx) {
+        auto* s = static_cast<Session*>(ctx);
+        HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
+        char* data = megler_apk_report(s->apk.c_str());
+        s->report.read(data);
+        megler_free(data);
+        if (SUCCEEDED(hr)) RoUninitialize();
+        return 0;
+    }
+    static DWORD WINAPI launch(void* ctx) {
+        auto* s = static_cast<Session*>(ctx);
+        HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
+        megler_run_config cfg{};
+        cfg.apk_path = s->apk.c_str();
+        cfg.wp81_safe_start = s->safeStart;
+        cfg.width = s->width;
+        cfg.height = s->height;
+        cfg.density_dpi = 213;
+        cfg.user = s;
+        cfg.on_exit = exited;
+        cfg.display.user = s;
+        cfg.display.orientation = orient;
+        cfg.bars = {s, systemBars};
+        cfg.window.present_pixels = Output::pixels;
+        cfg.window.present_pixels_part = Output::pixelsPart;
+        cfg.audio = audio();
+        cfg.media = megler::app::MediaHost::shared().callbacks();
+        megler::app::platform::preferSoftwareAvc = s->safeStart || s->report.package == L"com.facebook.lite";
+        cfg.codec = megler::app::CodecHost::shared().callbacks();
+        cfg.system.user = &s->guestPicker;
+        cfg.system.pick = GuestPicker::post;
+        cfg.keyboard = {&s->keyboard, Keyboard::show, Keyboard::hide, nullptr, nullptr};
+        auto& gfx = megler::app::GfxHost::shared();
+        gfx.setDrawing(megler::app::GfxHost::Drawing::graphicsProcessor);
+        gfx.setLog([](const char* line, void*) { logLine(1, line, nullptr); }, nullptr);
+        cfg.gfx = gfx.callbacks();
+        // Keep video inside its view. GL composition still needs CPU pixels.
+        gfx.setVideoUnder(false);
+        if (s->safeStart) cfg.gfx.present = nullptr;
+        else Output::connect(cfg.gfx);
+        cfg.gfx.window_frame = nullptr;
+        cfg.gfx.gl_frame = nullptr;
+        bool ok = megler_run(&cfg);
+        if (!ok) exited(s, -1, megler_last_error());
+        if (SUCCEEDED(hr)) RoUninitialize();
+        return 0;
+    }
+};
+
+class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOriginateError>, C::IFrameworkView> {
+    InspectableClass(L"Megler.Phone.View", BaseTrust)
+    ComPtr<U::ICoreWindow> window;
+    ComPtr<C::ICoreApplication> app;
+    ComPtr<S::IStorageFolder> local;
+    ComPtr<F::IAsyncOperation<S::StorageFile*>> copy;
+    ComPtr<B::IHardwareButtonsStatics> buttons;
+    Output ui;
+    Network network;
+    ULONGLONG startedAt = 0;
+    unsigned elapsed = 0;
+    bool sampled = false, showingStartup = false;
+    Session* session = new Session{};
+    wstring dataDir, installDir, message;
+    size_t selected = 0;
+    UINT32 errorPage = 0, errorPages = 1;
+    enum State { Ready, Copying, Scanning, Checking, Inspecting, Starting, Playing, Finished } state = Ready;
+    bool closed = false, visible = true, initialized = false, canRun = false, suspended = false;
+    bool active() const { return state == Playing || state == Starting; }
+
+    bool barHidden = false;
+    void statusBar(bool hide) {
+        if (barHidden == hide) return;
+        namespace VM = W::UI::ViewManagement;
+        ComPtr<VM::IStatusBarStatics> factory;
+        ComPtr<VM::IStatusBar> bar;
+        ComPtr<F::IAsyncAction> action;
+        if (SUCCEEDED(RoGetActivationFactory(HS(L"Windows.UI.ViewManagement.StatusBar"), IID_PPV_ARGS(&factory))) &&
+            SUCCEEDED(factory->GetForCurrentView(&bar)) && bar) {
+            if (hide) bar->HideAsync(&action);
+            else bar->ShowAsync(&action);
+        }
+        barHidden = hide;
+    }
+    void updateDisplay() {
+        int turn = requestedTurn(InterlockedCompareExchange(&session->orientation,0,0), session->rotation);
+        int bars = InterlockedCompareExchange(&session->bars,0,0);
+        statusBar(turn || (bars & (MEGLER_BAR_STATUS | MEGLER_BAR_NAVIGATION)));
+        if (turn == session->rotation) return;
+        cancelTouches();
+        session->rotation = turn;
+        session->width = turn & 1 ? ui.heightPx : ui.widthPx;
+        session->height = turn & 1 ? ui.widthPx : ui.heightPx;
+        Output::turnTo(turn);
+        megler_set_surface(session->width, session->height, 213, turn);
+        ui.dirty = true;
+    }
+    HRESULT setup() {
+        ComPtr<S::IApplicationDataStatics> store;
+        ComPtr<S::IApplicationData> data;
+        CHECK(RoGetActivationFactory(HS(L"Windows.Storage.ApplicationData"), IID_PPV_ARGS(&store)));
+        CHECK(store->get_Current(&data));
+        CHECK(data->get_LocalFolder(&local));
+        CHECK(path(local.Get(), dataDir));
+        ComPtr<A::IPackageStatics> packages;
+        ComPtr<A::IPackage> package;
+        ComPtr<S::IStorageFolder> root;
+        CHECK(RoGetActivationFactory(HS(L"Windows.ApplicationModel.Package"), IID_PPV_ARGS(&packages)));
+        CHECK(packages->get_Current(&package));
+        CHECK(package->get_InstalledLocation(&root));
+        CHECK(path(root.Get(), installDir));
+        RoGetActivationFactory(HS(L"Windows.System.MemoryManager"), IID_PPV_ARGS(&memory));
+        logFile = CreateFile2((dataDir + L"\\megler.log").c_str(), GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, nullptr);
+        megler::app::platform::dataDir = dataDir;
+        megler::app::shellLog::sink = [](const char* line) { logLine(1,line,nullptr); };
+        auto dataPath = utf8(dataDir), packagePath = utf8(installDir);
+        megler_config cfg{};
+        cfg.data_dir = dataPath.c_str();
+        cfg.package_dir = packagePath.c_str();
+        cfg.log = logLine;
+        cfg.memory_limit = memory ? limit : nullptr;
+        cfg.memory_usage = memory ? usage : nullptr;
+        canRun = megler_init(&cfg);
+        if (canRun) { ui.readTheme(); network.start(); }
+        initialized = true;
+        catalog.startupRoot = dataDir;
+        refresh(L"");
+        return S_OK;
+    }
+#include "Launcher.inl"
+    void start(State next, LPTHREAD_START_ROUTINE fn) {
+        state = next;
+        ui.dirty = true;
+        message.clear();
+        session->worker = CreateThread(nullptr, 0, fn, next == Scanning ? (void*)&catalog : (void*)session, 0, nullptr);
+        if (!session->worker) {
+            state = Ready;
+            message = L"Could not start a worker thread.";
+        }
+    }
+    HRESULT pick() {
+        ComPtr<IInspectable> raw;
+        ComPtr<S::Pickers::IFileOpenPicker> picker;
+        ComPtr<S::Pickers::IFileOpenPicker2> continuation;
+        CHECK(RoActivateInstance(HS(L"Windows.Storage.Pickers.FileOpenPicker"), &raw));
+        CHECK(raw.As(&picker));
+        CHECK(raw.As(&continuation));
+        ComPtr<F::Collections::IVector<HSTRING>> types;
+        CHECK(picker->get_FileTypeFilter(&types));
+        CHECK(types->Append(HS(L".apk")));
+        return continuation->PickSingleFileAndContinue();
+    }
+    HRESULT activation(A::Activation::IActivatedEventArgs* args) {
+        CHECK(window->Activate());
+        visible = true;
+        ui.dirty = true;
+        ComPtr<A::Activation::IFileOpenPickerContinuationEventArgs> picked;
+        args->QueryInterface(IID_PPV_ARGS(&picked));
+        UINT32 request = 0;
+        bool tagged = picked && GuestPicker::tagged(args,request);
+        if (picked && session->guestPicker.current() == GuestPicker::Waiting) {
+            auto& guest = session->guestPicker;
+            HRESULT hr = tagged && request == guest.id ? guest.selected(picked.Get()) : E_UNEXPECTED;
+            if (FAILED(hr)) guest.failed(hr);
+            if (state == Playing) {
+                megler_set_paused(suspended);
+                megler_set_focused(!suspended);
+            }
+            return S_OK;
+        }
+        if (tagged) {
+            message = L"Windows closed the Android session. Reopen the app to pick again.";
+            return S_OK;
+        }
+        if (active() || state == Finished || state == Copying) return S_OK;
+        ComPtr<A::Activation::ILaunchActivatedEventArgs> launched;
+        if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&launched)))) {
+            HString id;
+            CHECK(launched->get_TileId(id.GetAddressOf()));
+            wstring key = id.Get() ? id.GetRawBuffer(nullptr) : L"";
+            if (key.find(L"apk") == 0 && (state == Ready || state == Scanning)) {
+                pendingTile = key;
+                openTile();
+            }
+            return S_OK;
+        }
+        if (tileOp || state == Inspecting || state == Checking) return S_OK;
+        ComPtr<A::Activation::IFileActivatedEventArgs> opened;
+        ComPtr<S::IStorageFile> file;
+        if (picked) {
+            ComPtr<F::Collections::IVectorView<S::StorageFile*>> entries;
+            CHECK(picked->get_Files(&entries));
+            UINT32 count = 0;
+            if (!entries || FAILED(entries->get_Size(&count)) || !count) return S_OK;
+            CHECK(entries->GetAt(0, &file));
+        } else if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&opened)))) {
+            ComPtr<F::Collections::IVectorView<S::IStorageItem*>> entries;
+            ComPtr<S::IStorageItem> item;
+            CHECK(opened->get_Files(&entries));
+            CHECK(entries->GetAt(0, &item));
+            CHECK(item.As(&file));
+        } else return S_OK;
+        HString type;
+        CHECK(file->get_FileType(type.GetAddressOf()));
+        if (_wcsicmp(type.GetRawBuffer(nullptr), L".apk")) return E_INVALIDARG;
+        // The OS may restart us for the continuation. Keep the launch-time
+        // inspection running until it finishes, then consume the copy result.
+        ComPtr<S::IStorageItem> source;
+        HString filename;
+        CHECK(file.As(&source));
+        CHECK(source->get_Name(filename.GetAddressOf()));
+        CHECK(file->CopyOverload(local.Get(), filename.Get(), S::NameCollisionOption_GenerateUniqueName, &copy));
+        state = Copying;
+        ui.dirty = true;
+        return S_OK;
+    }
+    void tick() {
+        if (networkDirty) network.update();
+        if (active() && !ui.frames) {
+            unsigned seconds = unsigned((GetTickCount64()-startedAt)/1000);
+            if (seconds != elapsed) { elapsed = seconds; ui.dirty = true; }
+            if (!sampled && state == Playing && elapsed >= 15 && megler_running()) {
+                sampled = true;
+                logLine(1,"No first frame after 15 seconds. Collecting thread stacks.",nullptr);
+                megler_say_stacks();
+            }
+        }
+        if (state == Ready && !details && noticeUntil && GetTickCount64() >= noticeUntil) {
+            noticeUntil = 0;
+            message.clear();
+            ui.dirty = true;
+        }
+        if (tileOp) {
+            pollTile();
+            if (!tileOp) openTile();
+            return;
+        }
+        if (session->worker) {
+            if (WaitForSingleObjectEx(session->worker, 0, FALSE) != WAIT_OBJECT_0) return;
+            CloseHandle(session->worker);
+            session->worker = nullptr;
+            if (state == Scanning) {
+                state = Ready;
+                for (size_t i=3; i<catalog.items.size(); ++i)
+                    if (catalog.items[i].path == imported) {
+                        scroll = std::min(float(i-3)*row, limitScroll());
+                        message = L"Added " + catalog.items[i].title;
+                    }
+                imported.clear();
+                ui.dirty = true;
+                openTile();
+                return;
+            }
+            if (state == Checking) {
+                state = Ready;
+                confirming = validPackage(session->report.package);
+                if (!confirming) message = L"Could not identify this app.";
+                else if (megler_clear_data_asked(utf8(session->report.package).c_str())) {
+                    confirming = false;
+                    message = L"Data is already set to clear on next launch.";
+                }
+                ui.dirty = true;
+                return;
+            }
+            if (state == Inspecting) {
+                state = Ready;
+                if (!canRun || !session->report.runnable) {
+                    message = canRun ? session->report.error : L"Guest code is unavailable on this phone.";
+                    ui.dirty = true;
+                    return;
+                }
+                session->width = ui.widthPx;
+                session->height = ui.heightPx;
+                startedAt = GetTickCount64();
+                start(Starting, Session::launch);
+                // The guest owns its APK path and report. There is no return to
+                // the library in this process once launching has succeeded.
+                if (state == Starting) std::vector<Entry>().swap(catalog.items);
+                return;
+            }
+            if (state == Starting) {
+                state = Playing;
+                if (InterlockedCompareExchange(&session->ended, 0, 0)) return;
+                megler_set_paused(!visible || suspended);
+                megler_set_focused(visible && !suspended);
+            }
+            ui.dirty = true;
+        }
+        if (state == Copying) {
+            ComPtr<IAsyncInfo> status;
+            AsyncStatus value{};
+            if (SUCCEEDED(copy.As(&status)) && SUCCEEDED(status->get_Status(&value)) && value == AsyncStatus::Started) return;
+            ComPtr<S::IStorageFile> file;
+            ComPtr<S::IStorageItem> item;
+            HString name;
+            HRESULT hr = copy->GetResults(&file);
+            copy.Reset();
+            if (SUCCEEDED(hr) && file && SUCCEEDED(file.As(&item)) && SUCCEEDED(item->get_Path(name.GetAddressOf())))
+                refresh(name.GetRawBuffer(nullptr));
+            else {
+                state = Ready;
+                message = L"APK copy failed. Check the free space on the phone.";
+                ui.dirty = true;
+            }
+        }
+        if (state == Playing && InterlockedCompareExchange(&session->ended, 0, 0)) {
+            state = Finished;
+            statusBar(false);
+            closeStartup();
+            message = wide(session->endText);
+            const wstring separator = L" | caused by ";
+            auto cause = message.rfind(separator);
+            if (cause != wstring::npos)
+                message = message.substr(cause + separator.size()) + L"\n\n" + message.substr(0, cause);
+            char tls[sizeof(lastTLS)];
+            AcquireSRWLockShared(&logLock);
+            memcpy(tls,lastTLS,sizeof(tls));
+            ReleaseSRWLockShared(&logLock);
+            if (*tls) message += L"\n\nLast TLS rejection\n" + wide(tls);
+            if (!message.empty()) message += L"\n\n";
+            message += L"Reopen Megler to start another app.";
+            ui.dirty = true;
+        }
+        if (state == Playing) {
+            updateDisplay();
+            auto& guest = session->guestPicker;
+            if (guest.current() == GuestPicker::Requested) {
+                cancelTouches();
+                session->keyboard.close(ui,true);
+            }
+            HRESULT hr = guest.poll();
+            if (FAILED(hr)) guest.failed(hr);
+            ui.frame();
+            if (ui.frames && showingStartup) closeStartup();
+            session->keyboard.update(ui);
+        }
+    }
+    void closeStartup() {
+        tracking = false;
+        showingStartup = false;
+        errorPage = 0;
+        errorPages = 1;
+        ui.dirty = true;
+    }
+    void showStartup() {
+        // Freeze the text while the user pages through it. Reopen to refresh.
+        char stage[sizeof(launchStage)], method[sizeof(launchMethod)], stack[sizeof(launchStack)];
+        AcquireSRWLockShared(&logLock);
+        memcpy(stage,launchStage,sizeof(stage));
+        memcpy(method,launchMethod,sizeof(method));
+        memcpy(stack,launchStack,sizeof(stack));
+        ReleaseSRWLockShared(&logLock);
+        message = session->report.title + (session->safeStart ? L" (safe start)" : L"") +
+                  L"  " + std::to_wstring(elapsed) + L" s\n" + wide(stage) + L"\n\n" + wide(method);
+        if (stack[0]) message += L"\n\nMain thread at startup" + wide(stack);
+        else message += L"\n\nNo stack available yet. Go back and reopen to refresh.";
+        if (!session->safeStart) message += L"\n\nIf startup stays here, reopen Megler and choose … then safe start. This keeps app data.";
+        showingStartup = true;
+        errorPage = 0;
+        ui.dirty = true;
+    }
+    void showExit() {
+        // Page by measured lines rather than guessing how many characters fit.
+        const float top = 122, bottom = ui.height - 88;
+        ui.label(showingStartup ? L"startup" : L"app closed",15,40,42,ui.ink(),324);
+        ui.label(session->report.title,18,96,15,ui.highlight(),222);
+        ComPtr<IDWriteTextFormat> format;
+        ComPtr<IDWriteTextLayout> layout;
+        if (SUCCEEDED(ui.fonts->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 16, L"en-US", &format)) &&
+            SUCCEEDED(format->SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 21, 16)) &&
+            SUCCEEDED(ui.fonts->CreateTextLayout(message.data(), UINT32(message.size()), format.Get(),
+                                               320, 65536, &layout))) {
+            DWRITE_TEXT_METRICS metrics{};
+            layout->GetMetrics(&metrics);
+            UINT32 lines = std::max(1u, UINT32((bottom - top) / 21));
+            errorPages = std::max(1u, (metrics.lineCount + lines - 1) / lines);
+            errorPage %= errorPages;
+            ui.target->PushAxisAlignedClip(D2D1::RectF(20, top, 340, top + 21 * lines), D2D1_ANTIALIAS_MODE_ALIASED);
+            ui.brush->SetColor(D2D1::ColorF(ui.ink()));
+            ui.target->DrawTextLayout(D2D1::Point2F(20, top - 21.0f * lines * errorPage), layout.Get(), ui.brush.Get());
+            ui.target->PopAxisAlignedClip();
+        } else ui.label(message, 20, top, 17, ui.ink(), 320, (bottom - top) / 17);
+        if (errorPages > 1) {
+            ui.label(std::to_wstring(errorPage+1)+L" of "+std::to_wstring(errorPages),255,96,15,ui.muted(),90);
+            command(L"previous",18,ui.height-77,108);
+            command(L"next",134,ui.height-77,94);
+        }
+        command(showingStartup ? L"back" : L"close",errorPages>1?236:18,ui.height-77,errorPages>1?106:324);
+    }
+    void reportInput(int phase, UINT32 id, float x, float y) {
+        if (!phase) {
+            if (!tracking) { tracking=true; finger=id; downX=x; downY=y; }
+            return;
+        }
+        if (!tracking || id!=finger || phase<2) return;
+        tracking=false;
+        if (phase!=2) return;
+        float dx=x-downX, dy=y-downY;
+        bool report = showingStartup || state==Finished;
+        int step=0;
+        if (report && errorPages>1 && fabsf(dx)>52 && fabsf(dx)>fabsf(dy))
+            step=dx<0 ? 1 : -1;
+        else if (fabsf(dx)<12 && fabsf(dy)<12 && x>=18 && x<342 && y>=ui.height-77 && y<ui.height-29) {
+            if (!report) { showStartup(); return; }
+            if (errorPages==1 || x>=236) {
+                if (showingStartup) closeStartup();
+                else closed=true;
+                return;
+            }
+            if (x<126) step=-1;
+            else if (x>=134 && x<228) step=1;
+        }
+        if (step) {
+            errorPage = step>0 ? (errorPage+1)%errorPages : (errorPage+errorPages-1)%errorPages;
+            ui.dirty=true;
+        }
+    }
+    void paint() {
+        if (state == Playing && ui.frames) {
+            if (session->safeStart) ui.nonblocking = false;
+            ui.uploadFrame();
+            if (session->keyboard.visible) {
+                ui.target->BeginDraw();
+                // The keyboard's coordinate system is the same as hit testing below.
+                float ratio = ui.height / 360;
+                D2D1::Matrix3x2F m = D2D1::Matrix3x2F::Identity();
+                switch (session->rotation) {
+                    case 1: m = {0, ratio, -1, 0, 360, 0}; break;
+                    case 2: m = {-1, 0, 0, -1, 360, ui.height}; break;
+                    case 3: m = {0, -ratio, 1, 0, 0, ui.height}; break;
+                }
+                ui.target->SetTransform(m);
+                session->keyboard.draw(ui, session->rotation & 1 ? 360 : ui.height);
+                ui.target->SetTransform(D2D1::Matrix3x2F::Identity());
+            }
+            if (SUCCEEDED(ui.present(session->keyboard.visible))) return;
+            ui = Output{};
+            if (FAILED(ui.create(window.Get()))) closed = true;
+            return;
+        }
+        ui.target->BeginDraw();
+        ui.target->Clear(D2D1::ColorF(ui.paper()));
+        if (state == Ready) drawLibrary();
+        else {
+            ui.label(L"MEGLER",18,24,15,ui.ink());
+            ui.label(L"0.1.957.30",253,24,14,ui.muted(),90);
+            if (state == Finished || showingStartup) {
+                showExit();
+            } else if (active()) {
+                char stage[sizeof(launchStage)], method[sizeof(launchMethod)];
+                AcquireSRWLockShared(&logLock);
+                memcpy(stage,launchStage,sizeof(stage));
+                memcpy(method,launchMethod,sizeof(method));
+                ReleaseSRWLockShared(&logLock);
+                ui.label(session->report.title,15,42,38,ui.ink(),324);
+                ui.label(stage[0] ? wide(stage) : L"Starting app…",18,118,19,ui.ink(),324,4);
+                ui.label(std::to_wstring(elapsed) + (session->safeStart ? L" s   Safe start" : L" s"),18,210,17,ui.highlight(),230);
+                if (network.access == MEGLER_NETWORK_NONE) ui.label(L"Offline",250,210,17,ui.muted(),90);
+                if (elapsed >= 10 && method[0]) ui.label(wide(method),18,252,16,ui.muted(),324,12);
+                if (sampled) command(L"startup details",18,ui.height-77,324);
+            } else {
+                ui.label(state == Scanning ? L"Loading apps…" : state == Copying ? L"Copying APK…" : (state == Checking || state == Inspecting) ? L"Reading APK…" :
+                         L"Starting app…", 20, 160, 20, ui.ink());
+            }
+        }
+        if (FAILED(ui.present())) {
+            if (state == Ready) for (auto& e : catalog.items) e.icon.Reset();
+            ui = Output{};
+            if (FAILED(ui.create(window.Get()))) closed = true;
+        }
+    }
+    struct Sample { UINT64 time; F::Point pt; };
+    std::vector<Sample> history;
+    struct Contact {
+        bool active = false, keyboard = false;
+        UINT32 id = 0;
+        UINT64 stamp = 0;
+        F::Point last{};
+        int key = -1;
+    } fingers[10];
+    void cancelTouches() {
+        for (int i = 0; i < 10; ++i) {
+            auto& f = fingers[i];
+            if (f.active && !f.keyboard) megler_touch(3, i, 0, 0);
+            f.active = false;
+        }
+        session->keyboard.pressed = -1;
+    }
+    void input(U::IPointerEventArgs* args, int phase, UINT32 id, UINT64 stamp, F::Point pos, F::Rect bounds) {
+        auto& kb = session->keyboard;
+        int i = 0;
+        while (i < 10 && (!fingers[i].active || fingers[i].id != id)) ++i;
+        float x = pos.X / bounds.Width, y = pos.Y / bounds.Height;
+        guestPoint(session->rotation, x, y);
+        float keyboardBottom = session->rotation & 1 ? 360 : ui.height;
+        x *= 360;
+        y *= keyboardBottom;
+        if (phase == 0) {
+            if (i != 10) return;
+            for (i = 0; i < 10 && fingers[i].active; ++i) {}
+            if (i == 10) return;
+            bool onKeys = kb.visible && y >= keyboardBottom - Keyboard::height;
+            fingers[i] = {true, onKeys, id, stamp, pos, onKeys ? kb.hit(x, y) : -1};
+            if (onKeys) { kb.pressed = fingers[i].key; ui.dirty = true; }
+        }
+        if (i == 10) return; // hover or capture lost after release
+        auto& f = fingers[i];
+        if (f.keyboard) {
+            if (phase >= 2) {
+                int key = f.key;
+                f.active = false;
+                kb.pressed = -1;
+                if (phase == 2 && kb.visible && key == kb.hit(x, y)) kb.type(ui, key);
+                ui.dirty = true;
+            }
+            return;
+        }
+        auto send = [&](int action, F::Point pt) {
+            if (action == 1 && f.last.X == pt.X && f.last.Y == pt.Y) return;
+            float u = pt.X / bounds.Width, v = pt.Y / bounds.Height;
+            guestPoint(session->rotation, u, v);
+            megler_touch(action, i, u * session->width, v * session->height);
+            f.last = pt;
+        };
+        if (phase == 1 || phase == 2) {
+            // Windows may batch an entire swipe between two display refreshes.
+            ComPtr<F::Collections::IVector<W::UI::Input::PointerPoint*>> points;
+            UINT32 n = 0;
+            if (SUCCEEDED(args->GetIntermediatePoints(&points)) && points && SUCCEEDED(points->get_Size(&n)) && n > 1) {
+                history.clear();
+                history.reserve(n);
+                for (UINT32 j = 0; j < n; ++j) {
+                    ComPtr<W::UI::Input::IPointerPoint> q;
+                    UINT32 other; Sample s;
+                    if (SUCCEEDED(points->GetAt(j, &q)) && q && SUCCEEDED(q->get_PointerId(&other)) && other == id &&
+                        SUCCEEDED(q->get_Timestamp(&s.time)) && s.time > f.stamp && s.time < stamp &&
+                        SUCCEEDED(q->get_Position(&s.pt))) history.push_back(s);
+                }
+                std::sort(history.begin(), history.end(), [](const Sample& a, const Sample& b) { return a.time < b.time; });
+                for (auto& s : history) send(1, s.pt);
+            }
+            if (stamp > f.stamp) f.stamp = stamp;
+            send(1, pos);
+        }
+        if (phase != 1) send(phase, pos);
+        if (phase >= 2) f.active = false;
+    }
+    HRESULT pointer(U::IPointerEventArgs* args, int phase) {
+        ComPtr<W::UI::Input::IPointerPoint> p;
+        CHECK(args->get_CurrentPoint(&p));
+        F::Point pos{};
+        F::Rect bounds{};
+        UINT32 id = 0;
+        CHECK(p->get_Position(&pos));
+        CHECK(p->get_PointerId(&id));
+        CHECK(window->get_Bounds(&bounds));
+        if (bounds.Width <= 0 || bounds.Height <= 0) return S_OK;
+        float x = pos.X * 360 / bounds.Width, y = pos.Y * ui.height / bounds.Height;
+        if (state == Finished || (state==Playing && !ui.frames && sampled)) {
+            reportInput(phase,id,x,y);
+        } else if (state == Playing && megler_running()) {
+            UINT64 stamp = 0;
+            p->get_Timestamp(&stamp);
+            input(args, phase, id, stamp, pos, bounds);
+        } else if (state == Ready) {
+            libraryInput(phase,id,x,y);
+        }
+        return S_OK;
+    }
+    HRESULT listen() {
+        EventRegistrationToken t{};
+        using Pointer = F::ITypedEventHandler<U::CoreWindow*, U::PointerEventArgs*>;
+        auto handler = [this](int phase) {
+            return Callback<Pointer>([this, phase](U::ICoreWindow*, U::IPointerEventArgs* e) { return pointer(e, phase); });
+        };
+        CHECK(window->add_PointerPressed(handler(0).Get(), &t));
+        CHECK(window->add_PointerMoved(handler(1).Get(), &t));
+        CHECK(window->add_PointerReleased(handler(2).Get(), &t));
+        CHECK(window->add_PointerCaptureLost(handler(3).Get(), &t));
+        CHECK(window->add_VisibilityChanged(Callback<F::ITypedEventHandler<U::CoreWindow*, U::VisibilityChangedEventArgs*>>(
+            [this](U::ICoreWindow*, U::IVisibilityChangedEventArgs* e) -> HRESULT {
+                boolean shown = false;
+                e->get_Visible(&shown);
+                visible = shown;
+                if (shown && canRun) ui.readTheme();
+                if (!shown) { tracking = false; ui.retries = 0; }
+                if (!shown && state == Playing) cancelTouches();
+                ui.dirty = true;
+                if (state == Playing) {
+                    megler_set_paused(!visible || suspended);
+                    megler_set_focused(visible && !suspended);
+                }
+                return S_OK;
+            }).Get(), &t));
+        CHECK(window->add_Closed(Callback<F::ITypedEventHandler<U::CoreWindow*, U::CoreWindowEventArgs*>>(
+            [this](U::ICoreWindow*, U::ICoreWindowEventArgs*) -> HRESULT { closed = true; return S_OK; }).Get(), &t));
+        CHECK(RoGetActivationFactory(HS(L"Windows.Phone.UI.Input.HardwareButtons"), IID_PPV_ARGS(&buttons)));
+        CHECK(buttons->add_BackPressed(Callback<F::IEventHandler<B::BackPressedEventArgs*>>(
+            [this](IInspectable*, B::IBackPressedEventArgs* e) -> HRESULT {
+                if (tileOp) return e->put_Handled(true);
+                if (showingStartup) {
+                    closeStartup();
+                    return e->put_Handled(true);
+                }
+                if (state == Ready && details) {
+                    if (confirming) confirming = false;
+                    else details = false;
+                    message.clear();
+                    ui.dirty = true;
+                    return e->put_Handled(true);
+                }
+                if (state == Finished && errorPage) {
+                    --errorPage;
+                    ui.dirty = true;
+                    return e->put_Handled(true);
+                }
+                if (state == Playing && session->keyboard.visible) {
+                    session->keyboard.close(ui, true);
+                    return e->put_Handled(true);
+                }
+                if (state == Playing && megler_back(80, 300) != MEGLER_BACK_LEAVE) return e->put_Handled(true);
+                closed = true;
+                return e->put_Handled(true);
+            }).Get(), &t));
+        return S_OK;
+    }
+public:
+    HRESULT STDMETHODCALLTYPE Initialize(C::ICoreApplicationView* view) override {
+        EventRegistrationToken t{};
+        CHECK(RoGetActivationFactory(HS(L"Windows.ApplicationModel.Core.CoreApplication"), IID_PPV_ARGS(&app)));
+        CHECK(view->add_Activated(Callback<F::ITypedEventHandler<C::CoreApplicationView*, A::Activation::IActivatedEventArgs*>>(
+            [this](C::ICoreApplicationView*, A::Activation::IActivatedEventArgs* args) -> HRESULT {
+                if (FAILED(activation(args))) { message = L"Could not open that APK."; ui.dirty = true; }
+                return S_OK;
+            }).Get(), &t));
+        CHECK(app->add_Suspending(Callback<F::IEventHandler<A::SuspendingEventArgs*>>(
+            [this](IInspectable*, A::ISuspendingEventArgs*) -> HRESULT {
+                suspended = true;
+                if (state == Playing) {
+                    cancelTouches();
+                    megler_set_paused(true);
+                    megler_set_focused(false);
+                    megler_settle_databases(250);
+                    megler_settle_files();
+                }
+                if (logFile != INVALID_HANDLE_VALUE) FlushFileBuffers(logFile);
+                ui.trim();
+                return S_OK;
+            }).Get(), &t));
+        return app->add_Resuming(Callback<F::IEventHandler<IInspectable*>>(
+            [this](IInspectable*, IInspectable*) -> HRESULT {
+                suspended = false;
+                if (canRun) ui.readTheme();
+                InterlockedExchange(&networkDirty,1);
+                ui.dirty = true;
+                if (state == Playing) {
+                    megler_resume_databases();
+                    megler_set_paused(!visible);
+                    megler_set_focused(visible);
+                }
+                return S_OK;
+            }).Get(), &t);
+    }
+    HRESULT STDMETHODCALLTYPE SetWindow(U::ICoreWindow* w) override {
+        window = w;
+        CHECK(ui.create(w));
+        CHECK(listen());
+        return setup();
+    }
+    HRESULT STDMETHODCALLTYPE Load(HSTRING) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE Run() override {
+        ComPtr<U::ICoreDispatcher> dispatcher;
+        CHECK(window->get_Dispatcher(&dispatcher));
+        while (!closed) {
+            CHECK(dispatcher->ProcessEvents(visible && !suspended ? U::CoreProcessEventsOption_ProcessAllIfPresent :
+                                                      U::CoreProcessEventsOption_ProcessOneAndAllPending));
+            if (!visible || suspended || closed) continue;
+            if (ui.retries) {
+                Sleep(1);
+                if (FAILED(ui.submit())) {
+                    if (state == Ready) for (auto& e : catalog.items) e.icon.Reset();
+                    ui = Output{};
+                    if (FAILED(ui.create(window.Get()))) closed = true;
+                }
+                continue;
+            }
+            tick();
+            if (ui.dirty) paint();
+            else if (state == Playing) Output::waitFrame();
+            else Sleep(25);
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE Uninitialize() override {
+        network.stop();
+        if (initialized && megler_running()) megler_stop();
+        if (logFile != INVALID_HANDLE_VALUE) FlushFileBuffers(logFile);
+        return S_OK;
+    }
+};
+class Source final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOriginateError>, C::IFrameworkViewSource> {
+    InspectableClass(L"Megler.Phone.App", BaseTrust)
+public:
+    HRESULT STDMETHODCALLTYPE CreateView(C::IFrameworkView** view) override {
+        return Make<View>().CopyTo(view);
+    }
+};
+int run() {
+    ComPtr<C::ICoreApplication> app;
+    CHECK(RoGetActivationFactory(HS(L"Windows.ApplicationModel.Core.CoreApplication"), IID_PPV_ARGS(&app)));
+    return app->Run(Make<Source>().Get());
+}
+}
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
+    if (FAILED(hr)) return hr;
+    int result = phone::run();
+    RoUninitialize();
+    return result;
+}

@@ -10,6 +10,23 @@ bool mg_webp_is(const void *data, size_t size)
 #if defined(MG_HAVE_WEBP) && MG_HAVE_WEBP
 
 #include "src/webp/decode.h"
+#ifdef MG_WP81
+#include "../host/mg_host.h"
+
+/* Large lossy images can split entropy decoding and row reconstruction.
+ * Leave two cores for the foreground and rendering. Parallel requests
+ * never queue behind another decoder or each spawn their own helper. */
+static volatile i32 g_webp_helper;
+static bool take_helper(const WebPBitstreamFeatures *f, int rows)
+{
+    u64 limit;
+    if (f->format != 1 || f->width < 512 || (i64)rows * f->width < 512 * 1024 ||
+        mg_cpu_count() < 4 || g_webp_helper) return false;
+    limit = mg_mem_limit();
+    if (limit && mg_mem_usage() + (48ull << 20) >= limit) return false;
+    return mg_atomic_cas(&g_webp_helper, 0, 1) == 0;
+}
+#endif
 
 bool mg_webp_available(void) { return true; }
 
@@ -19,7 +36,7 @@ bool mg_webp_size(const void *data, size_t size, int *width, int *height)
 }
 
 /* One still picture, straight into the caller's memory, scaled by the decoder when the size asked for is not its own. */
-static bool decode_still(const u8 *data, size_t size, void *pixels, int width, int height, int stride)
+static bool decode_area(const u8 *data, size_t size, void *pixels, int width, int height, int stride, int x, int y, int w, int h)
 {
     WebPDecoderConfig config;
     bool ok;
@@ -29,13 +46,71 @@ static bool decode_still(const u8 *data, size_t size, void *pixels, int width, i
     config.output.u.RGBA.rgba = (uint8_t *)pixels;
     config.output.u.RGBA.stride = stride;
     config.output.u.RGBA.size = (size_t)stride * (size_t)height;
-    if (width != config.input.width || height != config.input.height) {
+    if (w && h) {
+        if (x > config.input.width - w || y > config.input.height - h) return false;
+        config.options.use_cropping = 1;
+        config.options.crop_left = x;
+        config.options.crop_top = y;
+        config.options.crop_width = w;
+        config.options.crop_height = h;
+    } else {
+        w = config.input.width;
+        h = config.input.height;
+    }
+    if (width != w || height != h) {
         config.options.use_scaling = 1;
         config.options.scaled_width = width;
         config.options.scaled_height = height;
     }
+#ifdef MG_WP81
+    config.options.use_threads = take_helper(&config.input, h);
+    if (config.options.use_threads) {
+        VP8StatusCode result = WebPDecode(data, size, &config);
+        mg_atomic_xchg(&g_webp_helper, 0);
+        if (result != VP8_STATUS_OUT_OF_MEMORY) {
+            WebPFreeDecBuffer(&config.output);
+            return result == VP8_STATUS_OK;
+        }
+        /* A helper needs its own stack and two more rows of macroblocks.
+           Retry with the caller's buffer alone if those cannot be made. */
+        config.options.use_threads = 0;
+    }
+#endif
     ok = WebPDecode(data, size, &config) == VP8_STATUS_OK;
     WebPFreeDecBuffer(&config.output);
+    return ok;
+}
+
+static bool decode_still(const u8 *data, size_t size, void *pixels, int width, int height, int stride)
+{
+    return decode_area(data, size, pixels, width, height, stride, 0, 0, 0, 0);
+}
+
+bool mg_webp_region(const void *data, size_t size, void *pixels, int width, int height, int stride, int x, int y, int w, int h)
+{
+    int dx = x & 1, dy = y & 1, row, pitch;
+    bool ok;
+    u8 *tile;
+    if (!data || !pixels || width <= 0 || height <= 0 || x < 0 || y < 0 || w < width || h < height ||
+        w > 16384 || h > 16384 || stride < width * 4) return false;
+    if (dx || dy) {
+        /* Lossless (VP8L) has no chroma grid. Its decoder accepts the
+           exact rectangle even at odd offsets, with no temporary bitmap. */
+        WebPBitstreamFeatures info;
+        if (WebPGetFeatures(data, size, &info) != VP8_STATUS_OK) return false;
+        if (info.format == 2) return decode_area(data, size, pixels, width, height, stride, x, y, w, h);
+    }
+    /* VP8 crops on even coordinates. Include the leading chroma pair for
+       subsampling, and discard the extra border for pixel-exact 1:1 tiles. */
+    if ((!dx && !dy) || (width < w && height < h))
+        return decode_area(data, size, pixels, width, height, stride, x - dx, y - dy, w + dx, h + dy);
+    pitch = (width + dx) * 4;
+    tile = (u8 *)malloc((size_t)pitch * (height + dy));
+    if (!tile) return false;
+    ok = decode_area(data, size, tile, width + dx, height + dy, pitch, x - dx, y - dy, w + dx, h + dy);
+    for (row = 0; ok && row < height; ++row)
+        memcpy((u8 *)pixels + (size_t)row * stride, tile + (size_t)(row + dy) * pitch + dx * 4, width * 4);
+    free(tile);
     return ok;
 }
 
@@ -133,6 +208,13 @@ bool mg_webp_decode(const void *data, size_t size, void *pixels, int width, int 
 #else
 
 bool mg_webp_available(void) { return false; }
+
+bool mg_webp_region(const void *data, size_t size, void *pixels, int width, int height, int stride, int x, int y, int w, int h)
+{
+    (void)data; (void)size; (void)pixels; (void)width; (void)height; (void)stride;
+    (void)x; (void)y; (void)w; (void)h;
+    return false;
+}
 
 bool mg_webp_size(const void *data, size_t size, int *width, int *height)
 {

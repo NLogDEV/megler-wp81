@@ -442,6 +442,9 @@ static void patch_plt(mg_lib *lib, u8 *seg, size_t size)
 {
     u32 n = lib->pltrelsz / sizeof(Elf32_Rel), i, count = 0;
     u32 *slots;
+#ifdef MG_WP81
+    u32 *entries, written = 0;
+#endif
     size_t off;
     char flag[96];
     if (!n) return;
@@ -453,6 +456,9 @@ static void patch_plt(mg_lib *lib, u8 *seg, size_t size)
     for (i = 0; i < n; i++)
         if (ELF_R_TYPE(lib->jmprel[i].r_info) == R_ARM_JUMP_SLOT) slots[count++] = lib->jmprel[i].r_offset;
     qsort(slots, count, sizeof(u32), by_u32);
+#ifdef MG_WP81
+    entries = (u32 *)mg_alloc(sizeof(u32) * n);
+#endif
     off = (size_t)(MG_ALIGN_UP((mg_addr)seg, 4) - (mg_addr)seg);
     for (; off + 12 <= size; off += 4) {
         u8 *p = seg + off;
@@ -476,9 +482,39 @@ static void patch_plt(mg_lib *lib, u8 *seg, size_t size)
         /* (Addresses of this copy's own, which another copy's differ in: ld/mg_ld_text.c.) */
         mg_patch_abs(lib, th + 8);
         mg_patch_abs(lib, p + 4);
+#ifdef MG_WP81
+        if (written < n) entries[written++] = (u32)off;
+#endif
         lib->stats.plt_entries++;
         off += 8;
     }
+#ifdef MG_WP81
+    /* Some linkers put a Thumb-to-ARM veneer in front of the PLT.
+       On WP8.1 the ARM ldr after bx pc can fault (libcrypto.so+0x99ac0).
+       Link the Thumb entry directly to our matching Thumb thunk. Leave
+       the separate ARM entry at +4 intact for callers already in ARM. */
+    if (written) {
+        off = (size_t)(MG_ALIGN_UP((mg_addr)seg, 4) - (mg_addr)seg);
+        for (; off + 16 <= size; off += 4) {
+            u8 *p = seg + off, *entry;
+            mg_addr th;
+            u32 target;
+            if (mg_rd32(p) != 0x46C04778u || mg_rd32(p + 4) != 0xE59FC000u ||
+                mg_rd32(p + 8) != 0xE08CF00Fu) continue;
+            /* ARM add pc, ip, pc sees the address of the veneer + 16. */
+            target = (u32)off + 16u + mg_rd32(p + 12);
+            if ((target & 3) || target > size - 12) continue;
+            entry = seg + target;
+            if (mg_rd32(entry) != 0xE51FF004u) continue;
+            th = mg_rd32(entry + 4);
+            if (!(th & 1)) continue;
+            /* Validate against the recorded PLT rewrites before using th. */
+            if (!is_jump_slot(entries, written, target)) continue;
+            t32_b_w(p, (mg_addr)p, th - 1);
+        }
+    }
+    free(entries);
+#endif
     free(slots);
 }
 
@@ -1595,6 +1631,199 @@ void mg_patch_unpacked(mg_lib *lib, u8 *p, size_t size)
                 (unsigned)lib->stats.unpacked_pages, (unsigned)lib->stats.packed_pages);
 }
 
+#ifdef MG_WP81
+#include "mg_wp81_barrier.h"
+#include "mg_wp81_div.h"
+#include "mg_wp81_translate.h"
+
+static void phone_translate(mg_lib *lib, u8 *seg, size_t size)
+{
+    u8 code[WP_LEAF_MAX * 6];
+    size_t start=(size_t)(seg-lib->base), total=0;
+    unsigned count=0;
+    if (!lib->symtab) return;
+    for (u32 i=1; i<lib->nsyms && total<8192; i++) {
+        const ElfW(Sym) *s=&lib->symtab[i];
+        if (!s->st_shndx || ELF_ST_TYPE(s->st_info)!=STT_FUNC || (s->st_value&3) ||
+            s->st_value<start || s->st_value-start>=size || s->st_size>size-(s->st_value-start)) continue;
+        u8 *at=seg+(s->st_value-start);
+        size_t len=wp_translate(at,s->st_size,code);
+        if (!len) continue;
+        u8 *tr=mg_island_alloc(lib,(mg_addr)at,8+len,(1u<<25)-32);
+        if (!tr) break;
+        mg_wr32(tr,0xe51ff004);
+        mg_wr32(tr+4,(u32)(mg_addr)(tr+8)|1u);
+        mg_patch_abs(lib,tr+4); /* Rebase the Thumb address in shared text clones. */
+        memcpy(tr+8,code,len);
+        if (a32_b(at,(mg_addr)at,(mg_addr)tr)) count++;
+        total+=8+len;
+    }
+    if (count) mg_info("ld: %s: translated %u ARM leaf functions to Thumb-2",lib->name,count);
+}
+
+/* WebView 128 embeds compiler-rt's ARM __udivmoddi4. The long division
+   loop at +0xd9da80 can lose ARM state across a phone interrupt. Its
+   fifth argument is optional, unlike our Thumb EABI helper's. */
+extern u64 mg_aeabi_uldivmod(u64, u64, u64 *);
+static u64 phone_udivmod(u64 n, u64 d, u64 *out)
+{
+    u64 rem;
+    u64 q = mg_aeabi_uldivmod(n, d, &rem);
+    if (out) memcpy(out, &rem, sizeof(rem));
+    return q;
+}
+
+/* WebView 128 embeds compiler-rt's ARM __emutls_get_address. Keep
+   per-thread objects on the host, indexed by their control address.
+   No guest code runs at thread teardown. */
+typedef struct phone_control { u32 size, alignment, index; const void *initial; } phone_control;
+typedef struct phone_var {
+    struct phone_var *next;
+    const phone_control *key;
+    void *value;
+} phone_var;
+typedef struct phone_vars { phone_var *bucket[32]; } phone_vars;
+static MG_THREAD_LOCAL phone_vars *phone_local;
+static u32 phone_end_key;
+static bool phone_end_ready;
+
+static void phone_vars_free(void *data)
+{
+    phone_vars *t = (phone_vars *)data;
+    for (unsigned i = 0; i < 32; ++i) {
+        phone_var *p = t->bucket[i];
+        while (p) { phone_var *next = p->next; free(p); p = next; }
+    }
+    free(t);
+    phone_local = NULL;
+}
+
+static void *phone_tls_address(const phone_control *c)
+{
+    if (!phone_local) {
+        phone_local = (phone_vars *)mg_alloc(sizeof(phone_vars));
+        memset(phone_local, 0, sizeof(phone_vars));
+        mg_tls_set_ending(phone_end_key, phone_local);
+    }
+    phone_var **head = &phone_local->bucket[((mg_addr)c >> 4) & 31];
+    for (phone_var *p = *head; p; p = p->next)
+        if (p->key == c) return p->value;
+    size_t align = c->alignment < 4 ? 4 : c->alignment;
+    if ((align & (align - 1)) || c->size > SIZE_MAX - align - sizeof(phone_var))
+        mg_fatal("invalid thread-local layout");
+    phone_var *p = (phone_var *)mg_alloc(sizeof(*p) + align + c->size);
+    p->key = c;
+    p->value = (void *)MG_ALIGN_UP((mg_addr)(p + 1), align);
+    if (c->initial) memcpy(p->value, c->initial, c->size);
+    else memset(p->value, 0, c->size);
+    p->next = *head;
+    *head = p;
+    return p->value;
+}
+
+static void phone_runtime(mg_lib *lib, u8 *seg, size_t size)
+{
+    /* Only the packaged builds with these exact entry and fault bytes.
+       The first RX load in libcrypto starts at virtual address 0x6000. */
+    if (size == 0xaef74 && seg == lib->base + 0x6000 && !strcmp(lib->name, "libcrypto.so") &&
+        mg_rd32(seg + 0x8e000) == 0xf4248a2d && mg_rd32(seg + 0x8e004) == 0xe28370f0 &&
+        mg_rd32(seg + 0x8eef0) == 0xe2832090 && mg_rd32(seg + 0x8eef4) == 0xf2d985f8) {
+        /* BoringSSL has a portable Thumb path for each X25519 operation.
+           Select it at both CPU dispatch sites even if the PLT resolves a
+           different feature probe. Keep the original zero-test and both
+           operations' return/error handling. No change to TLS policy. */
+        if (mg_rd32(seg + 0x854d4) == 0xee3af798 && mg_rd16(seg + 0x854d8) == 0xb180 &&
+            mg_rd32(seg + 0x85692) == 0xed5cf798 && mg_rd16(seg + 0x85696) == 0xb130) {
+            mg_wr32(seg + 0x854d4, 0xbf002000); /* movs r0,#0; nop */
+            mg_wr32(seg + 0x85692, 0xbf002000);
+            mg_info("ld: WP8.1: libcrypto using portable X25519");
+        }
+        if (mg_rd32(seg + 0x2feec) == 0x44784803 && mg_rd32(seg + 0x2fef0) == 0x68006800)
+            mg_wr32(seg + 0x2feec, 0x47702000); /* runtime NEON probe: false */
+    }
+    if (size == 0x4382e90 && seg == lib->base && !strcmp(lib->name, "libwebviewchromium.so") &&
+        mg_rd32(seg + 0xd9d1c4) == 0xe92d4bf0 && mg_rd32(seg + 0xd9d1c8) == 0xe5906008 &&
+        mg_rd32(seg + 0xd9d2ec) == 0xe2466001 && mg_rd32(seg + 0xd9d2f0) == 0xe2857008) {
+        static mg_lock lock = MG_LOCK_INIT;
+        mg_lock_acquire(&lock);
+        if (!phone_end_ready) {
+            phone_end_key = mg_tls_alloc_ending(phone_vars_free);
+            phone_end_ready = true;
+        }
+        mg_lock_release(&lock);
+        mg_wr32(seg + 0xd9d1c4, 0xe51ff004);
+        mg_wr32(seg + 0xd9d1c8, (u32)(mg_addr)phone_tls_address | 1u);
+    }
+}
+
+extern i64 mg_aeabi_ldivmod(i64, i64, i64 *);
+static i64 phone_sdivmod(i64 n, i64 d, i64 *out)
+{
+    i64 rem;
+    i64 q = mg_aeabi_ldivmod(n, d, &rem);
+    if (out) memcpy(out, &rem, sizeof(rem));
+    return q;
+}
+
+/* The two-argument helpers have no stack argument. Do not let a caller's
+   stack word become a spurious remainder pointer. */
+static u64 phone_udiv(u64 n, u64 d) { return phone_udivmod(n,d,NULL); }
+static i64 phone_sdiv(i64 n, i64 d) { return phone_sdivmod(n,d,NULL); }
+
+static void phone_div_abs(void *ctx, u8 *literal)
+{
+    mg_patch_abs((mg_lib *)ctx,literal);
+}
+
+static void phone_division(mg_lib *lib, u8 *seg, size_t size)
+{
+    const u32 target[WP_DIV_COUNT] = {
+        (u32)(mg_addr)phone_udiv | 1u, (u32)(mg_addr)phone_sdiv | 1u,
+        (u32)(mg_addr)phone_udivmod | 1u, (u32)(mg_addr)phone_sdivmod | 1u,
+        (u32)(mg_addr)mg_bionic_find("__aeabi_uldivmod"),
+        (u32)(mg_addr)mg_bionic_find("__aeabi_uidiv"),
+        (u32)(mg_addr)mg_bionic_find("__aeabi_uidivmod")
+    };
+    unsigned mask=wp_div_patch(seg,size,target,(u32)(mg_addr)seg,phone_div_abs,lib);
+    if (mask) mg_info("ld: %s: Thumb division helpers (mask %x)",lib->name,mask);
+}
+
+/* Use Megler's Thumb EABI stubs for callers which expect a remainder
+   in r2:r3. Direct calls to the C helpers use an output pointer instead. */
+static void phone_div_entry(u8 *p, const char *name)
+{
+    static const u32 entry[] = {0xe92d4040, 0xe24dd010, 0xe28d6008, 0xe58d6000, 0xeb000003,
+                                0xe59d2008, 0xe59d300c, 0xe28dd010, 0xe8bd8040};
+    if (memcmp(p, entry, sizeof(entry))) return;
+    mg_addr target = (mg_addr)mg_bionic_find(name);
+    if (!(target & 1)) return;
+    mg_wr32(p, 0xe51ff004);
+    mg_wr32(p+4, (u32)target);
+}
+
+static void phone_webview_div(mg_lib *lib, u8 *seg, size_t size)
+{
+    static const u32 prologue[] = {0xe92d4ff0, 0xe24dd004, 0xe59da028, 0xe1a06000, 0xe3510000};
+    static const u32 loop[] = {0xe1a07088, 0xe1a00089, 0xe1877fab, 0xe1800fa8, 0xe0578002};
+    if (seg != lib->base || size != 0x4382e90 || strcmp(lib->name, "libwebviewchromium.so") ||
+        memcmp(seg + 0xd9d8f0, prologue, sizeof(prologue)) ||
+        memcmp(seg + 0xd9da80, loop, sizeof(loop)) || mg_rd32(seg + 0xd9dac8) != 0x1affffec) return;
+    phone_div_entry(seg + 0xd9d8cc, "__aeabi_uldivmod");
+    /* Signed compiler-rt helper, including the instruction at the reported PC. */
+    if (mg_rd32(seg+0xdc6324) == 0xe92d4830 && mg_rd32(seg+0xdc6328) == 0xe24dd010 &&
+        mg_rd32(seg+0xdc6340) == 0xe0222fc3 && mg_rd32(seg+0xdc635c) == 0xebff5d63 &&
+        mg_rd32(seg+0xdc639c) == 0xe8bd8830) {
+        phone_div_entry(seg + 0xdc6300, "__aeabi_ldivmod");
+        mg_wr32(seg+0xdc6324, 0xe51ff004);
+        mg_wr32(seg+0xdc6328, (u32)(mg_addr)phone_sdivmod | 1u);
+        mg_info("ld: WP8.1: WebView signed and unsigned division in Thumb mode");
+    }
+    /* ldr pc,[pc,#-4]. Process-wide host address, never image-relative. */
+    mg_wr32(seg + 0xd9d8f0, 0xe51ff004);
+    mg_wr32(seg + 0xd9d8f4, (u32)(mg_addr)phone_udivmod | 1u);
+}
+#endif
+
 void mg_patch_segment(mg_lib *lib, u8 *seg, size_t size)
 {
     if (mg_patch_lib_watched(lib)) {
@@ -1605,9 +1834,19 @@ void mg_patch_segment(mg_lib *lib, u8 *seg, size_t size)
          (g_packed_test[0] && !strcmp(lib->name, g_packed_test))) &&
         mark_packed(lib, seg, size))
         return;
+#ifdef MG_WP81
+    if (mg_wp81_barrier(seg, size))
+        mg_info("ld: %s using native ARMv7 memory barrier",lib->name);
+    phone_division(lib, seg, size);
+    phone_webview_div(lib, seg, size);
+    phone_runtime(lib, seg, size);
+#endif
     patch_plt(lib, seg, size);
     patch_tp_reads(lib, seg, size);
     patch_svc(lib, seg, size);
+#ifdef MG_WP81
+    phone_translate(lib, seg, size);
+#endif
 #if defined(__QNXNTO__)
     patch_cond_swp(lib, seg, size);
 #endif

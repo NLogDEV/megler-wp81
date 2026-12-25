@@ -40,6 +40,7 @@
 #pragma once
 
 #include "megler.h"
+#include "PickerFilter.h"
 
 #include <functional>
 #include <string>
@@ -51,16 +52,6 @@ namespace megler::app::pickerHost {
 void attach(winrt::Windows::UI::Core::CoreDispatcher dispatcher);
 /// megler_system_host.pick.
 bool MEGLER_CB thunk(void* user, const megler_pick_request* request);
-
-/// What Windows' picker is given for a request's MIME types ('\n' after each, as megler_pick_request has them): the
-/// extensions it shows (".jpg"...; "*" for every file), where it opens (MEGLER_PICK_START_*, as asked), and whether it
-/// shows thumbnails rather than a list.
-struct Filter {
-    std::vector<std::wstring> extensions;
-    int start = MEGLER_PICK_START_DOCUMENTS;
-    bool thumbnails = false;
-};
-Filter filterFor(const std::string& types, int start);
 
 /// The flags' answer to a request (see above), the flags it used removed: `found` false when there is none.
 struct FlagAnswer {

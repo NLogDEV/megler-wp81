@@ -1949,6 +1949,10 @@ static volatile i32 g_art_chosen = -1;
 bool mg_artvm_presumed(void)
 {
     if (g_art_chosen >= 0) return g_art_chosen == 1;
+#if defined(MG_WP81)
+    /* The phone package ships DVM only. Leave the boot-image range free. */
+    return false;
+#endif
     if (mg_flag("dvm")) return false;
     if (mg_flag("art")) return true;
     return MG_HOST_WINDOWS != 0;

@@ -12,9 +12,9 @@
  * been put (build/webp/src, tools/webp-fetch.sh) the build scripts define
  * MG_HAVE_WEBP and name build/webp as an include path, and the files
  * mg_webp_*.c of this folder each compile one of libwebp's (it has no
- * amalgamation, and its files do not bear being compiled as one). Plain C:
- * the NEON and SSE paths are switched off (mg_webp_config.h), so nothing
- * asks at run time what the processor can do; and no threads. Where the
+ * amalgamation, and its files do not bear being compiled as one). The
+ * Phone build uses NEON and at most one extra decoder worker. The other
+ * builds use scalar C without helper threads (mg_webp_config.h). Where the
  * sources are not there, everything compiles to nothing, mg_webp_available
  * is false, and a WebP picture goes to the shell like any other, which the
  * log says once.
@@ -44,6 +44,7 @@ bool mg_webp_size(const void *data, size_t size, int *width, int *height);
  * that size when it is another: B, G, R, A premultiplied. False, and the
  * memory undefined, when it cannot be decoded.
  */
+bool mg_webp_region(const void *data, size_t size, void *pixels, int width, int height, int stride, int x, int y, int w, int h);
 bool mg_webp_decode(const void *data, size_t size, void *pixels, int width, int height, int stride);
 
 #ifdef __cplusplus

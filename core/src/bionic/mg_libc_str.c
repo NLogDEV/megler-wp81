@@ -105,6 +105,81 @@ void *mg_guest_memmove(void *d, const void *s, size_t n) { return memmove(d, s, 
 void *mg_guest_memset(void *d, int c, size_t n) { return memset(d, c, n); }
 #endif
 
+/*
+ * strlen and strcmp for the app's code, on 32-bit ARM: sixteen bytes at a time. The phone's C runtime takes one (three
+ * instructions a byte to measure a string, six to compare two): of the host's code that ran as ART compiled the Play Store
+ * on the HP Elite x3 a quarter was these two, over the names of classes, and every app's native code calls them. An aligned
+ * load reads past a string's end but never past its page. The flag mem-crt keeps the C runtime's. (On the test host as well,
+ * whose own are GNU's: what is tested is what the phone runs.)
+ */
+#if MG_ARCH_ARM32 && (defined(_MSC_VER) || defined(__ARM_NEON))
+#include <arm_neon.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
+static bool str_fast(void)
+{
+    static int crt = -1;
+    if (crt < 0) crt = mg_flag("mem-crt") ? 1 : 0;
+    return !crt;
+}
+
+/* The place of the first of sixteen bytes, each 0 or 0xFF, that is set; 16: none is. */
+static unsigned str_first(uint8x16_t set)
+{
+    /* (Four bits a byte: the low half of each pair of bytes shifted into one.) */
+    const u64 bits = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(set), 4)), 0);
+    const u32 low = (u32)bits, high = (u32)(bits >> 32);
+#if defined(_MSC_VER)
+    unsigned long at;
+    if (_BitScanForward(&at, low)) return (unsigned)at >> 2;
+    return _BitScanForward(&at, high) ? 8 + ((unsigned)at >> 2) : 16;
+#else
+    if (low) return (unsigned)__builtin_ctz(low) >> 2;
+    return high ? 8 + ((unsigned)__builtin_ctz(high) >> 2) : 16;
+#endif
+}
+
+size_t mg_guest_strlen(const char *s)
+{
+    /* (From the sixteen bytes the string begins in, those before it left out.) */
+    static const u8 k_from[32] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255 };
+    const uint8x16_t zero = vdupq_n_u8(0);
+    const u8 *block = (const u8 *)((mg_addr)s & ~(mg_addr)15);
+    unsigned at;
+    if (!str_fast()) return strlen(s);
+    at = str_first(vandq_u8(vceqq_u8(vld1q_u8(block), zero), vld1q_u8(k_from + 16 - ((mg_addr)s & 15))));
+    while (at == 16) {
+        block += 16;
+        at = str_first(vceqq_u8(vld1q_u8(block), zero));
+    }
+    return (size_t)(block + at - (const u8 *)s);
+}
+
+int mg_guest_strcmp(const char *a0, const char *b0)
+{
+    const u8 *a = (const u8 *)a0, *b = (const u8 *)b0;
+    const uint8x16_t zero = vdupq_n_u8(0);
+    if (*a != *b || !*a) return (int)*a - (int)*b;
+    if (!str_fast()) return strcmp(a0, b0);
+    for (;; a += 16, b += 16) {
+        unsigned at;
+        if (((mg_addr)a & (MG_PAGE - 1)) > MG_PAGE - 16 || ((mg_addr)b & (MG_PAGE - 1)) > MG_PAGE - 16) {
+            /* (Sixteen bytes of one of them reach into its next page, which may not be there: one by one.) */
+            for (at = 0; at < 16 && a[at] == b[at] && a[at]; at++) {}
+        } else {
+            const uint8x16_t x = vld1q_u8(a), y = vld1q_u8(b);
+            at = str_first(vornq_u8(vceqq_u8(x, zero), vceqq_u8(x, y)));
+        }
+        if (at < 16) return (int)a[at] - (int)b[at];
+    }
+}
+#else
+size_t mg_guest_strlen(const char *s) { return strlen(s); }
+int mg_guest_strcmp(const char *a, const char *b) { return strcmp(a, b); }
+#endif
+
 /* ------------------------------------------------------- what the host lacks */
 
 static void *g_memrchr(const void *s, int c, size_t n)
@@ -267,12 +342,12 @@ static void *g_memmove(void *d, const void *s, size_t n) { return mg_guest_memmo
 static void *g_memset(void *d, int c, size_t n) { return mg_guest_memset(d, c, n); }
 static int g_memcmp(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
 static void *g_memchr(const void *s, int c, size_t n) { return (void *)memchr(s, c, n); }
-static size_t g_strlen(const char *s) { return strlen(s); }
+static size_t g_strlen(const char *s) { return mg_guest_strlen(s); }
 static char *g_strcpy(char *d, const char *s) { return strcpy(d, s); }
 static char *g_strncpy(char *d, const char *s, size_t n) { return strncpy(d, s, n); }
 static char *g_strcat(char *d, const char *s) { return strcat(d, s); }
 static char *g_strncat(char *d, const char *s, size_t n) { return strncat(d, s, n); }
-static int g_strcmp(const char *a, const char *b) { return strcmp(a, b); }
+static int g_strcmp(const char *a, const char *b) { return mg_guest_strcmp(a, b); }
 static int g_strncmp(const char *a, const char *b, size_t n) { return strncmp(a, b, n); }
 static char *g_strchr(const char *s, int c) { return (char *)strchr(s, c); }
 static char *g_strrchr(const char *s, int c) { return (char *)strrchr(s, c); }
@@ -296,7 +371,7 @@ static char *g_strncpy_chk(char *d, const char *s, size_t n, size_t dn) { (void)
 static char *g_strncpy_chk2(char *d, const char *s, size_t n, size_t dn, size_t sn) { (void)dn; (void)sn; return strncpy(d, s, n); }
 static char *g_strcat_chk(char *d, const char *s, size_t dn) { (void)dn; return strcat(d, s); }
 static char *g_strncat_chk(char *d, const char *s, size_t n, size_t dn) { (void)dn; return strncat(d, s, n); }
-static size_t g_strlen_chk(const char *s, size_t sn) { (void)sn; return strlen(s); }
+static size_t g_strlen_chk(const char *s, size_t sn) { (void)sn; return mg_guest_strlen(s); }
 static char *g_strchr_chk(const char *s, int c, size_t sn) { (void)sn; return (char *)strchr(s, c); }
 static char *g_strrchr_chk(const char *s, int c, size_t sn) { (void)sn; return (char *)strrchr(s, c); }
 static size_t g_strlcpy_chk(char *d, const char *s, size_t n, size_t dn) { (void)dn; return mg_strlcpy(d, s, n); }

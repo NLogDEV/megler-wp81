@@ -159,11 +159,22 @@ static bool can_read(const void *p, size_t n)
     return true;
 }
 
+#if MG_ARCH_ARM32
+static bool fault_thumb(const mg_fault *f)
+{
+#ifdef MG_WP81
+    /* Phone can tag Pc as Thumb even when the saved CPSR says A32. */
+    if (f->cpsr) return (*f->cpsr & 0x20u) != 0;
+#endif
+    return (f->regs[15] & 1u) || (f->cpsr && (*f->cpsr & 0x20u));
+}
+#endif
+
 static void refused_code(const mg_fault *f, mg_addr pc, char *out, size_t cap)
 {
     mg_addr page = pc & ~(mg_addr)(MG_PAGE - 1), at = pc - page >= 8 ? pc - 8 : page, end = page + MG_PAGE - pc >= 12 ? pc + 12 : page + MG_PAGE;
 #if MG_ARCH_ARM32
-    const char *state = (f->regs[15] & 1u) || (f->cpsr && (*f->cpsr & 0x20u)) ? " (Thumb)" : " (ARM)";
+    const char *state = fault_thumb(f) ? " (Thumb)" : " (ARM)";
 #else
     const char *state = "";
 #endif
@@ -407,10 +418,11 @@ static bool exit_contained(mg_fault *f, int status, const char *how)
 }
 #endif
 
-static bool fault_unrepaired(mg_fault *f, mg_addr pc);
+static bool fault_unrepaired(mg_fault *f, mg_addr pc, const char *retry_error);
 
 static MG_HOSTCB bool on_fault(mg_fault *f)
 {
+    const char *retry_error = NULL;
     mg_addr pc = f->regs ? MG_CODE_ADDR(f->regs[MG_REG_PC]) : 0;
     /*
      * A page of a library's code or read-only data not filled yet, or not given its access in this copy yet (ld/mg_ld_text.c):
@@ -440,7 +452,7 @@ static MG_HOSTCB bool on_fault(mg_fault *f)
     /* The kernel's user helpers, which Windows has no page of (arm/mg_kuser.h): a call of one, or a read of their version. */
     if (f->kind == MG_FAULT_ACCESS && f->regs && (f->address & 0xfffff000u) == 0xffff0000u) {
         mg_addr resume = 0;
-        bool thumb = (f->regs[15] & 1u) || (f->cpsr && (*f->cpsr & 0x20u));
+        bool thumb = fault_thumb(f);
         bool done = f->exec ? mg_kuser_call(f->address, f->regs, f->cpsr, (u32)(mg_addr)mg_guest_tp_get(), &resume)
                             : !f->write && mg_kuser_read(f->address, (const u8 *)pc, thumb, f->regs, &resume);
         if (done) {
@@ -460,7 +472,7 @@ static MG_HOSTCB bool on_fault(mg_fault *f)
      */
     if (f->kind == MG_FAULT_OTHER && f->code == 0x80000002u && f->regs && f->cpsr && pc && (mg_ld_is_guest_code(pc) || mg_mmap_holds((const void *)pc))) {
         mg_addr next = 0;
-        bool thumb = (f->regs[15] & 1u) || (*f->cpsr & 0x20u);
+        bool thumb = fault_thumb(f);
         if (mg_kuser_align((const u8 *)pc, thumb, f->regs, f->cpsr, &next)) {
             static volatile i32 said;
             if (mg_atomic_add(&said, 1) <= 3) {
@@ -480,7 +492,7 @@ static MG_HOSTCB bool on_fault(mg_fault *f)
      */
     if (f->kind == MG_FAULT_ACCESS && f->regs && !f->exec) {
         mg_addr resume = 0;
-        bool thumb = (f->regs[15] & 1u) || (f->cpsr && (*f->cpsr & 0x20u));
+        bool thumb = fault_thumb(f);
         if (mg_patch_tp_use_fault(pc, thumb, f->address, f->regs, &resume)) {
             mg_atomic_add(&g_tp_at_use, 1);
             mg_fault_resume_at(f, resume);
@@ -564,6 +576,18 @@ static MG_HOSTCB bool on_fault(mg_fault *f)
             mg_atomic_add(&g_plt_rescues, 1);
             return true;
         }
+#if defined(MG_WP81) && MG_ARCH_ARM32
+        /* WebView also generates A32 code outside ELF images. Only try
+           live guest pages. The translator verifies host RX/RWX access. */
+        if (f->cpsr && !(*f->cpsr & 0x20u) && !(pc&3) &&
+            (mg_ld_is_guest_code(pc) || mg_mmap_live_page((const void *)pc))) {
+            target=mg_wp81_translate_fault(pc,f->regs,f->cpsr,&retry_error);
+            if (target) {
+                mg_fault_resume_at(f,target);
+                return true;
+            }
+        }
+#endif
     }
     /*
      * A trap the app wrote into its code for its own handler: an inline hook's (mg_mmap_app_trap). Its signal as Linux sends
@@ -623,7 +647,7 @@ static MG_HOSTCB bool on_fault(mg_fault *f)
     if (f->kind == MG_FAULT_ILLEGAL && f->regs && pc && (mg_ld_is_guest_code(pc) || mg_mmap_holds((const void *)pc)) && mg_signal_illegal(f))
         return true;
 #endif
-    return fault_unrepaired(f, pc);
+    return fault_unrepaired(f, pc, retry_error);
 }
 
 /*
@@ -633,7 +657,7 @@ static MG_HOSTCB bool on_fault(mg_fault *f)
  * of a stack nearly used up leaves 12 KB at least before the page that ends it (bionic/mg_libc_misc.c,
  * mg_signal_runtime_fault).
  */
-static MG_NOINLINE bool fault_unrepaired(mg_fault *f, mg_addr pc)
+static MG_NOINLINE bool fault_unrepaired(mg_fault *f, mg_addr pc, const char *retry_error)
 {
     const char *lib = NULL, *sym;
     const void *sym_addr = NULL, *base = NULL;
@@ -653,8 +677,31 @@ static MG_NOINLINE bool fault_unrepaired(mg_fault *f, mg_addr pc)
             size_t n = strlen(report);
             snprintf(report + n, sizeof(report) - n, "\n  %s+0x%x", lib, (unsigned)(pc - (mg_addr)base));
         }
+#if defined(MG_WP81) && MG_ARCH_ARM32
+        if (f->kind == MG_FAULT_ACCESS && f->exec && pc) {
+            bool committed = false;
+            int prot = MG_PROT_NONE;
+            bool known = mg_mem_page_state((const void *)pc, &committed, &prot);
+            const char *state = !known ? "unmapped" : !committed ? "reserved" :
+                prot == MG_PROT_RX ? "RX" : prot == MG_PROT_RWX ? "RWX" :
+                prot == MG_PROT_RW ? "RW" : prot == MG_PROT_R ? "R" : "no access";
+            size_t n = strlen(report);
+            snprintf(report + n, sizeof(report) - n, "\n  PC page %s, %s", state,
+                     mg_mmap_live_page((const void *)pc) ? "live guest mapping" : "outside live guest mappings");
+        }
+#endif
         if (f->kind == MG_FAULT_ILLEGAL && pc) {
             size_t n = strlen(report);
+#if defined(MG_WP81) && MG_ARCH_ARM32
+            if (!lib && mg_mmap_live_page((const void *)pc)) {
+                snprintf(report + n, sizeof(report) - n, "\n  PC in a guest mapping");
+                n = strlen(report);
+            }
+#endif
+            if (retry_error) {
+                snprintf(report + n, sizeof(report) - n, "\n  ARM retry: %s", retry_error);
+                n = strlen(report);
+            }
             refused_code(f, pc, report + n, sizeof(report) - n);
         }
         if (f->kind == MG_FAULT_ACCESS && f->address < 0x100) {

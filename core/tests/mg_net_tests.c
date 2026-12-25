@@ -1084,6 +1084,17 @@ static void test_unix(void)
     CHECK(N.read(x, buf, 1) == 0 && N.accept(x, NULL, NULL) == -1 && err() == GE_INVAL);
     N.close(x);
 
+    /* An automatic binding has a leading NUL and all five hex digits.
+       A truncated low digit aliases successive names. */
+    memset(sa, 0, sizeof(sa));
+    mg_wr16(sa, AF_UNIX_);
+    l = N.socket(AF_UNIX_, SOCK_STREAM_, 0);
+    CHECK(N.bind(l, sa, 2) == 0);
+    len = sizeof(sa);
+    CHECK(N.getsockname(l, sa, &len) == 0 && len == 8 && sa[2] == 0);
+    CHECK(strspn((const char *)sa + 3, "0123456789abcdef") == 5);
+    N.close(l);
+
     /* A name in the abstract space, listened on and connected to. */
     memset(sa, 0, sizeof(sa));
     mg_wr16(sa, AF_UNIX_);

@@ -57,6 +57,17 @@ static const char *const k_tiktok_lite_props[] = {
 static const char *const k_tiktok_lite_swaps[] = { "x-tt-lite-enable-h265=x-tt-lite-enable-h26x", NULL };
 
 static const compat_profile k_profiles[] = {
+#ifdef MG_WP81
+    /* Usagi 1.2 selects its bundled Conscrypt for Android 9 and older.
+       The platform provider in the Phone root supports TLS through 1.2. */
+    { "org.draken.usagi", "Usagi", 0, 28, NULL, NULL,
+      "of Android 9 (API 28)", "Usagi can use its bundled TLS 1.3 provider with the Android 9 runtime" },
+    /* Lite 543 can enable asynchronous Application.onCreate on later launches.
+       Its activity factory then waits indefinitely for AppCreate. API 25 uses
+       synchronous startup and file-backed secondary DEX (26/27 use buffers). */
+    { "com.facebook.lite", "Facebook Lite", 0, 25, NULL, NULL,
+      "of Android 7.1 (API 25)", "the first activity can wait forever for asynchronous application startup on Phone" },
+#endif
     { "com.zhiliaoapp.musically.go", "TikTok Lite", NEEDS_NO_GPU_H265, 31, k_tiktok_lite_props, k_tiktok_lite_swaps,
       "of a Redmi Note 7S (xiaomi lavender) on API 31, its request header x-tt-lite-enable-h265 under another name",
       "this phone decodes no H.265 on its graphics processor: its videos come as H.264 then, which Megler's MediaCodec decodes there" },
@@ -64,14 +75,14 @@ static const compat_profile k_profiles[] = {
 
 static const compat_profile *g_applied;
 
-void mg_java_compat_decide(const char *package)
+void mg_java_compat_decide(const char *package, int min_sdk)
 {
     const compat_profile *p = NULL;
     size_t i;
     g_applied = NULL;
     for (i = 0; i < MG_COUNT(k_profiles) && !p; i++)
         if (package && !strcmp(package, k_profiles[i].package)) p = &k_profiles[i];
-    if (!p) return;
+    if (!p || (p->sdk && min_sdk > p->sdk)) return;
     if (mg_flag("no-compat-profile")) {
         mg_info("compat: %s's compatibility profile is off (the flag no-compat-profile): it is told what every app is", p->name);
         return;

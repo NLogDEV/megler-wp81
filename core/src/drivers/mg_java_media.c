@@ -1018,14 +1018,20 @@ static void nv12_to_bgra(const megler_codec_picture *p, u8 *dst, i32 w, i32 h, i
         ky = 298, y0 = 16;
         rv = b709 ? 459 : 409, gu = b709 ? 55 : 100, gv = b709 ? 136 : 208, bu = b709 ? 541 : 516;
     }
-    for (i = 0; i < 256; i++) {
-        lt[i] = ky * (i - y0) + 128 + (384 << 8);
-        rt[i] = rv * (i - 128);
-        gut[i] = gu * (i - 128);
-        gvt[i] = gv * (i - 128);
-        bt[i] = bu * (i - 128);
+#if MG_MEDIA_NEON
+    /* The tables are only used by the scalar tail. */
+    if (w & 15)
+#endif
+    {
+        for (i = 0; i < 256; i++) {
+            lt[i] = ky * (i - y0) + 128 + (384 << 8);
+            rt[i] = rv * (i - 128);
+            gut[i] = gu * (i - 128);
+            gvt[i] = gv * (i - 128);
+            bt[i] = bu * (i - 128);
+        }
+        for (i = 0; i < 1024; i++) clip[i] = clamp8(i - 384);
     }
-    for (i = 0; i < 1024; i++) clip[i] = clamp8(i - 384);
     for (y = 0; y < h; y += 2) {
         const u8 *row0 = p->data + (size_t)y * (size_t)p->stride, *row1 = row0 + p->stride;
         const u8 *uv = p->chroma + (size_t)(y / 2) * (size_t)p->chroma_stride;
@@ -1060,7 +1066,20 @@ bool mg_mcodec_render(const megler_codec_picture *p, void *bgra, i32 width, i32 
         for (y = 0; y < h; y++) {
             const u8 *s = p->data + (size_t)y * (size_t)p->stride;
             u8 *d = (u8 *)bgra + (size_t)y * (size_t)stride;
-            for (x = 0; x < w; x++, s += 4, d += 4) {
+            x = 0;
+#if MG_MEDIA_NEON
+            for (; x + 16 <= w; x += 16, s += 64, d += 64) {
+                uint8x16x4_t pixels = vld4q_u8(s);
+                if (!red) {
+                    uint8x16_t r = pixels.val[0];
+                    pixels.val[0] = pixels.val[2];
+                    pixels.val[2] = r;
+                }
+                pixels.val[3] = vdupq_n_u8(255);
+                vst4q_u8(d, pixels);
+            }
+#endif
+            for (; x < w; x++, s += 4, d += 4) {
                 d[0] = s[2 - red];
                 d[1] = s[1];
                 d[2] = s[red];

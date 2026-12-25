@@ -576,6 +576,16 @@ N(Audio_decVideo)
     native.j = 0;
     if (!mg_dvm_get_field(bitmap, "mNative", &native)) { mg_dvm_clear_pending(); return; }
     if (!mg_java_gfx_bitmap_info(native.j, &b) || b.width != d->width || b.height != d->height) return;
+#ifdef MG_WP81
+    if (h->read_video_bgra && b.pixels && b.stride >= d->width * 4) {
+        c->ret.i = h->read_video_bgra(h->user, d->media, b.pixels, b.stride, &pts);
+        if (c->ret.i > 0) {
+            ((i64 *)time->u.arr.data)[0] = pts;
+            mg_java_gfx_bitmap_changed(native.j);
+        }
+        return;
+    }
+#endif
     if (!d->rgba) d->rgba = (u8 *)mg_alloc((size_t)d->width * d->height * 4);
     result = h->read_video(h->user, d->media, d->rgba, &pts);
     c->ret.i = result;

@@ -933,6 +933,7 @@ static void test_clear_services_data(const char *data)
 static void test_clear_data(const char *base)
 {
     static const char *const made[] = { "apps/org.megler.test.cleared/data/shared_prefs/settings.xml", "apps/org.megler.test.cleared/data/databases/main.db",
+                                        "apps/org.megler.test.cleared/jit-cache/app-thumb2.jit", "apps/org.megler.test.kept/jit-cache/app-thumb2.jit",
                                         "apps/org.megler.test.cleared/sdcard/Android/data/org.megler.test.cleared/files/save.dat",
                                         "apps/org.megler.test.cleared/sdcard/Android/obb/org.megler.test.cleared/main.1.obb",
                                         "apps/org.megler.test.kept/data/shared_prefs/settings.xml", "clear-data/org.megler.test.cleared" };
@@ -982,6 +983,7 @@ static void test_clear_data(const char *base)
 static void test_clear_cache(const char *base)
 {
     static const char *const made[] = { "apps/org.megler.test.cached/data/cache/image_cache/0/a.jpg", "apps/org.megler.test.cached/data/cache/http.dat",
+                                        "apps/org.megler.test.cached/jit-cache/app-thumb2.jit", "apps/org.megler.test.uncached/jit-cache/app-thumb2.jit",
                                         "apps/org.megler.test.cached/data/code_cache/compiled.dex", "apps/org.megler.test.cached/data/files/save.dat",
                                         "apps/org.megler.test.cached/data/shared_prefs/settings.xml", "apps/org.megler.test.cached/data/databases/main.db",
                                         "apps/org.megler.test.cached/data/files/cache/not-the-cache.dat",
@@ -1010,7 +1012,7 @@ static void test_clear_cache(const char *base)
     CHECK(!mg_run_clear_cache_asked(data, "org.megler.test.cached"));
     for (i = 0; i < MG_COUNT(made); i++) {
         bool gone = strstr(made[i], "test.cached/data/cache/") || strstr(made[i], "/code_cache/") || strstr(made[i], "test.cached/cache/") ||
-                    strstr(made[i], "clear-cache/");
+                    strstr(made[i], "test.cached/jit-cache/") || strstr(made[i], "clear-cache/");
         p = mg_sprintf("%s/%s", data, made[i]);
         CHECK(mg_path_stat(p, &st, NULL) == !gone);
         free(p);

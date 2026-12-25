@@ -114,7 +114,11 @@ static u32 g_fitted;
 static i32 g_fit = -1;
 static u64 g_black_bytes;
 /* Spare blocks kept committed, ready for the next classes asked for (8 MB); the others' memory goes back (see the top). */
+#ifdef MG_WP81
+#define SPARE_COMMITTED 48u /* 3 MiB on Phone 8.1 */
+#else
 #define SPARE_COMMITTED 128u
+#endif
 static u32 g_objects;                  /* cells in use and large objects */
 /* No mark is set: from a sweep, which clears every block's as it goes, until a marking starts (mg_dvm_heap_clear_marks). */
 static bool g_marks_clear = true;
@@ -352,9 +356,16 @@ static void spare_list_made(void)
 {
     block *b;
     u32 n = 0;
+    u32 warm = SPARE_COMMITTED;
+#ifdef MG_WP81
+    /* Near the app limit give back all but 512 KiB of reusable blocks.
+       Keep the normal warm pool while scrolling with room to spare. */
+    const u64 cap = mg_mem_limit();
+    if (cap && mg_mem_usage() + (48ull << 20) >= cap) warm = 8;
+#endif
     spare_list_listed();
     for (b = g_spare; b; b = b->next)
-        if (!b->bare && ++n > SPARE_COMMITTED && mg_mem_decommit((u8 *)b + MG_PAGE, BLOCK_SIZE - MG_PAGE)) {
+        if (!b->bare && ++n > warm && mg_mem_decommit((u8 *)b + MG_PAGE, BLOCK_SIZE - MG_PAGE)) {
             b->bare = true;
             g_bare += BLOCK_SIZE - MG_PAGE;
         }

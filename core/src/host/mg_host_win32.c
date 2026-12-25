@@ -42,6 +42,16 @@
 #define MG_UWP 0
 #endif
 
+#if defined(MG_WP81)
+extern mg_addr mg_wp81_resume_arm(mg_addr);
+extern void mg_wp81_retry_release(void);
+extern void mg_looper_thread_end(void);
+/* NT 6.3 has the original memory API in kernelbase. The SDK app partition
+ * hides its declarations. The OS still decides which protections it grants. */
+WINBASEAPI LPVOID WINAPI VirtualAlloc(LPVOID, SIZE_T, DWORD, DWORD);
+WINBASEAPI BOOL WINAPI VirtualProtect(LPVOID, SIZE_T, DWORD, PDWORD);
+#endif
+
 #if MG_UWP
 /* Left out of the app partition by the SDK's headers, in the phone's kernelbase like any other. */
 WINBASEAPI HMODULE WINAPI GetModuleHandleW(LPCWSTR lpModuleName);
@@ -72,7 +82,7 @@ static fn_plain_protect plain_protect(void)
     static fn_plain_protect fn;
     static volatile LONG looked;
     if (!InterlockedCompareExchange(&looked, 1, 0)) {
-#if MG_UWP
+#if MG_UWP && !defined(MG_WP81)
         MEMORY_BASIC_INFORMATION info;
         if (VirtualQuery((LPCVOID)(void *)&VirtualProtectFromApp, &info, sizeof(info)) == sizeof(info) && info.AllocationBase)
             fn = (fn_plain_protect)(void *)GetProcAddress((HMODULE)info.AllocationBase, "VirtualProtect");
@@ -85,7 +95,7 @@ static fn_plain_protect plain_protect(void)
 
 static void *valloc(void *p, size_t size, DWORD type, DWORD prot)
 {
-#if MG_UWP
+#if MG_UWP && !defined(MG_WP81)
     return VirtualAllocFromApp(p, size, type, prot);
 #else
     return VirtualAlloc(p, size, type, prot);
@@ -99,7 +109,7 @@ static BOOL vprotect(void *p, size_t size, DWORD prot)
         fn_plain_protect fn = mg_mem_rwx() ? plain_protect() : NULL;
         return fn ? fn(p, size, prot, &old) : FALSE;
     }
-#if MG_UWP
+#if MG_UWP && !defined(MG_WP81)
     return VirtualProtectFromApp(p, size, prot, &old);
 #else
     return VirtualProtect(p, size, prot, &old);
@@ -845,6 +855,9 @@ bool mg_mem_page_state(const void *p, bool *committed, int *prot)
     case PAGE_READONLY: *prot = MG_PROT_R; break;
     case PAGE_READWRITE: *prot = MG_PROT_RW; break;
     case PAGE_EXECUTE_READ: *prot = MG_PROT_RX; break;
+#ifdef MG_WP81
+    case PAGE_EXECUTE_WRITECOPY:
+#endif
     case PAGE_EXECUTE_READWRITE: *prot = MG_PROT_RWX; break;
     default: *prot = -1; break;
     }
@@ -1438,10 +1451,7 @@ void mg_thread_let_go(mg_thread *t)
 
 static u64 qpc_ns(LONGLONG ticks)
 {
-    static LARGE_INTEGER freq;
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    if (ticks <= 0) return 0;
-    return (u64)(ticks / freq.QuadPart) * 1000000000ull + (u64)(ticks % freq.QuadPart) * 1000000000ull / (u64)freq.QuadPart;
+    return ticks <= 0 ? 0 : mg_ticks_ns((u64)ticks);
 }
 
 void mg_thread_held_up(mg_thread *t, u64 *waited_ns, u32 *stops, u64 *stopped_ns)
@@ -1453,6 +1463,15 @@ void mg_thread_held_up(mg_thread *t, u64 *waited_ns, u32 *stops, u64 *stopped_ns
 }
 void *volatile *mg_thread_note(mg_thread *t) { return &t->note; }
 u32 mg_thread_wakes(mg_thread *t) { return t ? (u32)t->wakes : 0; }
+
+static void thread_cleanup(void)
+{
+    if (g_end_hook) g_end_hook();
+#ifdef MG_WP81
+    mg_looper_thread_end();
+    mg_wp81_retry_release();
+#endif
+}
 
 static DWORD WINAPI thread_main(LPVOID p)
 {
@@ -1466,7 +1485,7 @@ static DWORD WINAPI thread_main(LPVOID p)
     t_current = t;
     list_join(t);
     t->fn(t->arg);
-    if (g_end_hook) g_end_hook();
+    thread_cleanup();
     list_leave(t);
     close_own_handle(t);
     InterlockedDecrement(&g_live_threads);
@@ -3248,10 +3267,13 @@ void mg_thread_detach(mg_thread *t)
 
 void mg_thread_exit(void)
 {
-    if (g_end_hook) g_end_hook();
+    thread_cleanup();
     if (t_current) {
         list_leave(t_current);
         close_own_handle(t_current);
+#ifdef MG_WP81
+        if (t_current->fn) InterlockedDecrement(&g_live_threads);
+#endif
     }
     ExitThread(0);
 }
@@ -4146,7 +4168,15 @@ static LONG CALLBACK on_exception(EXCEPTION_POINTERS *ep)
         mg_thread *t = (mg_thread *)er->ExceptionInformation[0];
         *ep->ContextRecord = t->was;
         if (ep->ContextRecord->Cpsr & 0x20u) ep->ContextRecord->Pc |= 1u;
-        else ep->ContextRecord->Pc &= ~1u;
+        else {
+            ep->ContextRecord->Pc &= ~1u;
+#ifdef MG_WP81
+            /* The kernel may force an exception return into Thumb mode.
+               Use the same interworking slot as a repaired page fault. */
+            ep->ContextRecord->Pc = (DWORD)mg_wp81_resume_arm(ep->ContextRecord->Pc);
+            if (ep->ContextRecord->Pc & 1u) ep->ContextRecord->Cpsr |= 0x20u;
+#endif
+        }
         InterlockedIncrement(&g_int_resumed);
         InterlockedExchange(&t->interrupted, 0);
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -4309,7 +4339,15 @@ static LONG CALLBACK on_exception(EXCEPTION_POINTERS *ep)
         return EXCEPTION_CONTINUE_EXECUTION;
     }
 #endif
-    if (g_fault_handler && g_fault_handler(&f)) return EXCEPTION_CONTINUE_EXECUTION;
+    if (g_fault_handler && g_fault_handler(&f)) {
+#if defined(MG_WP81) && defined(_M_ARM)
+        /* A repaired lazy page retries the same instruction without
+           requesting a new PC. Preserve ARM state on that path too. */
+        if (f.regs && f.cpsr && !(*f.cpsr & 0x20u) && !(f.regs[15] & 2))
+            mg_fault_resume_at(&f, f.regs[15] & ~1u);
+#endif
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
@@ -4318,6 +4356,9 @@ void mg_fault_resume_at(mg_fault *f, mg_addr target)
     if (!f->regs) return;
 #if defined(_M_ARM)
     /* Bit 0 stays in Pc: that, not the T bit, is what the thread's state is taken from when the context is resumed. */
+#ifdef MG_WP81
+    if (!(target & 1)) target=mg_wp81_resume_arm(target);
+#endif
     f->regs[15] = (u32)target;
     if (f->cpsr) *f->cpsr = (target & 1) ? (*f->cpsr | 0x20u) : (*f->cpsr & ~0x20u);
 #else
@@ -4381,14 +4422,66 @@ static u64 filetime_to_unix_ns(FILETIME ft)
     return (t - 116444736000000000ull) * 100ull;
 }
 
+/*
+ * How many nanoseconds a tick of the performance counter is: whole ones, and what is left of one in 2^64ths. Ticks times
+ * that are the same nanoseconds as by dividing (one less at times), with no 64-bit division, which a 32-bit ARM processor
+ * does by a function of the C runtime's, three to a call: an app asks the time all the while (ART's compiler twice for
+ * each method). The same for every thread that finds it out.
+ */
+typedef struct tick_scale {
+    u64 whole, fraction;
+} tick_scale;
+
+static const tick_scale *tick_ns(tick_scale *local)
+{
+    static tick_scale scale;
+    static volatile LONG state;
+    /* Never wait on a thread interrupted during initialization. Concurrent
+       first calls compute an identical local scale until publication. */
+#if defined(__clang__)
+    if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) != 2) {
+#else
+    if (InterlockedCompareExchange(&state, 2, 2) != 2) {
+#endif
+        tick_scale *out = InterlockedCompareExchange(&state, 1, 0) ? local : &scale;
+        LARGE_INTEGER freq;
+        u64 rest, fraction = 0;
+        int i;
+        QueryPerformanceFrequency(&freq);
+        rest = 1000000000ull % (u64)freq.QuadPart;
+        for (i = 0; i < 64; i++) {
+            rest <<= 1;
+            fraction <<= 1;
+            if (rest >= (u64)freq.QuadPart) {
+                rest -= (u64)freq.QuadPart;
+                fraction |= 1;
+            }
+        }
+        out->whole = 1000000000ull / (u64)freq.QuadPart;
+        out->fraction = fraction;
+        if (out == local) return local;
+        InterlockedExchange(&state, 2);
+    }
+    return &scale;
+}
+
+/* The upper 64 bits of a product of 64-bit numbers. */
+static u64 mul_upper(u64 a, u64 b)
+{
+#if defined(_M_X64) || defined(_M_ARM64)
+    return __umulh(a, b);
+#else
+    const u32 a0 = (u32)a, a1 = (u32)(a >> 32), b0 = (u32)b, b1 = (u32)(b >> 32);
+    const u64 low = (u64)a0 * b0, x = (u64)a0 * b1, y = (u64)a1 * b0;
+    return (u64)a1 * b1 + (x >> 32) + (y >> 32) + (((low >> 32) + (u32)x + (u32)y) >> 32);
+#endif
+}
+
 u64 mg_time_monotonic_ns(void)
 {
-    static LARGE_INTEGER freq;
     LARGE_INTEGER now;
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&now);
-    return (u64)(now.QuadPart / freq.QuadPart) * 1000000000ull +
-           (u64)(now.QuadPart % freq.QuadPart) * 1000000000ull / (u64)freq.QuadPart;
+    return mg_ticks_ns((u64)now.QuadPart);
 }
 
 u64 mg_time_ticks(void)
@@ -4400,9 +4493,9 @@ u64 mg_time_ticks(void)
 
 u64 mg_ticks_ns(u64 ticks)
 {
-    static LARGE_INTEGER freq;
-    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
-    return ticks / (u64)freq.QuadPart * 1000000000ull + ticks % (u64)freq.QuadPart * 1000000000ull / (u64)freq.QuadPart;
+    tick_scale local;
+    const tick_scale *ns = tick_ns(&local);
+    return ticks * ns->whole + mul_upper(ticks, ns->fraction);
 }
 
 u64 mg_time_realtime_ns(void)
@@ -7495,7 +7588,12 @@ void *mg_dl_open(const char *name)
     HMODULE h;
     DWORD e;
     SetLastError(0);
-#if MG_UWP
+#if defined(MG_WP81)
+    /* ANGLE also imports the system D3D compiler. Keep the search
+       restricted to the installation and Windows system directories. */
+    h = LoadLibraryExW(w, NULL, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!h) h = LoadLibraryExW(w, NULL, LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+#elif MG_UWP
     h = LoadPackagedLibrary(w, 0);
 #else
     h = LoadLibraryW(w);

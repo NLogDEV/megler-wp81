@@ -1,3 +1,9 @@
+#ifdef MG_WP81
+#include "../../WP81/PhoneMedia.h"
+#include "../../WP81/PhoneAvc.h"
+#include "player/CodecHost.h"
+#include "player/GfxHost.h"
+#else
 #include "pch.h"
 
 #include "player/CodecHost.h"
@@ -7,6 +13,7 @@
 #include "shell/Platform.h"
 #include "shell/ShellLog.h"
 #include "shell/Strings.h"
+#endif
 
 #include <d3d10.h> // ID3D10Multithread
 #include <mfapi.h>
@@ -547,7 +554,14 @@ std::atomic<int64_t> gPictureBytes{0};
 /// How much of that there may be before a decoder's next pictures are read back instead: 64 MB below feature level 10_0
 /// (phones of 1 GB, whose apps get about 390 MB), 256 MB above. TikTok Lite holds a few pictures of each of two or three
 /// decoders, and its process was at 770 MB on a Lumia 650.
-int64_t pictureBudget(D3D_FEATURE_LEVEL level) { return int64_t(level < D3D_FEATURE_LEVEL_10_0 ? 64 : 256) << 20; }
+int64_t pictureBudget(D3D_FEATURE_LEVEL level) {
+#ifdef MG_WP81
+    // Fall back to compact NV12 frames sooner on a 390 MiB process budget.
+    return 16ll << 20;
+#else
+    return int64_t(level < D3D_FEATURE_LEVEL_10_0 ? 64 : 256) << 20;
+#endif
+}
 
 /// The textures a decoder's pictures are turned into, B8G8R8A8 of the pictures' visible size: one each while the picture is
 /// held, then back here for the next (at most two kept). Shared with the pictures, which may outlive their decoder.
@@ -707,6 +721,29 @@ struct CodecHost::Codec {
     std::deque<Block> sound;
     Block handed; // the block the core was given last: its samples stay until its next call
 
+#ifdef MG_WP81
+    std::unique_ptr<PhoneAvc> avc;
+    bool openAvc() {
+        auto decoder = std::make_unique<PhoneAvc>();
+        if (!decoder->reset()) return false;
+        avc = std::move(decoder);
+        name = "OpenH264";
+        return true;
+    }
+
+    int decodeAvc(const uint8_t* data, size_t size, int64_t timeUs) {
+        auto p = std::make_unique<Picture>();
+        int result = avc->decode(data,size,timeUs,p->copy,p->info);
+        if (result > 0) {
+            ++pictures;
+            std::lock_guard<std::mutex> lock(mutex);
+            ready.push_back(p.release());
+        } else if (result < 0) {
+            fail("OpenH264 rejected a sample");
+        }
+        return result;
+    }
+#endif
     ~Codec() {
         for (Picture* p : ready) delete p;
     }
@@ -1499,6 +1536,12 @@ struct CodecHost::Codec {
     }
 
     bool push(const uint8_t* data, size_t size, int64_t timeUs) {
+#ifdef MG_WP81
+        if (avc) {
+            ++pushed;
+            return decodeAvc(data,size,timeUs) >= 0;
+        }
+#endif
         move();
         if (!transform) { fail("no active decoder"); return false; }
         const uint64_t from = nowNs(), picturesBefore = pictures, gpuBefore = gpuPictures;
@@ -1545,6 +1588,12 @@ struct CodecHost::Codec {
     }
 
     void drain() {
+#ifdef MG_WP81
+        if (avc) {
+            for (int i=0; i<16 && decodeAvc(nullptr,0,0)>0; ++i) {}
+            return;
+        }
+#endif
         if (!transform) return;
         DeviceLock lock(gpu && lockDecoderCalls());
         step = "ProcessMessage(COMMAND_DRAIN)";
@@ -1559,6 +1608,12 @@ struct CodecHost::Codec {
             ready.clear();
             sound.clear();
         }
+#ifdef MG_WP81
+        if (avc) {
+            if (!avc->reset()) fail("OpenH264 reset failed");
+            return;
+        }
+#endif
         // On Mobile's Microsoft H265 MFT, COMMAND_FLUSH leaves a black first
         // picture and drops the tail of the next GOP (also on the Lumia 950 XL).
         // Recreate the MFT, with owned configuration bytes, for an independent
@@ -1697,6 +1752,9 @@ std::string CodecHost::summary() {
 }
 
 bool CodecHost::supportsThunk(void*, int kind) {
+#ifdef MG_WP81
+    if (kind == MEGLER_CODEC_H264) return true;
+#endif
     // Asked once for each kind by MediaCodecList, and kept: what Windows has does not change while an app runs.
     static std::mutex mutex;
     static int known[8] = {};
@@ -1767,6 +1825,12 @@ megler_codec_limits CodecHost::decideLimits(const char* adapter, int featureLeve
 }
 
 bool CodecHost::limitsThunk(void*, int kind, megler_codec_limits* out) {
+#ifdef MG_WP81
+    if (kind == MEGLER_CODEC_H264 && platform::preferSoftwareAvc) {
+        *out = {1280,720,30,false};
+        return true;
+    }
+#endif
     // Asked once for each kind by MediaCodecList, and kept: the device's decoders do not change while an app runs.
     static std::mutex mutex;
     static megler_codec_limits known[3] = {};
@@ -1804,6 +1868,12 @@ void* CodecHost::openThunk(void*, int kind, const megler_codec_format* asked) {
     megler_codec_format wanted = *asked;
     auto config = std::make_shared<std::vector<uint8_t>>(asked->config, asked->config + (asked->config ? asked->config_size : 0));
     const bool ran = c->worker->run([c, kind, wanted, config, ok]() mutable {
+#ifdef MG_WP81
+        if (kind == MEGLER_CODEC_H264 && platform::preferSoftwareAvc && c->openAvc()) {
+            *ok = true;
+            return;
+        }
+#endif
         wanted.config = config->empty() ? nullptr : config->data();
         const Found found = decodersFor(kind);
         for (size_t i = 0; i < found.activates.size() && !*ok; i++) {
@@ -1841,6 +1911,9 @@ void* CodecHost::openThunk(void*, int kind, const megler_codec_format* asked) {
                 found.activates[i]->ShutdownObject();
             }
         }
+#ifdef MG_WP81
+        if (!*ok && kind == MEGLER_CODEC_H264) *ok = c->openAvc();
+#endif
         if (*ok) {
             if (isVideo(kind))
                 shellLog::write(format("codec: an %s decoder, %s, for %dx%d%s, %s", kindName(kind), c->name.c_str(), wanted.width, wanted.height,
@@ -1989,6 +2062,9 @@ void CodecHost::closeThunk(void*, void* codec) {
                                "sound, %llu failures",
                                kindName(c->kind), c->name.c_str(), (unsigned long long)c->pushed, (unsigned long long)c->pictures,
                                (unsigned long long)c->gpuPictures, (unsigned long long)c->blocks, (unsigned long long)c->failures));
+#ifdef MG_WP81
+        c->avc.reset();
+#endif
         c->spare = nullptr;
         c->dropProcessor();
         c->transform = nullptr;

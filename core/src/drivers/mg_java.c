@@ -888,6 +888,9 @@ static void Native_mainStarted(mg_jcall *c);
 static void Native_heapBound(mg_jcall *c);
 static void Native_heapLimitMb(mg_jcall *c);
 static void Native_startStep(mg_jcall *c);
+#ifdef MG_WP81
+static void phone_cache_issuers(mg_jcall *c);
+#endif
 static void Native_mainWaitsForMe(mg_jcall *c);
 static void Native_mainStands(mg_jcall *c);
 static void Native_presentRect(mg_jcall *c);
@@ -1647,7 +1650,8 @@ N(Native_mediaSessionMetadata)
 }
 
 /* nightMode(), accentColor(): the phone's look as the shell told it (megler_set_theme). paletteTone(seed, palette, tone). */
-N(Native_nightMode) { c->ret.z = g_theme_night != 0; }
+bool mg_java_night(void) { return g_theme_night != 0; }
+N(Native_nightMode) { c->ret.z = mg_java_night(); }
 N(Native_accentColor) { c->ret.i = g_theme_accent; }
 N(Native_paletteTone) { c->ret.i = (i32)megler_palette_tone((uint32_t)c->args[0].i, (int)c->args[1].i, (int)c->args[2].i); }
 
@@ -1977,6 +1981,17 @@ N(Native_askClearCacheOf)
 N(Native_appsFile)
 {
     const char *name = text_of(c->args[0].l);
+#ifdef MG_WP81
+    /* Phone has no writable shared apps folder. Look and PhoneSettings
+       read these defaults before the first activity, including safe start. */
+    if (!J.config->apps_dir && !strcmp(name, "defaults.ini")) {
+        static const char defaults[] =
+            "window_animation_scale=0\ntransition_animation_scale=0\n"
+            "animator_duration_scale=0\naccelerometer_rotation=0\n";
+        c->ret.l = bytes_of((const u8 *)defaults, sizeof(defaults) - 1);
+        return;
+    }
+#endif
     c->ret.l = apps_name_ok(name) ? apps_file(mg_sprintf("%s/%s", J.config->apps_dir, name)) : NULL;
 }
 N(Native_writeAppsFile)
@@ -2426,6 +2441,10 @@ static const mg_jhle k_native[] = {
     { "megler/Native", "mainStarted", NULL, Native_mainStarted },
     { "megler/Native", "heapBound", NULL, Native_heapBound },
     { "megler/Native", "heapLimitMb", NULL, Native_heapLimitMb },
+#ifdef MG_WP81
+    { "android/security/net/config/NetworkSecurityTrustManager", "cacheIssuers",
+      "(Lcom/android/org/conscrypt/TrustManagerImpl;)V", phone_cache_issuers },
+#endif
     { "megler/Native", "startStep", NULL, Native_startStep },
     { "megler/Native", "mainWaitsForMe", NULL, Native_mainWaitsForMe },
     { "megler/Native", "mainStands", NULL, Native_mainStands },
@@ -3664,9 +3683,15 @@ int mg_java_trim_level(bool addresses, u32 free_mb, u32 largest_mb, u64 used, u6
     if (limit && used) {
         /* (In thousandths of the limit.) */
         const u64 per = used >= limit ? 1000 : used * 1000 / limit;
-        const int by_use = per >= 950 ? 15 : per >= 880 ? 10 : per >= 800 ? 5 : 0;
+        bool small = false;
+#ifdef MG_WP81
+        /* Leave room for bursts of image decoding and Direct3D allocations. */
+        small = limit <= (512ull << 20);
+#endif
+        const int by_use = small ? (per >= 850 ? 15 : per >= 770 ? 10 : per >= 680 ? 5 : 0)
+                                 : (per >= 950 ? 15 : per >= 880 ? 10 : per >= 800 ? 5 : 0);
         if (by_use > level) level = by_use;
-        if (per >= 700) back = false;
+        if (per >= (small ? 600 : 700)) back = false;
     }
     if (recovered) *recovered = back && !level;
     return level;
@@ -3674,6 +3699,15 @@ int mg_java_trim_level(bool addresses, u32 free_mb, u32 largest_mb, u64 used, u6
 
 /* Whether to look again soon: memory was short at the last look, an app's mapping has been refused since, or a test sets the measures. */
 static bool memory_look_soon(void) { return P.short_seen || mg_mmap_refused() != P.refused || P.test_free >= 0 || P.test_limit >= 0; }
+
+static unsigned memory_poll_seconds(void)
+{
+#ifdef MG_WP81
+    return memory_look_soon() ? 1u : 2u;
+#else
+    return memory_look_soon() ? 2u : 10u;
+#endif
+}
 
 static void memory_look(u64 now)
 {
@@ -3751,6 +3785,12 @@ static MG_HOSTCB void hot_main(void *arg)
     int stuck_all = -1;
     u64 stuck_said_at = 0;
     u64 since = mg_time_monotonic_ns(), wait_since = 0, wait_last = 0, looked_at = since;
+#ifdef MG_WP81
+    u64 report_at = since + 5000000000ull, last_frame = since, cache_due = 0;
+    u32 seen_frames = 0;
+    bool checked_start = false;
+    const bool profile = mg_flag("cpu-profile");
+#endif
     const void *wait_on = NULL, *idle_on = NULL, *slot_on = NULL;
     bool wait_said = false, idle_before = false;
     int slot = -1;                     /* the wait() the last sample found the main thread in (g_waits), -1 none */
@@ -3772,8 +3812,14 @@ static MG_HOSTCB void hot_main(void *arg)
          * of the process's -- each one a switch of a core, for nothing. A main thread that leaves its idle wait is sampled
          * within 20 ms, every 5 from then on.
          */
+#ifdef MG_WP81
+        /* Keep the startup diagnostic cadence until the first frame.
+           Thereafter sample every 20 ms, or 50 ms while the looper rests. */
+        const u32 weight = seen_frames && !profile ? (idle_before ? 10 : 4) : (idle_before ? 4 : 1);
+#else
         const u32 weight = idle_before ? 4 : 1;
-        mg_sleep_ns(idle_before ? 20000000ull : 5000000ull);
+#endif
+        mg_sleep_ns(weight * 5000000ull);
         idle_before = false;
         /* An app that has ended has no main thread to sample: the sampler ends with it, and wakes an ended app's process no more. */
         if (mg_run_over()) return;
@@ -3853,8 +3899,37 @@ static MG_HOSTCB void hot_main(void *arg)
             if ((m->flags & DVM_ACC_NATIVE) && !main_waits(t, m)) hot_native(t, m);
         }
         now = mg_time_monotonic_ns();
-        /* (Memory running short: looked at with the memory lines, and every two seconds while it is.) */
-        if (now - looked_at >= (memory_look_soon() ? 2000000000ull : 10000000000ull)) {
+#ifdef MG_WP81
+        /* The Phone shell can show the current class and method while
+           waiting for a first frame, without printing arguments or text. */
+        u32 frames = mg_run_frames();
+        if (frames != seen_frames) {
+            seen_frames = frames;
+            last_frame = now;
+        }
+        /* A cache snapshot copies compiled methods and writes both files.
+           Prefer a pause in drawing, with a deadline for games and video.
+           Explicit suspension and exit saves are independent of this. */
+        if (cache_due && (now - last_frame >= 350000000ull || now - cache_due >= 20000000000ull)) {
+            cache_due = 0;
+            mg_dvm_jit_cache_tick();
+        }
+        if (now >= report_at) {
+            if (mg_run_frames()) report_at = UINT64_MAX;
+            else {
+                const mg_dvm_method *caller = t && (t->waiting_on || t->waiting_monitor) ? t->waiting_caller : NULL;
+                const mg_dvm_class *cls = t ? t->waiting_cls : NULL;
+                if (caller && idle_before)
+                    mg_info("wp81-main: Waiting for messages\n%s.%s", caller->cls->name, caller->name);
+                else if (caller)
+                    mg_info("wp81-main: %s.%s\nWaiting on %s", caller->cls->name, caller->name,
+                            cls ? cls->name : "object");
+                else if (m) mg_info("wp81-main: %s.%s", m->cls->name, m->name);
+                report_at = now + 3000000000ull;
+            }
+        }
+#endif
+        if (now - looked_at >= memory_poll_seconds() * 1000000000ull) {
             looked_at = now;
             memory_look(now);
         }
@@ -3873,7 +3948,17 @@ static MG_HOSTCB void hot_main(void *arg)
             mg_dvm_made_say();
             meter_census();
             /* The JIT's caches written when it is time to (dvm/mg_dvm_jit_cache.c). */
+#ifdef MG_WP81
+            /* Keep the initial launch-health check at ten seconds, before
+               the first periodic save is eligible at thirty seconds. */
+            if (!checked_start || now - last_frame >= 350000000ull) {
+                checked_start = seen_frames != 0;
+                cache_due = 0;
+                mg_dvm_jit_cache_tick();
+            } else if (!cache_due) cache_due = now;
+#else
             mg_dvm_jit_cache_tick();
+#endif
             memset(g_hot, 0, sizeof(g_hot));
             samples = outside = collecting = 0;
             /*
@@ -3890,7 +3975,7 @@ static MG_HOSTCB void hot_main(void *arg)
                     mg_sleep_ns(1000000000ull);
                     ++seconds;
                     /* (Memory short in the background too: an app the shell keeps running there goes on using it.) */
-                    if (seconds % (memory_look_soon() ? 2u : 10u) == 0) memory_look(mg_time_monotonic_ns());
+                    if (seconds % memory_poll_seconds() == 0) memory_look(mg_time_monotonic_ns());
                     if (seconds % 60 == 0) {
                         mg_dvm_made_say();
                         meter_census();
@@ -3924,6 +4009,9 @@ static void hot_watch(const mg_dvm_thread *t)
 {
     if (g_hot_main || !t) return;
     g_hot_main = t;
+#ifdef MG_WP81
+    mg_info("wp81-thread: %u", t->id);
+#endif
     /* (The processor's profile says where its native code ran, apart from the other threads': run/mg_cpu.c.) */
     mg_cpu_main_thread((void *)t);
     /* (On the main thread itself: the collector lets it make more before it waits for a collection alongside it.) */
@@ -3934,6 +4022,9 @@ static void hot_watch(const mg_dvm_thread *t)
 /* megler.Native.mainStarted(), from megler.AppRunner.run on the app's main thread, before anything of the app runs. */
 N(Native_mainStarted)
 {
+#ifdef MG_WP81
+    mg_info("wp81-start: Loading app resources");
+#endif
     mg_cpu_mark(MG_CPU_MAIN);
     hot_watch(mg_dvm_self());
 }
@@ -3950,6 +4041,55 @@ N(Native_heapLimitMb)
     c->ret.i = (i32)mg_artvm_heap_limit_mb();
 }
 
+#ifdef MG_WP81
+/* The Android 9 Conscrypt bundled here keeps possible chain links in
+   intermediateIndex. It searches them after the peer's certificates,
+   then validates the full path against the app's own trust anchors.
+   Never add these to trustedCertificateIndex or AndroidCAStore. */
+static bool seed_intermediates(mg_jobj *delegate)
+{
+    mg_jvalue index, factory, collection, it, arg, more;
+    char *path = mg_sprintf("%s/etc/security/intermediates.pem", J.root);
+    size_t size = 0;
+    u8 *pem = mg_file_read_all(path, &size);
+    free(path);
+    if (!pem) return false;
+    arg.l = bytes_of(pem, size);
+    free(pem);
+    if (!arg.l) return false;
+    mg_jvalue input = { .l = mg_dvm_new("java/io/ByteArrayInputStream", "([B)V", &arg) };
+    if (!input.l) return false;
+    arg.l = mg_dvm_new_string("X.509");
+    if (!arg.l || !mg_dvm_call_static("java/security/cert/CertificateFactory", "getInstance",
+            "(Ljava/lang/String;)Ljava/security/cert/CertificateFactory;", &arg, &factory) || !factory.l ||
+        !mg_dvm_call_virtual(factory.l, "generateCertificates", "(Ljava/io/InputStream;)Ljava/util/Collection;",
+                             &input, &collection) || !collection.l ||
+        !mg_dvm_call_virtual(collection.l, "iterator", "()Ljava/util/Iterator;", NULL, &it) || !it.l) return false;
+
+    if (!mg_dvm_get_field(delegate, "intermediateIndex", &index) || !index.l) return false;
+
+    int count = 0;
+    for (;;) {
+        if (!mg_dvm_call_virtual(it.l, "hasNext", "()Z", NULL, &more)) return false;
+        if (!more.z) break;
+        if (!mg_dvm_call_virtual(it.l, "next", "()Ljava/lang/Object;", NULL, &arg) || !arg.l ||
+            !mg_dvm_call_virtual(index.l, "index", "(Ljava/security/cert/X509Certificate;)Ljava/security/cert/TrustAnchor;",
+                                 &arg, NULL)) return false;
+        ++count;
+    }
+    mg_info("TLS: cached %d intermediate certificates for Usagi", count);
+    return count > 0;
+}
+
+N(phone_cache_issuers)
+{
+    if (!seed_intermediates(c->args[0].l)) {
+        mg_dvm_clear_pending();
+        mg_warn("TLS: could not populate the intermediate certificate cache");
+    }
+}
+#endif
+
 /*
  * megler.Native.startStep(step), from megler.AppRunner on the app's main thread: 1 the Application begins to be made (and
  * attached, its providers installed), 2 its onCreate begins, 3 it has returned, 4 the first activity is launched -- the
@@ -3959,6 +4099,11 @@ N(Native_startStep)
 {
     static const int steps[] = { -1, MG_CPU_APP_MADE, MG_CPU_ON_CREATE, MG_CPU_ON_CREATE_DONE, MG_CPU_ACTIVITY };
     const i32 step = c->args[0].i;
+#ifdef MG_WP81
+    static const char *const stages[] = { "", "Loading app components", "Running application startup",
+                                          "Preparing the first screen", "Starting the first activity" };
+    if (step > 0 && step < (i32)MG_COUNT(stages)) mg_info("wp81-start: %s", stages[step]);
+#endif
     if (step > 0 && step < (i32)MG_COUNT(steps)) mg_cpu_mark(steps[step]);
 }
 
@@ -3999,6 +4144,9 @@ N(Native_frameMark)
     meter_read(&now);
     if (!M.thread) {
         M.thread = self;
+#ifdef MG_WP81
+        mg_info("wp81-start: Drawing the first frame");
+#endif
         /* The first frame: how long the start took, and what the JIT's caches gave it. */
         if (g_java_started_ns) mg_dvm_jit_cache_first_frame(mg_time_monotonic_ns() - g_java_started_ns);
         hot_watch(self);
@@ -4540,6 +4688,21 @@ static int add_framework_parts(void)
 /* The framework's methods that are signatures alone, beside it in the Android root: each one's first call is said (mg_dvm_stubs_load). */
 static void stubs_load(void)
 {
+#ifdef MG_WP81
+    // The first definition wins. Keep the requested orientation across
+    // a configuration relaunch. All tiled viewers need the region decoder.
+    char *reader = mg_sprintf("%s/framework/phone-reader.dex", J.root);
+    if (!mg_dvm_add_dex_file(reader)) mg_warn("graphics: region decoder overlay unavailable");
+    free(reader);
+    char *orientation = mg_sprintf("%s/framework/phone-orientation.dex", J.root);
+    if (!mg_dvm_add_dex_file(orientation)) mg_warn("display: orientation overlay unavailable");
+    free(orientation);
+    if (!strcmp(J.package, "org.draken.usagi")) {
+        char *overlay = mg_sprintf("%s/framework/phone-issuers.dex", J.root);
+        if (!mg_dvm_add_dex_file(overlay)) mg_warn("TLS: Usagi issuer cache unavailable");
+        free(overlay);
+    }
+#endif
     char *path = mg_sprintf("%s/framework/megler-stubs.txt", J.root);
     if (!mg_dvm_stubs_load(path)) mg_info("api: no list of the framework's methods that are signatures alone (%s): their calls are not said", path);
     free(path);
@@ -4613,6 +4776,9 @@ static MG_HOSTCB void main_thread(void *arg)
     int i;
     (void)arg;
     g_java_started_ns = mg_time_monotonic_ns();
+#ifdef MG_WP81
+    mg_info("wp81-start: Loading Android");
+#endif
     /*
      * Android's main thread is one of the app's own: libcore's native libraries run on it. And the app in front has its UI
      * thread at nice -10 (ActivityManagerService's TOP_APP_PRIORITY_BOOST, Android 9), above the app's other threads at 0:
@@ -4628,7 +4794,7 @@ static MG_HOSTCB void main_thread(void *arg)
     /* The app's compatibility profile, if it has one and the phone needs it (mg_java_compat.c); not where the process only
        compiles the app's code (its string swaps would not reach dex2oat in any case). */
     mg_java_media_set_host(&J.config->codec);
-    if (!mg_compile_only()) mg_java_compat_decide(J.package);
+    if (!mg_compile_only()) mg_java_compat_decide(J.package, J.min_sdk);
     why[0] = 0;
     if (!mg_dvm_start_android(J.root)) snprintf(why, sizeof(why), "the Java runtime did not start on the Android root %s", J.root);
     else if (mg_cpu_mark(MG_CPU_RUNTIME), stubs_load(), !mg_dvm_add_dex_file(framework)) snprintf(why, sizeof(why), "the Java framework is not in the Android root (%s)", framework);
@@ -4758,8 +4924,13 @@ static MG_HOSTCB void main_thread(void *arg)
                 }
             }
             thrown_in(thrown, where, sizeof(where));
+#if defined(MG_WP81)
+            /* The phone can page through the cause chain. Keep the resource path. */
+            snprintf(why, sizeof(why), "%s%s%s", what, where[0] ? "\nIn " : "", where);
+#else
             shorten(what);
             snprintf(why, sizeof(why), "the app stopped because nothing caught %s%s%s%s, which ends an app on Android too", what, where[0] ? " (in " : "", where, where[0] ? ")" : "");
+#endif
         }
         /* The last frame handed to the render thread shown before the app is said to have ended. */
         mg_java_gfx_frames_wait();

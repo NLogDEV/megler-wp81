@@ -426,10 +426,12 @@ void mg_bionic_stacks_now(void);
 void mg_bionic_profile_start(void);
 /* The flag fast-cores: the app's busiest threads on the fastest cores, a service's busy ones at the lowest priority. */
 void mg_bionic_fast_cores_start(void);
-/* memcpy, memmove and memset as the app's code has them (mg_libc_str.c): small copies with NEON on the phone. */
+/* memcpy, memmove, memset, strlen and strcmp as the app's code has them (mg_libc_str.c): small copies and strings with NEON on the phone. */
 void *mg_guest_memcpy(void *d, const void *s, size_t n);
 void *mg_guest_memmove(void *d, const void *s, size_t n);
 void *mg_guest_memset(void *d, int c, size_t n);
+size_t mg_guest_strlen(const char *s);
+int mg_guest_strcmp(const char *a, const char *b);
 /* The flag trace-waits: each thread's sleeps and futex waits, asked and taken, every ten seconds. */
 void mg_bionic_waits_start(void);
 /* The thread is ending: nothing more is sent its way. */
@@ -635,6 +637,9 @@ const char *mg_mmap_whose(const void *base);
 const char *mg_mmap_view_whose(const void *base);
 /* Whether an address is in a mapping of the app's (mmap's, of a library's or of its own code): not the layer's own memory. */
 bool mg_mmap_holds(const void *p);
+#if defined(MG_WP81) && MG_ARCH_ARM32
+bool mg_mmap_live_page(const void *p);
+#endif
 /*
  * The app's mappings of regular files (mmap's, not shared memory), as /proc/self/maps and /proc/self/map_files say them:
  * a run of pages each, the file's offset at its start, the inode, PROT_* and MAP_SHARED as mapped, the guest path the file

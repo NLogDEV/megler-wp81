@@ -490,7 +490,13 @@ static bool wv_wanted(void)
 {
     static i32 wanted = -1;
     if (wanted < 0) {
+#if defined(MG_WP81)
+        /* The phone host draws Java canvases in memory. Skip EGL initialization
+           even if ANGLE advertises a share handle for a pbuffer. */
+        bool on = false;
+#else
         bool on = !mg_flag("no-webview-gpu") && mg_java_gfx_textures() && mg_java_gl_shares_frames() && wv_pick();
+#endif
         wanted = on ? 1 : 0;
         /*
          * On the app's own OpenGL ES, whichever its setting Graphics chose (megler_run_config.gles): Chromium's GPU code is

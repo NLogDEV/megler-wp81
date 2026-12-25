@@ -3505,6 +3505,13 @@ static void *g_mremap(void *old, size_t old_size, size_t new_size, int flags)
         mg_set_errno(GE_INVAL);
         return G_MAP_FAILED;
     }
+#ifdef MG_WP81
+    if (o < old_size || n < new_size || (mg_addr)old > SIZE_MAX-o ||
+        (n>o && (flags&1) && !mg_mmap_readable(old,o))) {
+        mg_set_errno(GE_FAULT);
+        return G_MAP_FAILED;
+    }
+#endif
     lazy_settle(old, o);
     if (n <= o) {
         if (n < o) g_munmap((u8 *)old + n, o - n);
@@ -4325,6 +4332,23 @@ bool mg_mmap_holds(const void *p)
     return held;
 }
 
+#if defined(MG_WP81) && MG_ARCH_ARM32
+/* A reservation can include holes. The translator separately verifies
+   that the host has committed this page with execute permission. */
+bool mg_mmap_live_page(const void *p)
+{
+    bool live = false;
+    mg_lock_acquire(&g_region_lock);
+    region *r = region_of(p);
+    if (r) {
+        size_t page = (size_t)((const u8 *)p - r->base) / MG_PAGE;
+        live = live_has(r, page) && !noaccess_has(r, page) && !gone_has(r, page);
+    }
+    mg_lock_release(&g_region_lock);
+    return live;
+}
+#endif
+
 mg_mmap_file *mg_mmap_files(u32 *count)
 {
     region *r;
@@ -4652,6 +4676,10 @@ static int g_mlock(const void *addr, size_t len) { (void)addr; (void)len; return
 /* msync: what was written into a shared file mapping goes to the file now (the mappings' lock let go while it does). */
 static int g_msync(void *addr, size_t len, int flags)
 {
+#ifdef MG_WP81
+    if (((mg_addr)addr & (MG_PAGE-1)) || len > SIZE_MAX-(mg_addr)addr ||
+        (flags & ~7) || (flags & 5)==5) { mg_set_errno(GE_INVAL); return -1; }
+#endif
     (void)flags;
     write_back_range(addr, len);
     return 0;
@@ -4659,6 +4687,11 @@ static int g_msync(void *addr, size_t len, int flags)
 static int g_mincore(void *addr, size_t len, u8 *vec)
 {
     size_t i, n = MG_ALIGN_UP(len, MG_PAGE) / MG_PAGE;
+#ifdef MG_WP81
+    if ((mg_addr)addr & (MG_PAGE-1)) { mg_set_errno(GE_INVAL); return -1; }
+    if (len > SIZE_MAX-(MG_PAGE-1) || len > SIZE_MAX-(mg_addr)addr) { mg_set_errno(GE_NOMEM); return -1; }
+    if (n && ((mg_addr)vec > SIZE_MAX-n || !mg_mmap_writable(vec,n))) { mg_set_errno(GE_FAULT); return -1; }
+#endif
     (void)addr;
     for (i = 0; i < n; i++) vec[i] = 1;
     return 0;

@@ -1049,6 +1049,16 @@ static MG_NOINLINE void classify(mg_dvm_method *m)
     }
     if (m->ninsns == 1 && c[0] == 0x000e) {
         shape = SHAPE_EMPTY;
+#ifdef MG_WP81
+    } else if (is_static && m->ins && m->regs >= m->ins && m->ninsns >= 3 &&
+               (op == 0x38 || op == 0x39) && (c[0] >> 8) == m->regs - m->ins &&
+               ((op == 0x38 && c[2] == 0x000e) ||
+                (op == 0x39 && c[1] >= 2 && c[1] < m->ninsns && c[c[1]] == 0x000e))) {
+        /* Kotlin argument checks: if-eqz p0, slow; return-void, or
+           if-nez p0, return-void. Only the nonzero path is trivial.
+           Match the instructions, never a library or method name. */
+        shape = SHAPE_GUARDED_RETURN;
+#endif
     } else if (m->ninsns == 2 && op == 0x12 && (c[1] & 0xFF) == 0x0f && (u32)(c[1] >> 8) == ((c[0] >> 8) & 0xFu)) {
         /* const/4 vA, #+B; return vA */
         shape = SHAPE_CONST;
@@ -1100,6 +1110,9 @@ static bool trivial(const mg_dvm_method *m, u32 w, const mg_dvm_reg *a, mg_jvalu
     mg_jvalue *s;
     switch (SHAPE_OF(w)) {
     case SHAPE_EMPTY: return true;
+#ifdef MG_WP81
+    case SHAPE_GUARDED_RETURN: return (u32)a[0] != 0;
+#endif
     case SHAPE_CONST:
         r->j = 0;
         r->i = SHAPE_VALUE(w);

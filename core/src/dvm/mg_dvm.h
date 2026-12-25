@@ -290,6 +290,9 @@ u32 mg_dvm_gc_stops_given_up(void);
 void mg_dvm_gc_app_frozen(bool frozen);
 /* Native memory an object keeps alive (VMRuntime.registerNativeAllocation, a bitmap's pixels): it counts toward the next collection. */
 void mg_dvm_gc_native(i64 bytes);
+#ifdef MG_WP81
+void mg_dvm_gc_pixels(u64 live);
+#endif
 /* Collections made so far and the time they took, for the frame meter. */
 void mg_dvm_gc_totals(u64 *collections, u64 *pause_ns);
 /* The collections that marked alongside the app so far (tests). */

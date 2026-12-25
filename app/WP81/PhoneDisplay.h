@@ -1,0 +1,91 @@
+#pragma once
+#include <cstring>
+#include "megler.h"
+
+namespace phone {
+// The shell stays upright. Android's rotation 1 puts the guest's top
+// along the phone's right edge. Only explicit requests turn the surface.
+inline int requestedTurn(int request, int current) {
+    switch (request) {
+    case MEGLER_ORIENTATION_LOCKED:
+    case MEGLER_ORIENTATION_BEHIND: return current;
+    case MEGLER_ORIENTATION_LANDSCAPE:
+    case MEGLER_ORIENTATION_SENSOR_LANDSCAPE:
+    case MEGLER_ORIENTATION_USER_LANDSCAPE: return 1;
+    case MEGLER_ORIENTATION_REVERSE_PORTRAIT: return 2;
+    case MEGLER_ORIENTATION_REVERSE_LANDSCAPE: return 3;
+    default: return 0;
+    }
+}
+
+inline void guestPoint(int turn, float& x, float& y) {
+    float oldX = x;
+    if (turn == 1) { x = y; y = 1 - oldX; }
+    if (turn == 2) { x = 1 - x; y = 1 - y; }
+    if (turn == 3) { x = 1 - y; y = oldX; }
+}
+
+// A CPU buffer returned by the UI is missing the changes since the last
+// swap. Also handle several partial pictures arriving between two swaps.
+struct Damage {
+    int x=0, y=0, w=0, h=0;
+    void include(Damage b) {
+        if (!b.w) return;
+        if (!w) { *this=b; return; }
+        int right=x+w > b.x+b.w ? x+w : b.x+b.w;
+        int bottom=y+h > b.y+b.h ? y+h : b.y+b.h;
+        if (b.x<x) x=b.x;
+        if (b.y<y) y=b.y;
+        w=right-x;
+        h=bottom-y;
+    }
+};
+
+inline void copyArea(unsigned char* dst, const unsigned char* src, int w, int h, int stride, int turn, Damage a) {
+    if (!turn) {
+        if (a.w == w && stride == w*4)
+            std::memcpy(dst+size_t(a.y)*stride,src+size_t(a.y)*stride,size_t(stride)*a.h);
+        else for (int y=a.y;y<a.y+a.h;++y)
+            std::memcpy(dst+(y*w+a.x)*4,src+size_t(y)*stride+a.x*4,a.w*4);
+        return;
+    }
+    // Cache-sized tiles even when a small landscape control is the only change.
+    for (int ty = a.y; ty < a.y+a.h; ty += 16)
+        for (int tx = a.x; tx < a.x+a.w; tx += 16)
+            for (int y = ty; y < a.y+a.h && y < ty + 16; ++y) {
+                const auto* row = src + size_t(y) * stride;
+                int at = turn == 1 ? tx*h + h-1-y : turn == 3 ? (w-1-tx)*h+y : (h-y)*w-1-tx;
+                int step = turn == 1 ? h : turn == 3 ? -h : -1;
+                for (int x = tx; x < a.x+a.w && x < tx + 16; ++x, at += step)
+                    std::memcpy(dst + at*4, row + x*4, 4);
+            }
+}
+
+inline void copyFrame(unsigned char* dst, const unsigned char* src, int w, int h, int stride, int turn) {
+    copyArea(dst,src,w,h,stride,turn,{0,0,w,h});
+}
+
+struct FrameChanges {
+    int width=0, height=0, rotation=0;
+    Damage stale, queued;
+    void swapped() { stale=queued; queued={}; }
+
+    // src is always the complete current picture. A dimension change
+    // invalidates both buffers, as does a switch from GPU or rotated output.
+    size_t copy(unsigned char* dst, const unsigned char* src, int w, int h, int stride, Damage part, int turn=0) {
+        if (width!=w || height!=h || rotation!=turn || part.x<0 || part.y<0 || part.w<=0 || part.h<=0 ||
+            part.w>w-part.x || part.h>h-part.y) {
+            rotation=turn;
+            width=w;
+            height=h;
+            part={0,0,w,h};
+            queued=stale={};
+        }
+        queued.include(part);
+        part.include(stale);
+        stale={};
+        copyArea(dst,src,w,h,stride,turn,part);
+        return size_t(part.w)*part.h*4;
+    }
+};
+}

@@ -1048,7 +1048,7 @@ static int local_bind(gsock *s, const void *sa, u32 len)
 {
     const char *name;
     u32 namelen;
-    char made[6];
+    char made[7]; /* abstract prefix, five hex digits and snprintf's terminator */
     int e = local_name_of(sa, len, &name, &namelen);
     if (e) return e;
     mg_fd_lock();

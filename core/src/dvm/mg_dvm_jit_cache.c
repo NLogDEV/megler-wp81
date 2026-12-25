@@ -42,6 +42,9 @@
 #include "../artvm/mg_artvm.h"
 #include "mg_dvm_internal.h"
 #include "../mg_core.h"
+#ifdef MG_WP81
+#include "../run/mg_run.h"
+#endif
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -469,6 +472,19 @@ void mg_dvm_jit_cache_load(void)
 {
     int k;
     mg_lock_acquire(&g_cache_lock);
+#ifdef MG_WP81
+    /* On Phone the user can close the process while the launcher is
+       waiting for the first frame. Use the existing per-app start count
+       to retry without either file, leaving other apps' shared code alone.
+       Keep the app path so this run can write a fresh cache after drawing. */
+    bool retry = false;
+    if (g_dirs[1] && cache_on()) {
+        char *path = mg_sprintf("%s/app-%s.jit", g_dirs[1], isa_name());
+        retry = starts_read(path) > 0;
+        free(path);
+        if (retry) mg_info("jit: previous app startup incomplete, compiling afresh for this launch");
+    }
+#endif
     g_key = build_key();
     g_start_ns = mg_time_monotonic_ns();
     g_healthy = false;
@@ -479,6 +495,13 @@ void mg_dvm_jit_cache_load(void)
         const char *why = NULL;
         free(g_paths[k]);
         g_paths[k] = NULL;
+#ifdef MG_WP81
+        if (retry) {
+            if (k) g_paths[k] = mg_sprintf("%s/app-%s.jit", g_dirs[k], isa_name());
+            mg_atomic_cas_ptr((void *volatile *)&g_caches[k], g_caches[k], NULL);
+            continue;
+        }
+#endif
         if (g_dirs[k] && cache_on()) {
             g_paths[k] = k ? mg_sprintf("%s/app-%s.jit", g_dirs[k], isa_name())
                            : mg_sprintf("%s/framework-%s-%016llx.jit", g_dirs[k], isa_name(), (unsigned long long)g_key);
@@ -1058,6 +1081,9 @@ bool mg_dvm_jit_cache_save_new(const char *why)
 {
     mg_dvm_jit_stats js;
     if (!g_generation || !cache_on()) return false;
+#ifdef MG_WP81
+    if (!mg_run_frames()) return false;
+#endif
     healthy();
     mg_dvm_jit_census(&js);
     return js.compiled > g_saved_compiled && mg_dvm_jit_cache_save(why);
@@ -1068,7 +1094,14 @@ void mg_dvm_jit_cache_tick(void)
     mg_dvm_jit_stats js;
     u64 now = mg_time_monotonic_ns(), up = now - g_start_ns;
     if (!g_generation || !cache_on()) return;
+#ifdef MG_WP81
+    /* A hung launch can spend minutes in onCreate. Elapsed time alone
+       must not mark it healthy or overwrite the last working cache. */
+    if (!mg_run_frames()) return;
+    healthy();
+#else
     if (up >= 20000000000ull) healthy();
+#endif
     mg_dvm_jit_census(&js);
     if (js.compiled <= g_saved_compiled) return;
     if ((!g_saves && up >= 30000000000ull) || (g_saves && now - g_last_save_ns >= 120000000000ull && js.compiled - g_saved_compiled >= 16))
