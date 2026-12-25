@@ -707,6 +707,8 @@ typedef unsigned EGLBoolean, EGLenum;
 #define EGL_READ 0x305A
 #define EGL_SURFACE_TYPE 0x3033
 #define EGL_NATIVE_VISUAL_ID 0x302E
+#define EGL_RECORDABLE_ANDROID 0x3142
+#define EGL_FRAMEBUFFER_TARGET_ANDROID 0x3147
 #define EGL_RED_SIZE 0x3024
 #define EGL_NONE 0x3038
 #define EGL_PBUFFER_BIT 1
@@ -2209,11 +2211,17 @@ static EGLBoolean g_eglChooseConfig(EGLDisplay d, const EGLint *attribs, EGLConf
     EGLConfig all[256];
     int n = 0;
     if (!real) return 0;
-    /* A window surface is a pbuffer here, so that is what the configuration has to support. */
-    for (; attribs && attribs[n] != EGL_NONE && n < 92; n += 2) {
-        copy[n] = attribs[n];
-        copy[n + 1] = attribs[n + 1];
+    /*
+     * A window surface is a pbuffer here, so that is what the configuration has to support. And every one can be recorded
+     * and shown, as an Android phone's can: ANGLE on Direct3D names EGL_ANDROID_recordable among its extensions and has no
+     * configuration that says so, and WebRTC's renderers, which ask for one, had none (issue #151).
+     */
+    for (; attribs && attribs[0] != EGL_NONE && n < 92; attribs += 2) {
+        if (attribs[0] == EGL_RECORDABLE_ANDROID || attribs[0] == EGL_FRAMEBUFFER_TARGET_ANDROID) continue;
+        copy[n] = attribs[0];
+        copy[n + 1] = attribs[1];
         if (copy[n] == EGL_SURFACE_TYPE && (copy[n + 1] & EGL_WINDOW_BIT)) copy[n + 1] = (copy[n + 1] & ~EGL_WINDOW_BIT) | EGL_PBUFFER_BIT;
+        n += 2;
     }
     copy[n] = EGL_NONE;
     if (!real(d, copy, all, (EGLint)MG_COUNT(all), &found)) return 0;
@@ -2244,6 +2252,10 @@ static EGLBoolean g_eglGetConfigAttrib(EGLDisplay d, EGLConfig c, EGLint attrib,
         EGLint red = 8;
         real(d, c, EGL_RED_SIZE, &red);
         *value = red == 5 ? 4 : 1;
+        return 1;
+    }
+    if (attrib == EGL_RECORDABLE_ANDROID || attrib == EGL_FRAMEBUFFER_TARGET_ANDROID) {
+        *value = 1;
         return 1;
     }
     ok = real(d, c, attrib, value);

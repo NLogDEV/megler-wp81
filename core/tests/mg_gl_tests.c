@@ -524,14 +524,18 @@ static void test_error_last_call(void)
     int (*get_error)(void) = (int (*)(void))mg_egl_resolve("eglGetError");
     static const int es32[] = { 0x3098, 3, 0x30FB, 2, 0x3038 };
     static const int want[] = { 0x3033, 0x0004, 0x3040, 0x0004, 0x3038 };     /* a window, OpenGL ES 2 */
-    void *d, *ctx, *config = NULL;
-    int n = 0, visual = -1, after_refusal, after_answer, after_choose;
+    /* WebRTC's EglBase.CONFIG_RECORDABLE: 888, OpenGL ES 2, one that can be recorded. */
+    static const int recorded[] = { 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3040, 0x0004, 0x3142, 1, 0x3038 };
+    void *d, *ctx, *config = NULL, *recordable = NULL;
+    int n = 0, visual = -1, after_refusal, after_answer, after_choose, records = -1;
     unsigned answered;
     say("EGL: an error is the app's until its next call -- a refused context's EGL_BAD_MATCH, then eglGetConfigAttrib's EGL_SUCCESS");
     CHECK(get_display && create && destroy && choose && attrib && get_error);
     if (!get_display || !create || !destroy || !choose || !attrib || !get_error) return;
     d = get_display(NULL);
     CHECK(choose(d, want, &config, 1, &n) && n >= 1 && config);
+    n = 0;
+    CHECK(choose(d, recorded, &recordable, 1, &n) && n >= 1 && recordable && attrib(d, recordable, 0x3142, &records) && records == 1);
     ctx = create(d, NULL, NULL, es32);
     if (ctx) destroy(d, ctx);
     after_refusal = get_error();

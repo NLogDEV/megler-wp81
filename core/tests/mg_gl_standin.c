@@ -293,6 +293,12 @@ static MG_GLAPI unsigned e_ChooseConfig(void *d, const int *attribs, void **conf
             if (num) *num = 0;
             return 1;
         }
+    /* (EGL_RECORDABLE_ANDROID: as ANGLE's on Direct3D 11, which names the extension and has no such configuration.) */
+    for (i = 0; attribs && attribs[i] != 0x3038; i += 2)
+        if (attribs[i] == 0x3142 && attribs[i + 1] == 1) {
+            if (num) *num = 0;
+            return 1;
+        }
     if (configs && size > 0) configs[0] = (void *)(mg_addr)0xC0F;
     if (num) *num = 1;
     return 1;
