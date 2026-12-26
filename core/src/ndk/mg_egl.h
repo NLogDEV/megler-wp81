@@ -302,6 +302,8 @@ int mg_egl_sources_count(int *later);
 int mg_egl_contexts_held(void);
 /* mg_gltex.c: whether it gives ANGLE a texture's levels block-compressed (kept as DXT5 or BC1, or ETC sent so), by its name. */
 bool mg_gltex_block_compressed(u32 name);
+/* Materialize deferred 2D storage before an EGL image reads it, only in the current texture share group. */
+bool mg_gltex_prepare_image(u32 group, u32 name);
 
 /* mg_gltex.c: the wrapper a texture-making function goes through (or `host` itself for any other), and what has been asked for so far. */
 void *mg_gltex_wrap(const char *name, void *host);

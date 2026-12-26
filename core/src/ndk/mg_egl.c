@@ -6505,6 +6505,8 @@ static void texture_image_refused(EGLContext ctx, u32 texture, const EGLint *att
     const i32 n = mg_atomic_add(&g_texture_images_refused, 1) + 1;
     EGLint level = 0;
     int was = 0, width = -1, height = -1, format = -1, known = -1, later = 0;
+    char detail[96] = "not queried";
+    int kept;
     const char *here = "not current here";
     /* (Read from ANGLE, where reading clears it: the app's to read again.) */
     if (e && e != EGL_SUCCESS) g_error = e;
@@ -6523,12 +6525,15 @@ static void texture_image_refused(EGLContext ctx, u32 texture, const EGLint *att
             level_param(TEXTURE_2D, level, TEXTURE_HEIGHT, &height);
             level_param(TEXTURE_2D, level, TEXTURE_INTERNAL_FORMAT, &format);
             bind(TEXTURE_2D, (u32)was);
+            if (width >= 0 && height >= 0 && format != -1)
+                snprintf(detail, sizeof(detail), "%dx%d of format 0x%x", width, height, (unsigned)format);
         }
     }
-    mg_warn("egl: an EGL image of texture %u level %d was refused (EGL error 0x%x), %d times now: the textures %s, the name %s, the level %dx%d of "
-            "format 0x%x; %d images of textures live, %d deleted textures waiting for theirs to go",
-            (unsigned)texture, (int)level, (unsigned)e, (int)n, here, known < 0 ? "not asked" : known ? "a texture" : "NOT a texture", width, height,
-            (unsigned)format, (int)mg_egl_sources_count(&later), later);
+    kept = mg_egl_sources_count(&later);
+    mg_warn("egl: an EGL image of texture %u level %d was refused (EGL error 0x%x), %d times now: the textures %s, the name %s, the level %s"
+            "; %d images of textures live, %d deleted textures waiting for theirs to go",
+            (unsigned)texture, (int)level, (unsigned)e, (int)n, here, known < 0 ? "not asked" : known ? "a texture" : "NOT a texture", detail,
+            kept, later);
 }
 
 static void *g_eglCreateImageKHR(EGLDisplay d, EGLContext ctx, EGLenum target, void *buffer, const EGLint *attribs)
@@ -6550,6 +6555,8 @@ static void *g_eglCreateImageKHR(EGLDisplay d, EGLContext ctx, EGLenum target, v
         else buffer_image_add(d, image, b);
         return image;
     }
+    if (real && target == EGL_GL_TEXTURE_2D_KHR && ctx && t_turn.ctx && d && d == t_turn.dpy)
+        mg_gltex_prepare_image(live_textures(ctx), (u32)(mg_addr)buffer);
     image = real ? real(d, ctx, target, buffer, attribs) : NULL;
     if (image && target == EGL_GL_TEXTURE_2D_KHR) kept_image_made(d, ctx, (u32)(mg_addr)buffer, attribs, image);
     if (!image && target == EGL_GL_TEXTURE_2D_KHR) texture_image_refused(ctx, (u32)(mg_addr)buffer, attribs);

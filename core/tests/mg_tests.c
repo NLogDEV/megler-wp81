@@ -2700,6 +2700,18 @@ static void test_textures_pressed(void)
     mg_gltex_made_current((void *)1, 101);
     sub_image(0x0DE1, 0, 0, 0, 1024, 1024, 0x1908, 0x1401, px);
     CHECK(g_plain_images == 3 && g_tex_got.internal == 0x83F3 && g_tex_got.level == 10);
+    /* A texture exported immediately after storage, while another name is bound (#72).
+     * Neither a foreign group nor a second export may allocate the immutable levels. */
+    CHECK(!mg_gltex_prepare_image(101, 40)); /* already packed */
+    bind(0x0DE1, 41);
+    g_tex_got.internal = 0;
+    storage(0x0DE1, 5, 0x8058, 1024, 1024);
+    bind(0x0DE1, 42);
+    CHECK(!mg_gltex_prepare_image(102, 41) && !mg_gltex_prepare_image(101, 42));
+    CHECK(g_tex_got.internal == 0);
+    CHECK(mg_gltex_prepare_image(101, 41));
+    CHECK(g_tex_got.internal == 0x8058 && g_tex_got.level == 5 && g_tex_got.w == 1024 && g_tex_got.h == 1024);
+    CHECK(!mg_gltex_prepare_image(101, 41));
     mg_gltex_group_gone(102);
     mg_gltex_made_current(NULL, 0);
     mg_gltex_reset();

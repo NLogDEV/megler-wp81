@@ -1725,6 +1725,18 @@ static void make_plain(u32 name, tex_info *t)
     if (rebind) h_bind_texture(GL_TEXTURE_2D, bound_now());
 }
 
+/* An EGL image can be the first use of immutable storage. ANGLE needs a real level even
+ * when the app has not uploaded pixels or attached the texture to a framebuffer yet. */
+bool mg_gltex_prepare_image(u32 group, u32 name)
+{
+    tex_info *t;
+    if (!t_ctx || !group || space()->group != group) return false;
+    t = info_of(name);
+    if (!t || t->state != S_PENDING) return false;
+    make_plain(name, t);
+    return true;
+}
+
 static void make_packed(tex_info *t, bool bc1)
 {
     int kind;
