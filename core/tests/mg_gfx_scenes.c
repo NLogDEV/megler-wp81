@@ -1811,6 +1811,75 @@ static void check_blend_table(void)
     pic_done(&p);
 }
 
+/*
+ * Rectangles that take the place of what is under them, by CLEAR and by SRC: with edges on pixels, within them, past the clip's and past the picture's, smoothed and not,
+ * moved and scaled. A pixel that such a rectangle covers in part is that much its colour and for the rest what it was; one it does not reach is as it was.
+ */
+static void check_replacing_rects(void)
+{
+    static const float rects[7][4] = { { 2, 3, 9, 8 }, { -40, -40, 80, 80 }, { 3.5f, 2, 9, 7.25f }, { -3, 4, 5, 90 }, { 2.4f, 2.6f, 8.4f, 9.6f }, { 6.6f, 0, 7.2f, 16 }, { 5, 5, 5, 9 } };
+    pic p;
+    int i, smooth, how, x, y, wrong = 0, worst = 0;
+    say("  rectangles by CLEAR and by SRC, at seven places, smoothed and not, plain, in a clip, moved and scaled, in a layer");
+    pic_make(&p, H, 16, 16);
+    for (i = 0; i < 7; i++)
+        for (smooth = 0; smooth < 2; smooth++)
+            for (how = 0; how < 8; how++) {
+                const u32 ground = 0xFF406080u, ink = how & 1 ? 0x80F0A040u : 0;
+                const float *r = rects[i];
+                const bool clipped = (how >> 1) == 1, zoomed = (how >> 1) == 2, layered = (how >> 1) == 3;
+                const float zoom = zoomed ? 1.5f : 1, move = zoomed ? 0.5f : 0;
+                float l = r[0] * zoom + move, t = r[1] * zoom + move, right = r[2] * zoom + move, b = r[3] * zoom + move;
+                float bounds[4] = { 1, 1, 14, 15 };
+                megler_gfx_paint paint = paint_of(0x80F0A040u);
+                saved was = save(&p), layer = was;
+                paint.blend = how & 1 ? MEGLER_GFX_BLEND_SRC : MEGLER_GFX_BLEND_CLEAR;
+                paint.flags = smooth ? paint.flags | MEGLER_GFX_ANTI_ALIAS : paint.flags & ~MEGLER_GFX_ANTI_ALIAS;
+                color(&p, layered ? 0 : ground, MEGLER_GFX_BLEND_SRC);
+                if (clipped) clip_rect(&p, 4, 1, 13, 7, MEGLER_GFX_CLIP_INTERSECT);
+                if (layered) {
+                    layer = save_layer(&p, bounds, 255, MEGLER_GFX_BLEND_SRC_OVER);
+                    color(&p, ground, MEGLER_GFX_BLEND_SRC);
+                }
+                if (zoomed) {
+                    translate(&p, move, move);
+                    scale(&p, zoom, zoom);
+                }
+                rect(&p, r[0], r[1], r[2], r[3], &paint, NULL);
+                if (layered) restore(&p, layer);
+                restore(&p, was);
+                settle(&p);
+                for (y = 0; y < 16; y++)
+                    for (x = 0; x < 16; x++) {
+                        const bool there = !layered || (x >= 1 && x < 14 && y >= 1 && y < 15), open = there && (!clipped || (x >= 4 && x < 13 && y >= 1 && y < 7));
+                        double w = (right < x + 1 ? right : x + 1) - (l > x ? l : x), h = (b < y + 1 ? b : y + 1) - (t > y ? t : y), c;
+                        u32 want = 0, got = at(&p, x, y);
+                        int d, k;
+                        if (w < 0) w = 0;
+                        if (h < 0) h = 0;
+                        if (!smooth) {
+                            w = x + 0.5 >= l && x + 0.5 < right;
+                            h = y + 0.5 >= t && y + 0.5 < b;
+                        }
+                        c = open ? w * h : 0;
+                        for (k = 0; k < 32; k += 8) {
+                            const double under = there ? (premultiplied(ground) >> k & 255) : 0, new_one = premultiplied(ink) >> k & 255;
+                            want |= (u32)(under + (new_one - under) * c + 0.5) << k;
+                        }
+                        d = apart(got, want);
+                        /* (Smoothed, an edge's coverage is counted in some steps by each way of drawing: an eighth of a pixel at the most.) */
+                        if (d > (c > 0 && c < 1 ? 34 : 2)) {
+                            if (++wrong <= 6) say("    rectangle %d%s, way %d, at %d,%d: %08x, it should be %08x", i, smooth ? ", smoothed" : "", how, x, y, got, want);
+                        } else if ((c == 0 || c == 1) && d > worst) {
+                            worst = d;
+                        }
+                    }
+            }
+    CHECK(wrong == 0);
+    CHECK(worst <= 2);
+    pic_done(&p);
+}
+
 /* ---------------------------------------------------------------------- text */
 
 static const u16 k_latin[] = { 'H', 'a', 'm', 'b', 'u', 'r', 'g', 'e', 'f', 'o', 'n', 's', 't', 'i', 'v', ' ', '0', '1', '2', '3' };
@@ -3388,6 +3457,7 @@ int mg_gfx_scenes_run(const mg_gfx_scenes_config *config, mg_test_sink sink, voi
     both("11-layer-alpha", scene_layer_alpha, 480, 360, true, false);
     check_memory();
     check_blend_table();
+    check_replacing_rects();
 
     say("  scenes of the host's alone, with pixels checked where the answer is known:");
     alone("12-strokes", scene_strokes, check_strokes, 480, 360);

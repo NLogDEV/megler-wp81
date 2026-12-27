@@ -669,24 +669,25 @@ static void bm_free(gbitmap *b)
     bool kept;
     mg_lock_acquire(&g_lock);
     bm_wait_presented(b);
-    /*
-     * A Canvas can outlive its Bitmap (recycle() while a Canvas still holds
-     * it). Its shell half goes now, as the shell is promised it: every save
-     * undone, flushed, while the memory is still there. The canvas itself
-     * stays, counts its saves as before, and draws nothing from here on.
-     */
+    /* A Canvas can outlive its Bitmap. Restore its saves and detach the
+     * host while the pixels are valid. Only display lists still referencing
+     * the bitmap need the final GPU contents read back to memory. */
+    kept = b->refs > 0;
     for (v = b->canvases; v; v = v->next) {
         if (v->host) {
             for (i = v->depth; i > 0 && G.restore; i--) GFX(G.restore(G.user, v->host));
-            if (v->dirty && G.flush) GFX(G.flush(G.user, v->host));
-            if (G.canvas_free) GFX(G.canvas_free(G.user, v->host));
+            if (!kept && G.canvas_discard) {
+                GFX(G.canvas_discard(G.user, v->host));
+            } else {
+                if (v->dirty && G.flush) GFX(G.flush(G.user, v->host));
+                if (G.canvas_free) GFX(G.canvas_free(G.user, v->host));
+            }
         }
         v->host = NULL;
         v->bm = NULL;
         v->dirty = false;
     }
     b->canvases = NULL;
-    kept = b->refs > 0;
     b->released = true;
     if (!kept) {
         g_bytes -= (u64)b->stride * (u64)b->h;

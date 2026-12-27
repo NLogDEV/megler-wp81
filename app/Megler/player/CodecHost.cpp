@@ -950,7 +950,12 @@ struct CodecHost::Codec {
         if (!videoProcessor()) return false;
         GpuVideo& g = *video;
         ID3D11VideoProcessorInputView* input = inputView(texture.get(), slice);
-        GpuPool::Slot out = pool->take(g, visibleWidth, visibleHeight);
+        // Let Picture return the slot on every exit, including a failed
+        // output view or blit. Leaked slots exhaust the GPU budget.
+        auto picture = std::make_unique<Picture>();
+        picture->pool = pool;
+        picture->slot = pool->take(g, visibleWidth, visibleHeight);
+        auto& out = picture->slot;
         if (out.texture && (!out.view || out.madeFor != vpGeneration)) {
             D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC desc = {};
             desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
@@ -983,9 +988,6 @@ struct CodecHost::Codec {
         }
         LONGLONG time = 0;
         if (FAILED(sample->GetSampleTime(&time))) time = lastInputUs * 10;
-        auto picture = std::make_unique<Picture>();
-        picture->pool = pool;
-        picture->slot = std::move(out);
         picture->video = video;
         megler_codec_picture& p = picture->info;
         p.format = MEGLER_CODEC_GPU;
@@ -1766,10 +1768,22 @@ bool CodecHost::supportsThunk(void*, int kind) {
     auto there = std::make_shared<bool>(false);
     serviceWorker().run([kind, there] {
         const Found found = decodersFor(kind);
-        *there = !found.activates.empty();
         std::string names;
-        for (const std::string& n : found.names) names += (names.empty() ? "" : ", ") + n;
-        shellLog::write(format("codec: %s decoders: %s", kindName(kind), *there ? names.c_str() : "none"));
+        for (size_t i = 0; i < found.activates.size(); i++) {
+            std::string refused;
+            if (kind == MEGLER_CODEC_H265) {
+                // Some phones list an HEVC transform that cannot activate.
+                // Probe once so players can select a working stream.
+                winrt::com_ptr<IMFTransform> transform;
+                const HRESULT hr = found.activates[i]->ActivateObject(__uuidof(IMFTransform), transform.put_void());
+                if (FAILED(hr)) refused = format(" (cannot be made, 0x%08X)", unsigned(hr));
+                transform = nullptr;
+                found.activates[i]->ShutdownObject();
+            }
+            if (refused.empty()) *there = true;
+            names += (names.empty() ? "" : ", ") + found.names[i] + refused;
+        }
+        shellLog::write(format("codec: %s decoders: %s", kindName(kind), names.empty() ? "none" : names.c_str()));
     });
     std::lock_guard<std::mutex> lock(mutex);
     known[kind] = *there ? 1 : -1;

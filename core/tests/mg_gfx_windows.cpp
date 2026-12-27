@@ -756,6 +756,53 @@ int mg_gfx_windows_check_present(const megler_gfx_host* h, void (*line)(const ch
         h->canvas_free(h->user, pc);
     }
     gfx.setWindow(window);
+    // An animation of mattes, as Lottie draws one: a layer, cleared by a rectangle larger than it is, a shape in it, and a second layer put on by DST_IN, cleared
+    // the same way, whose shape says how much of the first stays. The clearing is Direct2D's own Clear; only the DST_IN takes an effect.
+    {
+        const int aw = 480, ah = 480;
+        std::vector<uint32_t> art(size_t(aw) * ah, 0);
+        void* ac = h->canvas_new(h->user, art.data(), aw, ah, aw * 4);
+        LARGE_INTEGER frequency, t0, t1;
+        QueryPerformanceFrequency(&frequency);
+        if (ac) {
+            const float bounds[] = {40, 40, 440, 440};
+            megler_gfx_paint clear = p, red = p, mask = p;
+            clear.blend = MEGLER_GFX_BLEND_CLEAR;
+            clear.color = 0xFF000000u;
+            red.color = 0xFFC02020u;
+            red.flags = mask.flags = MEGLER_GFX_ANTI_ALIAS;
+            mask.color = 0xFF000000u;
+            auto frame = [&] {
+                h->draw_color(h->user, ac, 0xFF204060u, MEGLER_GFX_BLEND_SRC);
+                for (int k = 0; k < 3; k++) {
+                    h->save_layer(h->user, ac, bounds, 255, MEGLER_GFX_BLEND_SRC_OVER);
+                    h->draw_rect(h->user, ac, 39, 39, 441, 441, &clear, nullptr);
+                    h->draw_oval(h->user, ac, 60, 60, 420, 420, &red, nullptr);
+                    h->save_layer(h->user, ac, bounds, 255, MEGLER_GFX_BLEND_DST_IN);
+                    h->draw_rect(h->user, ac, 39, 39, 441, 441, &clear, nullptr);
+                    h->draw_round_rect(h->user, ac, 100.0f + 60 * float(k), 100, 150.0f + 60 * float(k), 380, 20, 20, &mask, nullptr);
+                    h->restore(h->user, ac);
+                    h->restore(h->user, ac);
+                }
+                return h->present(h->user, ac, 0, 0, aw, ah);
+            };
+            bool all = frame();
+            const megler::app::GfxHost::Counts begun = gfx.counts();
+            QueryPerformanceCounter(&t0);
+            for (int i = 0; i < 100; i++) all = frame() && all;
+            readWindow(shown);
+            QueryPerformanceCounter(&t1);
+            const uint64_t effects = gfx.counts().byEffects - begun.byEffects;
+            check(all && shown.size() == art.size() && shown[240 * aw + 125] == 0xFFC02020u && shown[240 * aw + 245] == 0xFFC02020u && shown[240 * aw + 155] == 0xFF204060u &&
+                      shown[240 * aw + 90] == 0xFF204060u && shown[20 * aw + 20] == 0xFF204060u,
+                  "an animation of mattes is not drawn as it is to be (red in the three strips, the ground beside them)");
+            check(effects == 300, "clearing a layer by a rectangle took an effect");
+            snprintf(text, sizeof(text), "    100 frames of three mattes each: %llu calls put on by effects, %.0f us a frame", static_cast<unsigned long long>(effects),
+                     double(t1.QuadPart - t0.QuadPart) * 1e6 / double(frequency.QuadPart) / 100.0);
+            line(text, nullptr);
+            h->canvas_free(h->user, ac);
+        }
+    }
     // What it costs here: a frame of a 720x1280 window that redraws a strip of 720x64, shown so, against the same frame
     // flushed (read back) as before. The processor is waited for once, at the end of each hundred, by reading the window.
     {
