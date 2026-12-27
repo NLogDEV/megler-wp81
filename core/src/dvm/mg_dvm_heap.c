@@ -358,17 +358,25 @@ static void spare_list_made(void)
     u32 n = 0;
     u32 warm = SPARE_COMMITTED;
 #ifdef MG_WP81
-    /* Near the app limit give back all but 512 KiB of reusable blocks.
-       Keep the normal warm pool while scrolling with room to spare. */
-    const u64 cap = mg_mem_limit();
-    if (cap && mg_mem_usage() + (48ull << 20) >= cap) warm = 8;
+    // Keep fewer spare blocks as the app approaches its process limit.
+    const u64 cap = mg_mem_limit(), used = cap ? mg_mem_usage() : 0;
+    if (cap && used + (48ull << 20) >= cap) warm = 8;
+    else if (cap && used + (80ull << 20) >= cap) warm = 24;
 #endif
     spare_list_listed();
-    for (b = g_spare; b; b = b->next)
-        if (!b->bare && ++n > warm && mg_mem_decommit((u8 *)b + MG_PAGE, BLOCK_SIZE - MG_PAGE)) {
-            b->bare = true;
-            g_bare += BLOCK_SIZE - MG_PAGE;
-        }
+    block *lists[] = {g_spare,
+#ifdef MG_WP81
+        // Fixed objects stay put. Unused blocks in their arenas can still
+        // release everything past the header (spare_taken_from recommits).
+        g_spare_fixed,
+#endif
+    };
+    for (u32 i = 0; i < MG_COUNT(lists); ++i)
+        for (b = lists[i]; b; b = b->next)
+            if (!b->bare && ++n > warm && mg_mem_decommit((u8 *)b + MG_PAGE, BLOCK_SIZE - MG_PAGE)) {
+                b->bare = true;
+                g_bare += BLOCK_SIZE - MG_PAGE;
+            }
 }
 
 u32 mg_dvm_heap_trim(u64 keep)
@@ -582,6 +590,24 @@ static block *block_of(mg_addr p)
     }
     return NULL;
 }
+
+#if defined(MG_WP81) && UINTPTR_MAX == 0xffffffffu
+/* Include both boundary regions even when a large allocation starts or
+ * ends partway through one. Stack roots can point into array elements. */
+static void include_regions(mg_heap_regions *map, const u8 *start, size_t bytes)
+{
+    const u32 last = ((mg_addr)start + (bytes - 1)) >> 16;
+    for (u32 i = (mg_addr)start >> 16; i <= last; ++i)
+        map->bits[i >> 5] |= 1u << (i & 31);
+}
+
+void mg_dvm_heap_regions(mg_heap_regions *out)
+{
+    memset(out, 0, sizeof(*out));
+    for (u32 i = 0; i < g_narenas; ++i) include_regions(out, g_arenas[i], ARENA_SIZE);
+    for (u32 i = 0; i < g_nlarge; ++i) include_regions(out, g_large[i].start, g_large[i].size);
+}
+#endif
 
 /* With the heap's lock held (the collector's). */
 void *mg_dvm_heap_find(mg_addr p)

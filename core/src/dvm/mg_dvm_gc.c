@@ -512,11 +512,26 @@ static bool found_add(mg_jobj *r)
     return false;
 }
 
+#if defined(MG_WP81) && UINTPTR_MAX == 0xffffffffu
+static mg_heap_regions stack_regions;
+#endif
+
 static void scan_words(marker *k, mg_addr from, mg_addr to)
 {
     mg_addr p;
     from = MG_ALIGN_UP(from, sizeof(mg_addr));
-    for (p = from; p + sizeof(mg_addr) <= to; p += sizeof(mg_addr)) reach_word_at(k, *(const mg_addr *)p, p);
+    for (p = from; p + sizeof(mg_addr) <= to; p += sizeof(mg_addr)) {
+        const mg_addr word = *(const mg_addr *)p;
+#if defined(MG_WP81) && UINTPTR_MAX == 0xffffffffu
+        // Avoid a heap search and a volatile heartbeat for every non-pointer.
+        // Report progress even on long stretches of zeroes.
+        if (!mg_heap_candidate(&stack_regions, word)) {
+            if (!(p & 4095)) k->beat++;
+            continue;
+        }
+#endif
+        reach_word_at(k, word, p);
+    }
 }
 
 static void follow(marker *k, void *p)
@@ -1458,6 +1473,11 @@ static void conservative_roots(void)
     int i;
     jmp_buf registers;
     bool over = false;
+#if defined(MG_WP81) && UINTPTR_MAX == 0xffffffffu
+    // Rebuild before each parallel scan, including the second stop and
+    // compaction. New arenas can appear while marking alongside the app.
+    mg_dvm_heap_regions(&stack_regions);
+#endif
     /* The collector's own registers, onto its stack, and its stack from here to its base. */
     if (setjmp(registers) == 0) scan_own_stack();
     if (g_nhelpers) {

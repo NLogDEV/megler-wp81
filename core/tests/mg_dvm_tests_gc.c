@@ -1800,6 +1800,24 @@ void test_gc(void)
     /* A large one (over 2 KB), from its own allocation. */
     CHECK(mg_dvm_heap_find((mg_addr)big) == (void *)big);
     CHECK(mg_dvm_heap_find((mg_addr)big->u.arr.data + 15999) == (void *)big);
+#if defined(MG_WP81) && UINTPTR_MAX == 0xffffffffu
+    static mg_heap_regions regions;
+    mg_dvm_heap_regions(&regions);
+    CHECK(mg_heap_candidate(&regions, (mg_addr)small));
+    CHECK(mg_heap_candidate(&regions, (mg_addr)mid->u.arr.data + 1199));
+    CHECK(mg_heap_candidate(&regions, (mg_addr)big->u.arr.data + 15999));
+    mg_dvm_heap_unlock();
+    mg_jobj *spanning = mg_dvm_new_array("[B", 200001);
+    mg_dvm_heap_lock();
+    mg_dvm_heap_regions(&regions);
+    CHECK(spanning != NULL);
+    if (spanning) {
+        for (u32 off = 0; off <= 200000; off += 10000) {
+            mg_addr ptr = (mg_addr)spanning->u.arr.data + off;
+            CHECK(mg_heap_candidate(&regions, ptr) && mg_dvm_heap_find(ptr) == (void *)spanning);
+        }
+    }
+#endif
     /* Not the heap's: an address on the stack, and none. */
     CHECK(mg_dvm_heap_find((mg_addr)&local) == NULL);
     CHECK(mg_dvm_heap_find(0) == NULL);

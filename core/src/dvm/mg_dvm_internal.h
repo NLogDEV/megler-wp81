@@ -1379,6 +1379,15 @@ void *mg_dvm_heap_alloc(size_t size);
 void *mg_dvm_heap_alloc_fixed(size_t size);
 /* The start of the object an address points into, or NULL: what the collector's conservative scan asks. With the heap's lock held. */
 void *mg_dvm_heap_find(mg_addr p);
+#if defined(MG_WP81) && UINTPTR_MAX == 0xffffffffu
+/* One bit per 64 KiB. Valid only for the current stop, with the heap locked. */
+typedef struct { u32 bits[2048]; } mg_heap_regions;
+void mg_dvm_heap_regions(mg_heap_regions *out);
+static inline bool mg_heap_candidate(const mg_heap_regions *map, mg_addr p)
+{
+    return (map->bits[p >> 21] & (1u << ((p >> 16) & 31))) != 0;
+}
+#endif
 void mg_dvm_heap_lock(void);
 void mg_dvm_heap_unlock(void);
 typedef struct mg_dvm_heap_info {
