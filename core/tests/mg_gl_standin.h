@@ -55,6 +55,7 @@ typedef struct mg_gl_standin_stats {
     i32 makes;                         /* eglMakeCurrent calls */
     i32 overlaps;                      /* glClear calls that came while another thread's was still in the stand-in */
     i32 stale;                         /* glClear calls of a context other than the one any thread made current last */
+    i32 storage_levels;                /* levels requested by the latest glTexStorage2DEXT */
     i32 orphans_failed;                /* block-compressed textures deleted while an EGL image of them lived: ANGLE over
                                           Direct3D cannot copy one for the image, says so, and leaves the image's source freed */
 } mg_gl_standin_stats;

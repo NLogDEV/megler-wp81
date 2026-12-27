@@ -1124,6 +1124,9 @@ static void test_hardware_buffers(void)
     client = client_of(b);
     CHECK(client == (void *)anwb);
     image = create_image(d, NULL, 0x3140, client, preserved);
+    mg_gl_standin_stats storage;
+    mg_gl_standin_stats_get(&storage);
+    CHECK(storage.storage_levels == 1);
     CHECK(image != NULL);
     CHECK(create_image(d, NULL, 0x3140, (void *)read, preserved) == NULL);
     if (!image) {

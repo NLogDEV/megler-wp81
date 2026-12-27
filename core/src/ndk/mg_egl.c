@@ -5545,6 +5545,26 @@ static void buffer_job_run(void *p)
     t->lender = NULL;
 }
 
+typedef void (*fn_image)(u32, i32, i32, i32, i32, i32, u32, u32, const void *);
+typedef void (*fn_sub_image)(u32, i32, i32, i32, i32, i32, u32, u32, const void *);
+
+/* Only level zero of these private textures is ever sampled. Allocating a
+ * mip chain wastes memory and can make ANGLE export the wrong backing
+ * texture for power-of-two frames on Direct3D feature level 9_3. */
+static void upload_single_level(fn_image image, fn_sub_image sub_image, u32 format, u32 type, i32 w, i32 h, const void *pixels)
+{
+    enum { TEXTURE_2D = 0x0DE1, RGBA = 0x1908, RGBA8 = 0x8058, RGB8 = 0x8051, RGB565 = 0x8D62, UNSIGNED_BYTE = 0x1401 };
+    typedef void (*fn_storage)(u32, i32, u32, i32, i32);
+    fn_storage storage = A(fn_storage, "glTexStorage2DEXT");
+    if (!storage) {
+        image(TEXTURE_2D, 0, (i32)format, w, h, 0, format, type, pixels);
+        return;
+    }
+    u32 internal = format == RGBA ? RGBA8 : type == UNSIGNED_BYTE ? RGB8 : RGB565;
+    storage(TEXTURE_2D, 1, internal, w, h);
+    if (pixels) sub_image(TEXTURE_2D, 0, 0, 0, w, h, format, type, pixels);
+}
+
 static void buffer_job_work(buffer_job *j)
 {
     enum {
@@ -5556,8 +5576,6 @@ static void buffer_job_work(buffer_job *j)
     typedef void (*fn_bind)(u32, u32);
     typedef void (*fn_param)(u32, u32, i32);
     typedef void (*fn_storei)(u32, i32);
-    typedef void (*fn_image)(u32, i32, i32, i32, i32, i32, u32, u32, const void *);
-    typedef void (*fn_sub_image)(u32, i32, i32, i32, i32, i32, u32, u32, const void *);
     typedef void (*fn_read)(i32, i32, i32, i32, u32, u32, void *);
     typedef void (*fn_fbo_texture)(u32, u32, u32, u32, i32);
     static const EGLint preserved[] = { EGL_IMAGE_PRESERVED_KHR, 1, EGL_NONE };
@@ -5586,7 +5604,7 @@ static void buffer_job_work(buffer_job *j)
             param(TEXTURE_2D, WRAP_S, CLAMP_TO_EDGE);
             param(TEXTURE_2D, WRAP_T, CLAMP_TO_EDGE);
             storei(UNPACK_ALIGNMENT, 1);
-            tex_image(TEXTURE_2D, 0, (i32)format, (i32)w, (i32)h, 0, format, type, b->pixels);
+            upload_single_level(tex_image, sub_image, format, type, (i32)w, (i32)h, b->pixels);
             b->cpu_newer = false;
         } else if (b->cpu_newer && b->pixels) {
             bind(TEXTURE_2D, b->texture);
@@ -8481,8 +8499,6 @@ static bool external_upload(u32 external, u32 *helper, void **image, int *helper
     typedef void (*fn_bind)(u32, u32);
     typedef void (*fn_param)(u32, u32, i32);
     typedef void (*fn_storei)(u32, i32);
-    typedef void (*fn_image)(u32, i32, i32, i32, i32, i32, u32, u32, const void *);
-    typedef void (*fn_sub_image)(u32, i32, i32, i32, i32, i32, u32, u32, const void *);
     typedef void *(*fn_create_image)(EGLDisplay, EGLContext, u32, void *, const EGLint *);
     typedef EGLBoolean (*fn_destroy_image)(EGLDisplay, void *);
     typedef void (*fn_target)(u32, void *);
@@ -8529,7 +8545,7 @@ static bool external_upload(u32 external, u32 *helper, void **image, int *helper
         param(TEXTURE_2D, MAG_FILTER, LINEAR);
         param(TEXTURE_2D, WRAP_S, CLAMP_TO_EDGE);
         param(TEXTURE_2D, WRAP_T, CLAMP_TO_EDGE);
-        tex_image(TEXTURE_2D, 0, RGBA, w, h, 0, RGBA, UNSIGNED_BYTE, rgba);
+        upload_single_level(tex_image, sub_image, RGBA, UNSIGNED_BYTE, w, h, rgba);
         *helper_w = w;
         *helper_h = h;
         *image = create_image(d, current(), GL_TEXTURE_2D_KHR, (void *)(mg_addr)*helper, none);

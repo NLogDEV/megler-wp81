@@ -1007,6 +1007,14 @@ static MG_GLAPI void g_TexImage2D(u32 target, i32 level, i32 internal, i32 w, i3
     S.textures[t].h = h;
     mg_lock_release(&g_lock);
 }
+/* Model level zero, the only level the hardware-buffer bridge exports. */
+static MG_GLAPI void g_TexStorage2DEXT(u32 target, i32 levels, u32 internal, i32 w, i32 h)
+{
+    g_TexImage2D(target, 0, (i32)internal, w, h, 0, GL_RGBA, 0x1401, NULL);
+    mg_lock_acquire(&g_lock);
+    S.stats.storage_levels = levels;
+    mg_lock_release(&g_lock);
+}
 static MG_GLAPI void g_TexSubImage2D(u32 target, i32 level, i32 x, i32 y, i32 w, i32 h, u32 format, u32 type, const void *pixels)
 {
     u32 t = t_ctx ? t_ctx->texture : 0;
@@ -1762,6 +1770,7 @@ void *mg_gl_standin(const char *name)
 #endif
         { "glReadPixels", (void *)g_ReadPixels }, { "glGetError", (void *)g_GetError }, { "glGetString", (void *)g_GetString },
         { "glGetIntegerv", (void *)g_GetIntegerv }, { "glGetFloatv", (void *)g_GetFloatv },
+        { "glTexStorage2DEXT", (void *)g_TexStorage2DEXT },
         { "glTexSubImage2D", (void *)g_TexSubImage2D }, { "eglCreateImageKHR", (void *)e_CreateImage },
         { "glCompressedTexImage2D", (void *)g_CompressedTexImage2D }, { "glCompressedTexSubImage2D", (void *)g_CompressedTexSubImage2D },
         { "glGetTexLevelParameterivANGLE", (void *)g_GetTexLevelParameteriv },
