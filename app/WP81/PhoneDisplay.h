@@ -82,7 +82,18 @@ struct FrameChanges {
             queued=stale={};
         }
         queued.include(part);
-        part.include(stale);
+        Damage both = part;
+        both.include(stale);
+        // A status update and a bottom control can be a screen apart.
+        // Repair the two regions separately if merging would copy more.
+        if (stale.w && both.w*both.h > part.w*part.h + stale.w*stale.h) {
+            copyArea(dst,src,w,h,stride,turn,stale);
+            size_t repaired = size_t(stale.w)*stale.h*4;
+            stale={};
+            copyArea(dst,src,w,h,stride,turn,part);
+            return repaired + size_t(part.w)*part.h*4;
+        }
+        part=both;
         stale={};
         copyArea(dst,src,w,h,stride,turn,part);
         return size_t(part.w)*part.h*4;

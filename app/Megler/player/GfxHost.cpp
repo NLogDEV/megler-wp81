@@ -145,6 +145,7 @@
 #include <wincodec.h>
 
 #include "player/GfxHost.h"
+#include "player/TextRunCache.h"
 
 #include <algorithm>
 #include <atomic>
@@ -7785,28 +7786,7 @@ std::shared_ptr<Shaped> shape(const Typeface& face, float size, float spacing, c
 /// piece of text it places, often several times), and a drawing follows.
 /// Two generations: when the newer is full it becomes the older and the
 /// older is dropped, so what is in use stays and what is not goes.
-struct TextCache {
-    struct Key {
-        const Typeface* face;
-        uint32_t size, spacing;
-        std::u16string text;
-        bool operator==(const Key& o) const { return face == o.face && size == o.size && spacing == o.spacing && text == o.text; }
-    };
-    struct Hash {
-        size_t operator()(const Key& k) const {
-            uint64_t h = 1469598103934665603ull ^ uint64_t(reinterpret_cast<uintptr_t>(k.face));
-            h = (h ^ k.size) * 1099511628211ull;
-            h = (h ^ k.spacing) * 1099511628211ull;
-            for (char16_t c : k.text) h = (h ^ c) * 1099511628211ull;
-            return size_t(h ^ (h >> 32));
-        }
-    };
-    typedef std::unordered_map<Key, std::shared_ptr<Shaped>, Hash> Map;
-    std::mutex mutex;
-    Map newer, older;
-    size_t newerUnits = 0;
-    static constexpr size_t maxRuns = 4096, maxUnits = 256 * 1024;
-};
+using TextCache = TextRunCache<Shaped>;
 
 TextCache& textCache() {
     static TextCache* const cache = new TextCache();
@@ -7821,39 +7801,16 @@ std::shared_ptr<Shaped> shapedRun(void* typeface, const megler_gfx_paint& paint,
     const float size = paint.text_size > 0 && std::isfinite(paint.text_size) ? paint.text_size : 12.0f;
     const float spacing = std::isfinite(paint.letter_spacing) ? paint.letter_spacing * size : 0.0f;
     TextCache& cache = textCache();
-    TextCache::Key key;
-    key.face = face;
-    memcpy(&key.size, &size, 4);
-    memcpy(&key.spacing, &spacing, 4);
-    key.text.assign(reinterpret_cast<const char16_t*>(text), size_t(count));
-    {
-        std::lock_guard<std::mutex> lock(cache.mutex);
-        auto found = cache.newer.find(key);
-        if (found != cache.newer.end()) {
-            ++G().runsReused;
-            return found->second;
-        }
-        found = cache.older.find(key);
-        if (found != cache.older.end()) {
-            std::shared_ptr<Shaped> again = found->second;
-            cache.newer.emplace(key, again);
-            cache.newerUnits += size_t(count);
-            ++G().runsReused;
-            return again;
-        }
+    TextCache::Probe key(face, size, spacing, text, size_t(count));
+    if (auto found = cache.lookup(key)) {
+        ++G().runsReused;
+        return found;
     }
     // (Outside the lock: two threads may lay the same run out at once, and one of the two is kept.)
     std::shared_ptr<Shaped> made = shape(*face, size, spacing, text, count);
     if (!made) return nullptr;
     ++G().runsShaped;
-    std::lock_guard<std::mutex> lock(cache.mutex);
-    if (cache.newer.size() >= TextCache::maxRuns || cache.newerUnits >= TextCache::maxUnits) {
-        cache.older.swap(cache.newer);
-        cache.newer.clear();
-        cache.newerUnits = 0;
-    }
-    cache.newer.emplace(std::move(key), made);
-    cache.newerUnits += size_t(count);
+    cache.remember(key, made);
     return made;
 }
 
