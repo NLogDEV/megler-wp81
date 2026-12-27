@@ -1982,13 +1982,32 @@ N(Native_appsFile)
 {
     const char *name = text_of(c->args[0].l);
 #ifdef MG_WP81
-    /* Phone has no writable shared apps folder. Look and PhoneSettings
-       read these defaults before the first activity, including safe start. */
-    if (!J.config->apps_dir && !strcmp(name, "defaults.ini")) {
-        static const char defaults[] =
-            "window_animation_scale=0\ntransition_animation_scale=0\n"
-            "animator_duration_scale=0\naccelerometer_rotation=0\n";
-        c->ret.l = bytes_of((const u8 *)defaults, sizeof(defaults) - 1);
+    /* Every launch gets the same phone policy, including store apps and safe
+     * start. Defaults.load takes the last value for a key. Preserve unrelated
+     * choices and handle an absent file or a missing final newline. */
+    if (!strcmp(name, "defaults.ini")) {
+        static const char fallback[] = "accelerometer_rotation=0\n";
+        static const char policy[] =
+            "\nwindow_animation_scale=0\ntransition_animation_scale=0\n"
+            "animator_duration_scale=0\n";
+        size_t n = 0, prefix = sizeof(fallback) - 1, extra = sizeof(policy) - 1;
+        u8 *saved = NULL;
+        mg_jobj *result;
+        if (J.config->apps_dir) {
+            char *path = mg_sprintf("%s/%s", J.config->apps_dir, name);
+            saved = mg_file_read_all(path, &n);
+            free(path);
+        }
+        if (!saved || n > INT32_MAX - prefix - extra) n = 0;
+        result = mg_dvm_new_array("[B", (i32)(prefix + n + extra));
+        if (result) {
+            u8 *data = result->u.arr.data;
+            memcpy(data, fallback, prefix);
+            if (n) memcpy(data + prefix, saved, n);
+            memcpy(data + prefix + n, policy, extra);
+        }
+        free(saved);
+        c->ret.l = result;
         return;
     }
 #endif
@@ -4691,6 +4710,9 @@ static void stubs_load(void)
 #ifdef MG_WP81
     // The first definition wins. Keep the requested orientation across
     // a configuration relaunch. All tiled viewers need the region decoder.
+    char *motion = mg_sprintf("%s/framework/phone-motion.dex", J.root);
+    if (!mg_dvm_add_dex_file(motion)) mg_warn("display: reduced motion overlay unavailable");
+    free(motion);
     char *reader = mg_sprintf("%s/framework/phone-reader.dex", J.root);
     if (!mg_dvm_add_dex_file(reader)) mg_warn("graphics: region decoder overlay unavailable");
     free(reader);

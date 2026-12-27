@@ -36,6 +36,12 @@ done
 
 The [packager](../app/WP81/package.py) checks hashes before extracting the upstream runtime, demos and ANGLE. The unsigned outputs are `Megler_WP81_ARM.appx` and `MeglerSwitch_WP81_ARM.appx` under `build/wp81`.
 
+The framework overlays ship prebuilt. If you edit [build_overlays.py](../app/WP81/build_overlays.py), regenerate them with Java, smali and baksmali 2.5.2 and their dependencies. Update the corresponding hashes in `verify.py` and rebuild the packages.
+
+```bash
+python app/WP81/build_overlays.py build/wp81/Megler_0.1.0.957_ARM.appx '/path/to/smali-jars/*'
+```
+
 ## Signing
 
 Use a trusted development certificate matching the [manifest](../app/WP81/AppxManifest.xml) publisher `CN=Megler Phone 81 Development`. Keep its private key outside the checkout. Changing the publisher can prevent an in-place upgrade.

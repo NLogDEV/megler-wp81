@@ -84,6 +84,7 @@ def keyboard_on_focus(dex):
 
 def parts():
     yield 'AppxManifest.xml', (APP / 'AppxManifest.xml').read_bytes()
+    yield 'android/framework/phone-motion.dex', (APP / 'phone-motion.dex').read_bytes()
     yield 'android/framework/phone-reader.dex', (APP / 'phone-reader.dex').read_bytes()
     yield 'android/framework/phone-orientation.dex', (APP / 'phone-orientation.dex').read_bytes()
     yield 'android/framework/phone-issuers.dex', (APP / 'phone-issuers.dex').read_bytes()

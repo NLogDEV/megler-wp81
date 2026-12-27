@@ -131,6 +131,9 @@ def verify(package, directories):
         for rel in ('lib/libjavacore.so', 'lib/libopenjdk.so', 'framework/megler-framework.dex',
                     'framework/core-oj.dex', 'framework/framework-res.apk'):
             require(z.getinfo('android/' + rel).file_size > 0, rel)
+        require(sha256(z.read('android/framework/phone-motion.dex')).hexdigest() ==
+                '373eac3201703b1705f183f66176420d541d71c665d9a2f2764e1e4e5476b003', 'Unexpected motion overlay')
+        require(b'phone-motion.dex' in z.read(exe), 'Motion overlay is not loaded')
         require(sha256(z.read('android/framework/phone-reader.dex')).hexdigest() ==
                 '87f5d03c68e6f0ef07a2bf52a80bc618462529669f1209e9445f403679f14fb0', 'Unexpected reader overlay')
         require(sha256(z.read('android/framework/phone-orientation.dex')).hexdigest() ==
