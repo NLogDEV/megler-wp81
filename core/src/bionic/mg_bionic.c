@@ -1895,6 +1895,40 @@ bool mg_app_threads_give_way(void)
     return give_way != 0;
 }
 
+/*
+ * A thread the layer started (mg_thread_start: a Java thread, one of the layer's own) is about to end, and it made itself a
+ * record (mg_gthread_self): the record stays, said to have ended and with no host thread, for the host's own record goes
+ * when the thread is joined. Left to point there, it was still taken for the process's first thread where the memory freed
+ * happened to read so: a signal another of the app's processes sent this one waited there for good, and the signals' pump
+ * interrupted whatever thread that memory named, every millisecond (the core's tests on a BlackBerry DTEK50). A thread of
+ * pthread_create's has put its record away before this (mg_pthread.c, thread_finish). The runtime's own end comes first.
+ */
+static void (*volatile g_runtime_thread_end)(void);
+
+static MG_HOSTCB void host_thread_ends(void)
+{
+    void **tp;
+    mg_gthread *t;
+    if (g_runtime_thread_end) g_runtime_thread_end();
+    tp = (void **)mg_guest_tp_get();
+    t = tp ? (mg_gthread *)tp[1] : NULL;
+    if (!t || t->exited) return;
+    mg_signals_thread_gone(t);
+    thread_lock("host_thread_ends");
+    t->sig_thread = NULL;
+    mg_atomic_xchg(&t->exited, 1);
+    thread_unlock();
+    mg_futex_wake(&t->exited, true);
+    /* (Nothing uses it any more: a pthread_join of it takes it, as one of a thread of pthread_create's.) */
+    mg_atomic_cas(&t->detached, 0, 2);
+}
+
+void mg_gthread_set_runtime_end(void (*fn)(void))
+{
+    g_runtime_thread_end = fn;
+    mg_thread_set_end_hook(host_thread_ends);
+}
+
 mg_gthread *mg_gthread_self(void)
 {
     void **tp = mg_tls_thread_pointer();
@@ -1906,6 +1940,7 @@ mg_gthread *mg_gthread_self(void)
     t->tid = mg_gthread_take_tid(t);
     mg_thread_stack_bounds(&t->stack_lo, &t->stack_hi);
     t->sig_thread = mg_thread_current();
+    mg_thread_set_end_hook(host_thread_ends);
     /* The process's hardware breakpoints, if a library left as the file has it was loaded (arm/mg_patch.c). */
     mg_gthread_take_breakpoints(t);
     /*

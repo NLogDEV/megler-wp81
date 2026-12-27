@@ -294,6 +294,8 @@ size_t mg_pthread_stack_cap_said(char *out, size_t cap);
 /* A thread id for `t`, which is the live thread of that id until mg_gthread_release_tid. */
 i32 mg_gthread_take_tid(mg_gthread *t);
 void mg_gthread_release_tid(i32 tid);
+/* What the runtime does as a thread the layer started ends (the host's end hook, mg_thread_set_end_hook, is the records'). */
+void mg_gthread_set_runtime_end(void (*fn)(void));
 /* tkill's and tgkill's: `sig` sent to the live thread of id `tid` as pthread_kill sends it (mg_signal_send); 0 or an errno
    (ESRCH where no thread has that id). */
 int mg_gthread_signal_tid(i32 tid, int sig);

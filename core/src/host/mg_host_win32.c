@@ -7394,7 +7394,7 @@ static bool dns_placeholder(const SOCKADDR *sa)
            && in6->sin6_addr.s6_addr[15] >= 1 && in6->sin6_addr.s6_addr[15] <= 3;
 }
 
-int mg_net_dns_servers(char (*out)[48], int max)
+static int dns_servers_now(char (*out)[48], int max)
 {
     ULONG size = 16 * 1024, r = ERROR_BUFFER_OVERFLOW;
     IP_ADAPTER_ADDRESSES *list = NULL, *ad;
@@ -7427,6 +7427,29 @@ int mg_net_dns_servers(char (*out)[48], int max)
             }
         }
     free(list);
+    return n;
+}
+
+/* And they as they were at most a second ago, the same way (mg_net_interfaces): the call is the same one, with more to tell. */
+#define DNS_KEPT 8
+static SRWLOCK g_dns_lock = SRWLOCK_INIT;
+static char g_dns[DNS_KEPT][48];
+static int g_ndns = -1;
+static ULONGLONG g_dns_at;
+
+int mg_net_dns_servers(char (*out)[48], int max)
+{
+    ULONGLONG now = GetTickCount64();
+    int n;
+    if (max > DNS_KEPT) return dns_servers_now(out, max);
+    AcquireSRWLockExclusive(&g_dns_lock);
+    if (g_ndns < 0 || now - g_dns_at >= 1000) {
+        g_ndns = dns_servers_now(g_dns, DNS_KEPT);
+        g_dns_at = now;
+    }
+    n = g_ndns < max ? g_ndns : max;
+    if (n > 0) memcpy(out, g_dns, sizeof(g_dns[0]) * (size_t)n);
+    ReleaseSRWLockExclusive(&g_dns_lock);
     return n;
 }
 

@@ -7,6 +7,7 @@
  * collector's design, and everything here goes through alloc_raw.
  */
 #include "../artvm/mg_artvm.h"
+#include "../bionic/mg_bionic.h"
 #include "mg_dvm_internal.h"
 #include "../run/mg_cpu.h"
 #include "../mg_core.h"
@@ -82,8 +83,8 @@ u64 mg_dvm_executed_all(void)
 static bool g_stacks_trace;
 static void stacks_thread_ends(mg_dvm_thread *t);
 
-/* The calling thread has ended (the host's hook, mg_thread_set_end_hook): it is no longer one of the runtime's, to be stopped or scanned. */
-static MG_HOSTCB void thread_ends(void)
+/* The calling thread has ended (mg_gthread_set_runtime_end): it is no longer one of the runtime's, to be stopped or scanned. */
+static void thread_ends(void)
 {
     mg_dvm_thread *t = t_self, **p;
     if (!t) return;
@@ -173,7 +174,7 @@ static mg_dvm_thread *make_self(size_t words)
         t->stack_hi = (mg_addr)hi;
     }
     t->c_stack_min = hi ? (mg_addr)hi : 0;
-    mg_thread_set_end_hook(thread_ends);
+    mg_gthread_set_runtime_end(thread_ends);
     /* The first segment of its frame stack (the rest when the frames need it: mg_dvm_stack_seg). */
     t->stack_max = words;
     t->stack_words = words < DVM_STACK_FIRST_WORDS ? words : DVM_STACK_FIRST_WORDS;
