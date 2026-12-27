@@ -16,6 +16,14 @@
     public static native void forget(Object view);
     /** The newest OpenGL ES a context can be made of here, as ConfigurationInfo.reqGlEsVersion says it: 0x30000 is 3.0. */
     public static native int glesVersion();
+    /**
+     * The surface's frame made the shell's picture of `id` (SurfaceTexture.meglerGpuId), which the TextureView draws from there
+     * (Canvas.meglerDrawTexture), and the swap paced: nothing read back. False: nothing was taken, and the frame is still in
+     * the surface to be read.
+     */
+    public static native boolean swapTexture(long surf, int id);
+    /** The end of a swap whose frame was read back: held as long as a swap interval of 1 holds it. */
+    public static native void pace(long surf);
     /** A window surface made again at its SurfaceView's new size (its buffers follow the view on Android), current with ctx again. */
     public static native boolean resizeSurface(long surf, long ctx, int width, int height);
     /**

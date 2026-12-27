@@ -84,10 +84,9 @@ def keyboard_on_focus(dex):
 
 def parts():
     yield 'AppxManifest.xml', (APP / 'AppxManifest.xml').read_bytes()
-    yield 'android/framework/phone-motion.dex', (APP / 'phone-motion.dex').read_bytes()
-    yield 'android/framework/phone-reader.dex', (APP / 'phone-reader.dex').read_bytes()
-    yield 'android/framework/phone-orientation.dex', (APP / 'phone-orientation.dex').read_bytes()
-    yield 'android/framework/phone-issuers.dex', (APP / 'phone-issuers.dex').read_bytes()
+    for overlay in ('egl', 'motion', 'reader', 'orientation', 'issuers'):
+        file = f'phone-{overlay}.dex'
+        yield 'android/framework/' + file, (APP / file).read_bytes()
     # Chain candidates only. Keep this outside the system root store.
     yield 'android/etc/security/intermediates.pem', (APP / 'intermediates.pem').read_bytes()
     yield 'Megler.exe', (OUT / 'Megler.exe').read_bytes()

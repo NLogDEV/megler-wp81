@@ -27,6 +27,7 @@
 #include "../src/ndk/mg_ndk.h"
 #include "mg_gfx_tests.h"
 #include "mg_gl_standin.h"
+#include "../src/drivers/mg_java_gfx.h"
 
 const char *megler_data_dir(void);
 
@@ -3764,6 +3765,39 @@ static MEGLER_CB void fn_draw_texture(void *user, void *canvas, int id, float l,
     (void)user, (void)canvas, (void)id, (void)l, (void)t, (void)r, (void)b, (void)alpha;
 }
 
+static void test_java_texture_swap(void)
+{
+    const megler_gfx_host *was = mg_java_gl_shell();
+    megler_gfx_host host = {0};
+    i64 ctx, surface;
+    memset(&FT, 0, sizeof(FT));
+    host.texture_frame = fn_texture_frame;
+    host.draw_texture = fn_draw_texture;
+    mg_gl_standin_reset(true, false);
+    mg_java_gl_reset();
+    mg_java_gl_set_shell(&host);
+    mg_java_gfx_set_host(&host);
+    ctx = EGL("createContext", "(IJ)J", 2, I(2), J(0)).j;
+    surface = EGL("createSurface", "(II)J", 2, I(32), I(16)).j;
+    CHECK(ctx && surface && EGL("makeCurrent", "(JJ)Z", 2, J(surface), J(ctx)).z);
+    CHECK(!EGL("swapTexture", "(JI)Z", 2, J(surface), I(0)).z);
+    CHECK(FT.frames == 0);
+    CHECK(EGL("swapTexture", "(JI)Z", 2, J(surface), I(17)).z);
+    CHECK(FT.frames == 1 && FT.frame_id == 17 && FT.fw == 32 && FT.fh == 16 && FT.keyed);
+    CHECK(EGL("resizeSurface", "(JJII)Z", 4, J(surface), J(ctx), I(16), I(32)).z);
+    CHECK(EGL("swapTexture", "(JI)Z", 2, J(surface), I(17)).z);
+    CHECK(FT.frames == 2 && FT.fw == 16 && FT.fh == 32 && FT.keyed);
+    mg_java_gfx_set_host(NULL);
+    CHECK(!EGL("swapTexture", "(JI)Z", 2, J(surface), I(17)).z);
+    CHECK(FT.frames == 2);
+    EGL("pace", "(J)V", 1, J(surface));
+    EGL("makeCurrent", "(JJ)Z", 2, J(0), J(0));
+    EGL("destroySurface", "(J)V", 1, J(surface));
+    EGL("destroyContext", "(J)V", 1, J(ctx));
+    mg_java_gl_set_shell(was);
+    mg_java_gl_reset();
+}
+
 static void test_draw_functor(void)
 {
     static t_fn_callbacks cb;
@@ -3975,6 +4009,7 @@ int mg_gl_natives_tests_run(mg_test_sink sink, void *user, int *checks)
     test_dump_shaders();
     test_webview_display();
     mg_egl_webview_own_display(false);
+    test_java_texture_swap();
     test_draw_functor();
     test_draw_functor_handover();
     test_fence_syncs();

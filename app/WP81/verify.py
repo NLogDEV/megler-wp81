@@ -131,13 +131,16 @@ def verify(package, directories):
         for rel in ('lib/libjavacore.so', 'lib/libopenjdk.so', 'framework/megler-framework.dex',
                     'framework/core-oj.dex', 'framework/framework-res.apk'):
             require(z.getinfo('android/' + rel).file_size > 0, rel)
-        require(sha256(z.read('android/framework/phone-motion.dex')).hexdigest() ==
-                '373eac3201703b1705f183f66176420d541d71c665d9a2f2764e1e4e5476b003', 'Unexpected motion overlay')
-        require(b'phone-motion.dex' in z.read(exe), 'Motion overlay is not loaded')
-        require(sha256(z.read('android/framework/phone-reader.dex')).hexdigest() ==
-                '87f5d03c68e6f0ef07a2bf52a80bc618462529669f1209e9445f403679f14fb0', 'Unexpected reader overlay')
-        require(sha256(z.read('android/framework/phone-orientation.dex')).hexdigest() ==
-                'add2cd82d4c2ae0098b1a00cdd28cb2dd876a7512fd2034dfb8643a1ca35af0b', 'Unexpected orientation overlay')
+        overlays = {
+            'egl': 'bf83e4c96d456414e7e4f31d9ab1e81aaffd693002606a4c6b49ea28341eca75',
+            'motion': '373eac3201703b1705f183f66176420d541d71c665d9a2f2764e1e4e5476b003',
+            'reader': '87f5d03c68e6f0ef07a2bf52a80bc618462529669f1209e9445f403679f14fb0',
+            'orientation': 'add2cd82d4c2ae0098b1a00cdd28cb2dd876a7512fd2034dfb8643a1ca35af0b',
+        }
+        for name, digest in overlays.items():
+            file = f'phone-{name}.dex'
+            require(sha256(z.read('android/framework/' + file)).hexdigest() == digest, f'Unexpected {name} overlay')
+            require(file.encode() in z.read(exe), f'{name} overlay is not loaded')
         # Extra chain links must never become anchors, even in test builds.
         roots = sorted(n for n in z.namelist() if n.startswith('android/etc/security/cacerts/'))
         require(sha256(b''.join(n.encode() + z.read(n) for n in roots)).hexdigest() ==

@@ -4708,21 +4708,16 @@ static int add_framework_parts(void)
 static void stubs_load(void)
 {
 #ifdef MG_WP81
-    // The first definition wins. Keep the requested orientation across
-    // a configuration relaunch. All tiled viewers need the region decoder.
-    char *motion = mg_sprintf("%s/framework/phone-motion.dex", J.root);
-    if (!mg_dvm_add_dex_file(motion)) mg_warn("display: reduced motion overlay unavailable");
-    free(motion);
-    char *reader = mg_sprintf("%s/framework/phone-reader.dex", J.root);
-    if (!mg_dvm_add_dex_file(reader)) mg_warn("graphics: region decoder overlay unavailable");
-    free(reader);
-    char *orientation = mg_sprintf("%s/framework/phone-orientation.dex", J.root);
-    if (!mg_dvm_add_dex_file(orientation)) mg_warn("display: orientation overlay unavailable");
-    free(orientation);
-    if (!strcmp(J.package, "org.draken.usagi")) {
-        char *overlay = mg_sprintf("%s/framework/phone-issuers.dex", J.root);
-        if (!mg_dvm_add_dex_file(overlay)) mg_warn("TLS: Usagi issuer cache unavailable");
-        free(overlay);
+    // Load phone overrides first. Dalvik keeps the first class definition.
+    static const char *const overlays[] = {
+        "phone-egl.dex", "phone-motion.dex", "phone-reader.dex", "phone-orientation.dex", "phone-issuers.dex"
+    };
+    for (size_t i = 0; i < MG_COUNT(overlays); ++i) {
+        const char *name = overlays[i];
+        if (!strcmp(name, "phone-issuers.dex") && strcmp(J.package, "org.draken.usagi")) continue;
+        char *file = mg_sprintf("%s/framework/%s", J.root, name);
+        if (!mg_dvm_add_dex_file(file)) mg_warn("framework: %s unavailable", name);
+        free(file);
     }
 #endif
     char *path = mg_sprintf("%s/framework/megler-stubs.txt", J.root);

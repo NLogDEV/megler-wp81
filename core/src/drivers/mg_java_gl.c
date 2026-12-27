@@ -13,6 +13,7 @@
  */
 #include "../artvm/mg_artvm.h"
 #include "mg_java_gl.h"
+#include "mg_java_gfx.h"
 
 #include <stdio.h>
 
@@ -2320,6 +2321,21 @@ N(EN_resizeSurface)
     c->ret.z = true;
 }
 
+static bool texture_frame(gl_surf *s, int id);
+
+/* Share a Java TextureView frame through the same path as native EGL.
+ * If the shell declines, Java reads the pixels back and calls pace. */
+N(EN_swapTexture)
+{
+    gl_surf *s = surf_arg(c, 0);
+    c->ret.z = s && !s->layer && c->args[1].i > 0 && mg_java_gfx_textures() && texture_frame(s, c->args[1].i);
+    if (!c->ret.z) return;
+    mg_note_once("java: sharing EGL frames with TextureView on the GPU");
+    pace(s);
+}
+/* pace(long surface): the end of a swap whose frame was read back. */
+N(EN_pace) { if (surf_arg(c, 0)) pace(surf_arg(c, 0)); }
+
 N(EN_isRenderThread) { c->ret.z = t_render; }
 
 /* glesVersion(): 3.0 where the display has OpenGL ES 3 configurations, else 2.0 (also with no EGL at all: Android always has 2). */
@@ -3242,6 +3258,8 @@ static const mg_jhle k_natives[] = {
     { "megler/EGLNative", "makeCurrent", "(JJ)Z", EN_makeCurrent },
     { "megler/EGLNative", "error", "()I", EN_error },
     { "megler/EGLNative", "swap", "(JJIIII)Z", EN_swap },
+    { "megler/EGLNative", "swapTexture", "(JI)Z", EN_swapTexture },
+    { "megler/EGLNative", "pace", "(J)V", EN_pace },
     { "megler/EGLNative", "resizeSurface", "(JJII)Z", EN_resizeSurface },
     { "megler/EGLNative", "isRenderThread", "()Z", EN_isRenderThread },
     { "megler/EGLNative", "hide", "()V", EN_hide },

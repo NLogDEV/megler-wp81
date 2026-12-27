@@ -31,7 +31,7 @@ final class MeglerEGL implements EGL11 {
     }
     static final class Surface extends EGLSurface {
         long handle; int w, h; android.view.SurfaceView view; boolean render;
-        android.graphics.SurfaceTexture texture;           /* a TextureView's: each swap reads the frame back into it */
+        android.graphics.SurfaceTexture texture;           /* Try the shared GPU texture before readback. */
         java.nio.ByteBuffer pixels; android.graphics.Bitmap frame;
     }
     static final class Context extends EGLContext {
@@ -202,7 +202,7 @@ final class MeglerEGL implements EGL11 {
         return ok;
     }
     public boolean eglSwapBuffers(EGLDisplay d, EGLSurface s) {
-        if (s instanceof Surface && ((Surface) s).texture != null && ((Surface) s).handle != 0) return readBack((Surface) s);
+        if (s instanceof Surface && ((Surface) s).texture != null && ((Surface) s).handle != 0) return swapTexture((Surface) s);
         if (!(s instanceof Surface) || ((Surface) s).handle == 0) return err(EGL_BAD_SURFACE);
         Surface su = (Surface) s;
         if (su.render) return true;
@@ -247,6 +247,28 @@ final class MeglerEGL implements EGL11 {
     public boolean eglWaitNative(int engine, Object bindTarget) { return true; }
     public boolean eglCopyBuffers(EGLDisplay d, EGLSurface s, Object target) { return true; }
     public EGLSurface eglCreatePixmapSurface(EGLDisplay d, EGLConfig c, Object pixmap, int[] attribs) { return EGL_NO_SURFACE; }
+    private static boolean swapTexture(Surface su) {
+        int id = su.texture.meglerGpuId();
+        if (id != 0 && megler.EGLNative.swapTexture(su.handle, id)) {
+            su.texture.meglerGpuFrame(id, su.w, su.h);
+        } else {
+            readBack(su);
+            megler.EGLNative.pace(su.handle);
+        }
+
+        // Publish at the size just drawn. Resize only the current draw surface for the next frame.
+        Object[] cur = sCurrent.get();
+        if (cur == null || cur[1] != su || !(cur[0] instanceof Context)) return true;
+        long context = ((Context) cur[0]).handle;
+        int[] size = su.texture.meglerSize();
+        if (context != 0 && size[0] > 0 && size[1] > 0 && (size[0] != su.w || size[1] != su.h)
+                && megler.EGLNative.resizeSurface(su.handle, context, size[0], size[1])) {
+            su.w = size[0];
+            su.h = size[1];
+        }
+        return true;
+    }
+
     /* a TextureView's frame: read back while its context is current, flipped (GL rows run bottom-up), and posted to the texture */
     private static boolean readBack(Surface su) {
         int w = su.w, h = su.h;
