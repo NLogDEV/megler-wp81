@@ -5042,7 +5042,7 @@ static bool java_start(const megler_run_config *config, const mg_apk_info *info)
     /* The splits, in megler_run's order, which is info->splits' (run/mg_run.c): as many as the framework reads. */
     J.nsplits = config->split_count < info->nsplits ? config->split_count : info->nsplits;
     if (J.nsplits > MAX_SPLITS) {
-        mg_warn("java: the app has %d splits, and the framework reads %d: %s and those after it are left out", J.nsplits, MAX_SPLITS, info->splits[MAX_SPLITS]);
+        mg_warn("java: the app has %d splits, reading the first %d", J.nsplits, MAX_SPLITS);
         J.nsplits = MAX_SPLITS;
     }
     for (i = 0; i < J.nsplits; i++) {
