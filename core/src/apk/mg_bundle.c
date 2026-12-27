@@ -772,6 +772,14 @@ char *megler_bundle_unpack(const char *bundle_path, const char *apk_path, const 
     mg_zip_each(&c->zip, "Android/obb/", expansion_seen, obbs);
     mg_zip_each(&c->zip, "Android/data/", expansion_seen, obbs);
     expansions_of_manifest(c, obbs);
+#ifdef MG_WP81
+    /* WP8.1 inspects a staged bundle before asking for approval. Expansion
+     * files would write into live app storage outside the staging folder. */
+    if (obbs->n) {
+        mg_strlcpy(c->error, "expansion files cannot be staged on Windows Phone 8.1", sizeof(c->error));
+        goto end;
+    }
+#endif
     /* What is to be written, for the progress (the base reckoned as the biggest APK until it is found). */
     for (i = 0; i < c->nitems; i++)
         if (c->items[i].keep && c->items[i].e->usize > c->total) c->total = c->items[i].e->usize;

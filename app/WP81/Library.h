@@ -9,7 +9,9 @@ struct Entry {
     wstring path, id, title, subtitle;
     std::vector<BYTE> pixels;
     ComPtr<ID2D1Bitmap> icon;
-    bool demo = false;
+    bool demo = false,store=false;
+    string line;
+    wstring splits() const {return store?path+L".splits":L"";}
 
     static wstring tileId(const wstring& file, const WIN32_FIND_DATAW& info) {
         uint64_t hash = 14695981039346656037ULL;
@@ -48,16 +50,21 @@ struct Entry {
     void load() {
         auto label = read(cache(L".name"), 2048);
         auto png = read(cache(L".png"), 128 << 10);
-        if (label.empty()) {
+        auto metadata=read(cache(L".pkg"),8192);
+        if(!metadata.empty())line.assign(metadata.begin(),metadata.end());
+        if (label.empty()||line.empty()) {
             auto apk = utf8(path);
             Report report;
-            char* json = megler_apk_report(apk.c_str());
+            string dir=utf8(splits());
+            char* json=megler_apk_report_splits(apk.c_str(),store?dir.c_str():nullptr);
             report.read(json);
             megler_free(json);
+            line=report.listing();
+            if(!line.empty())save(cache(L".pkg"),line.data(),DWORD(line.size()));
             if (!report.title.empty()) title = report.title;
             uint8_t* data = nullptr;
             size_t n = 0;
-            if (megler_apk_icon(apk.c_str(), &data, &n) && n && n <= (8u << 20)) {
+            if (megler_apk_icon_splits(apk.c_str(), store?dir.c_str():nullptr, &data, &n) && n && n <= (8u << 20)) {
                 // A bounded square PNG for both the Start tile and future scans.
                 std::vector<BYTE> rgba(150*150*4);
                 if (mg_png_decode_bgra(data,n,rgba.data(),150,150,600)) {
@@ -108,8 +115,9 @@ static void clearDexFiles(const wstring& root, const wstring& owner) {
     }
 }
 
+static void scanStore(const wstring& root,std::vector<Entry>& items);
 struct Catalog {
-    wstring startupRoot;
+    wstring startupRoot,storeRoot;
     std::vector<Entry> items;
     static DWORD WINAPI scan(void* context) {
         auto& catalog = *static_cast<Catalog*>(context);
@@ -118,6 +126,7 @@ struct Catalog {
             clearDexFiles(catalog.startupRoot, L"");
             catalog.startupRoot.clear();
         }
+        scanStore(catalog.storeRoot,items);
         HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
         for (auto& item : items) if (!item.demo) item.load();
         std::sort(items.begin()+3, items.end(), [](const Entry& a, const Entry& b){

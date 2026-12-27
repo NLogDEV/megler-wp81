@@ -103,12 +103,27 @@ def verify(package, directories):
         manifest = ET.fromstring(z.read('AppxManifest.xml'))
         require(manifest.findtext('.//{*}OSMinVersion') == '6.3.1', 'Wrong target OS')
         require(manifest.find('{*}Identity').get('ProcessorArchitecture') == 'arm', 'Wrong target architecture')
-        require(manifest.find('.//{*}Application').get('Executable') == 'Megler.exe', 'Wrong host')
+        helper=manifest.find('{*}Identity').get('Name')=='Megler.Handoff81'
+        exe='Handoff.exe' if helper else 'Megler.exe'
+        require(manifest.find('.//{*}Application').get('Executable')==exe,'Wrong host')
+        require(manifest.find('.//{*}Protocol').get('Name')==('megler81switch' if helper else 'megler81return'),'Wrong protocol')
         for element in manifest.iter():
             for key, value in element.attrib.items():
                 if key.endswith('Logo') or key == 'Image':
                     require(value in names, 'Missing asset ' + value)
         require(manifest.findtext('.//{*}Logo') in names, 'Missing store logo')
+        if helper:
+            require(not manifest.findall('.//{*}Capability'), 'Helper should not need capabilities')
+            image=pefile.PE(data=z.read(exe),fast_load=True)
+            require(image.FILE_HEADER.Machine==0x1c4 and image.OPTIONAL_HEADER.DllCharacteristics&0x1000,'Wrong helper architecture')
+            if directories:check_imports({exe.lower():image},directories)
+            print('Helper package checks passed')
+            return
+        framework = b''.join(z.read(n) for n in names.values()
+                             if n.startswith('android/framework/megler-framework') and n.endswith('.dex'))
+        for symbol in (b'Lmegler/Installs;', b'Lmegler/PhoneApps;', b'installApk', b'appsList',
+                       b'Landroid/content/pm/PackageInstaller;'):
+            require(symbol in framework, f'Missing package installer support {symbol!r}')
         for folder in ('lib', 'framework', 'fonts', 'usr', 'etc'):
             require(any(n.startswith('android/' + folder + '/') for n in names.values()), folder)
         for rel in ('lib/libjavacore.so', 'lib/libopenjdk.so', 'framework/megler-framework.dex',

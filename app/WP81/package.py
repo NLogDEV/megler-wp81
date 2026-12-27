@@ -159,8 +159,32 @@ def pack(dest, entries):
         z.writestr('[Content_Types].xml', ET.tostring(types, 'utf-8', xml_declaration=True), ZIP_DEFLATED)
 
 
+def handoff():
+    # Keep identity versions and logo assets in sync with the main package.
+    xml = (APP / 'AppxManifest.xml').read_text(encoding='utf-8')
+    xml = xml[:xml.index('        <Extension Category="windows.fileTypeAssociation">')] + xml[xml.index('      </Extensions>'):]
+    xml = xml.replace('Megler.Phone81', 'Megler.Handoff81').replace('Megler.Phone.App','Megler.Handoff.App')
+    xml = xml.replace('6af6143d-383c-4cdb-a34b-9a506943d30e','501c8047-903d-43af-8774-cbeef29ef674')
+    xml = xml.replace('megler81return','megler81switch').replace('Megler.exe','Handoff.exe')
+    xml = xml.replace('>Megler</DisplayName>', '>Megler Switch</DisplayName>').replace('DisplayName="Megler"', 'DisplayName="Megler Switch"')
+    xml = xml.replace('Open Android APKs with Megler','Switch between Megler tiles')
+    xml = xml[:xml.index('  <Capabilities>')] + '</Package>'
+    yield 'AppxManifest.xml',xml.encode('utf-8')
+    yield 'Handoff.exe',(OUT/'Handoff.exe').read_bytes()
+    yield 'Licenses/Megler.txt',(ROOT/'LICENSE').read_bytes()
+    for folder in (ROOT/'app/Megler/Assets', APP/'Assets'):
+        for file in sorted(folder.glob('*.png')):
+            if folder==APP/'Assets' or file.name!='SplashScreen.png':
+                yield 'Assets/'+file.name,file.read_bytes()
+
+
 if __name__ == '__main__':
     target = OUT / 'Megler_WP81_ARM.appx'
     pack(target.with_suffix('.tmp'), parts())
     target.with_suffix('.tmp').replace(target)
     print('Unsigned package:', target)
+
+    helper = OUT / 'MeglerSwitch_WP81_ARM.appx'
+    pack(helper.with_suffix('.tmp'), handoff())
+    helper.with_suffix('.tmp').replace(helper)
+    print('Unsigned helper:', helper)

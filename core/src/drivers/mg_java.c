@@ -5464,3 +5464,8 @@ static int java_back(unsigned quiet_ms, unsigned max_ms)
 
 const mg_driver mg_driver_java = { "java", java_start, java_touch, java_key, java_set_paused, NULL, java_stop, java_back, NULL, java_key_meta, java_mouse,
                                     java_device_key, java_gamepad_axes, java_devices_changed };
+
+#ifdef MG_WP81
+/* The shell probes this after a touch. An idle screen alone is not a hang. */
+unsigned mg_wp81_input_polls(void) { return (unsigned)mg_atomic_add(&J.stats.polls, 0); }
+#endif

@@ -1,0 +1,114 @@
+    Watchdog watchdog;
+    LONG lastStoreState=Store::Idle;
+    bool promptPress=false;
+    UINT32 promptPointer=0;
+    bool promptLeft=false;
+    bool modal()const{return active()&&(watchdog.alert||lastStoreState>=Store::Preparing);}
+    void updatePrompt(){
+        auto now=GetTickCount64();
+        auto st=session->store.state();
+        bool prior=watchdog.alert;
+        watchdog.check(now,ui.frames,mg_wp81_input_polls(),
+            st>=Store::Preparing||session->guestPicker.current()!=GuestPicker::Idle||showingStartup);
+        if(st!=lastStoreState||prior!=watchdog.alert){
+            lastStoreState=st;ui.dirty=true;promptPress=false;
+            if(modal()){
+                if(state==Playing)cancelTouches();
+                statusBar(false);
+            }
+        }
+    }
+    void waitForGuest(){
+        auto now=GetTickCount64();
+        watchdog.reset(now);
+        watchdog.input(now,mg_wp81_input_polls());
+        ui.dirty=true;
+    }
+    void dismissStore(){
+        auto& s=session->store;
+        InterlockedExchange(&s.step,Store::Idle);
+        lastStoreState=Store::Idle;
+        watchdog.reset(GetTickCount64());ui.dirty=true;
+    }
+    void promptAction(bool left){
+        promptPress=false;
+        if(lastStoreState==Store::Confirm){
+            session->store.answer(left);
+            lastStoreState=Store::Working;
+        }else if(lastStoreState==Store::Result)dismissStore();
+        else if(watchdog.alert){
+            if(left)waitForGuest();
+            else closed=true;
+        }
+        ui.dirty=true;
+    }
+    void promptInput(int phase,UINT32 id,float x,float y){
+        bool inside=y>=ui.height-77&&y<ui.height-29&&x>=18&&x<342;
+        if(lastStoreState!=Store::Result&&x>=174&&x<186)inside=false;
+        if(phase==0){promptPointer=id;promptPress=inside;promptLeft=x<180;}
+        else if(id==promptPointer){
+            if(!inside||(x<180)!=promptLeft||phase==3)promptPress=false;
+            if(phase==2&&promptPress)promptAction(promptLeft);
+        }
+    }
+    void drawPrompt(){
+        auto& s=session->store;
+        if(watchdog.alert){
+            ui.label(L"not responding",15,46,39,ui.ink(),334);
+            ui.label(session->report.title,18,120,23,ui.highlight(),324,2);
+            ui.label(watchdog.seen?L"The app stopped responding. Wait a little longer or close Megler. Unsaved changes may be lost.":
+                     L"The app hasn’t drawn its first screen yet. Wait a little longer or close Megler.",18,198,20,ui.ink(),322,7);
+            command(L"wait",18,ui.height-77,156);
+            command(L"close",186,ui.height-77,156);
+        }else if(lastStoreState==Store::Confirm){
+            ui.label(s.update?L"update app?":L"install app?",15,45,43,ui.ink());
+            ui.label(s.candidate.package,18,116,18,ui.highlight(),324,5);
+            ui.label(s.update?L"This replaces the app and keeps its data. Megler does not check that the signer matches. Only accept a trusted update.":L"Only install APKs you trust. Android apps share Megler’s files and permissions.",18,250,18,ui.ink(),322,8);
+            command(s.update?L"update":L"install",18,ui.height-77,156,true);
+            command(L"cancel",186,ui.height-77,156);
+        }else if(lastStoreState==Store::Preparing){
+            ui.label(L"checking app…",15,50,38,ui.ink());
+        }else if(lastStoreState==Store::Working){
+            ui.label(L"installing…",15,50,38,ui.ink());
+        }else{
+            ui.label(L"app installer",15,48,39,ui.ink());
+            ui.label(s.notice,18,135,20,ui.ink(),324,10);
+            command(L"done",18,ui.height-77,324);
+        }
+    }
+    UriLaunch returning;
+    ULONGLONG handoffAt=0;
+    wstring deferredTile;
+    wstring ticket()const{return dataDir+L"\\next-tile.txt";}
+    void switchTo(const wstring& key){
+        if(!tileKey(key)||returning)return;
+        if(active()&&key==session->tile)return;
+        if(session->store.busy()){deferredTile=key;return;}
+        if(!replaceText(ticket(),std::to_string(GetTickCount64())+" "+utf8(key)))return;
+        // Once megler_run owns this process, do not recycle it for a second APK.
+        if(megler_running())megler_stop();
+        if(logFile!=INVALID_HANDLE_VALUE)FlushFileBuffers(logFile);
+        handoffAt=GetTickCount64();
+        if(FAILED(launchUri(L"megler81switch:next",returning)))closed=true;
+    }
+    void takeTicket(){
+        auto data=Entry::read(ticket(),80);
+        if(data.empty())return;
+        DeleteFileW(ticket().c_str());
+        data.push_back(0);
+        auto text=wide((char*)data.data());
+        auto pos=text.find(L' ');
+        if(pos==wstring::npos)return;
+        auto key=text.substr(pos+1);
+        auto stamp=_wcstoui64(text.c_str(),nullptr,10);
+        if(tileKey(key)&&GetTickCount64()-stamp<120000){
+            pendingTile=key;openTile();
+        }
+    }
+    void pollHandoff(){
+        ComPtr<IAsyncInfo> info;
+        AsyncStatus status=Started;
+        if(!visible||suspended||GetTickCount64()-handoffAt>4000||FAILED(returning.As(&info))||
+           FAILED(info->get_Status(&status))||status!=Started)closed=true;
+        else Sleep(10);
+    }

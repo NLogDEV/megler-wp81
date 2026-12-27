@@ -1,6 +1,8 @@
 // A Windows Phone 8.1 CoreApplication. Keep WinRT at the ABI boundary so the
 // launcher does not depend on the Windows 10 C++/WinRT projection or XAML.
 #include "Keyboard.h"
+#include "PhoneSession.h"
+extern "C" unsigned mg_wp81_input_polls(void);
 #include "PhoneDisplay.h"
 #include "PhoneCache.h"
 #include <windows.ui.viewmanagement.h>
@@ -178,7 +180,16 @@ static uint64_t usage() {
 }
 
 struct Report {
-    wstring title, package, engine, abi, error;
+    wstring title, package, engine, abi, error, activity, version;
+    unsigned code=0;
+    string listing() const {
+        if(!packageId(package)||!runnable)return {};
+        auto clean=[](wstring s){
+            for(auto& c:s)if(c<32)c=L' ';
+            return utf8(s.substr(0,320));
+        };
+        return clean(package)+"\t"+clean(activity)+"\t"+clean(title.empty()?package:title)+"\t"+clean(version)+"\t"+std::to_string(code)+"\n";
+    }
     bool runnable = false;
     void read(const char* json) {
         error = L"Could not read the APK report.";
@@ -201,6 +212,10 @@ struct Report {
         };
         title = field(HS(L"label"));
         if (yes(HS(L"ok"))) package = field(HS(L"package"));
+        version=field(HS(L"versionName"));
+        activity=field(HS(L"activity"));
+        double v=0;
+        if(SUCCEEDED(obj->GetNamedNumber(HS(L"versionCode"),&v))&&v>=-2147483648.&&v<=4294967295.)code=unsigned(int64_t(v));
         engine = field(HS(L"engine"));
         abi = field(HS(L"abi"));
         runnable = yes(HS(L"ok")) && yes(HS(L"runnable")) && yes(HS(L"supported"));
@@ -212,13 +227,25 @@ struct Report {
 
 #include "Library.h"
 #include "GuestPicker.h"
+#include "Store.h"
+#include "LaunchUri.h"
 
 // megler_run owns its threads until process exit. Give callbacks process
 // lifetime too, and never recycle the runtime for a second APK.
 struct Session {
     Keyboard keyboard;
     GuestPicker guestPicker;
-    string apk;
+    string apk,splits;
+    wstring tile;
+    Catalog* catalog=nullptr;
+    Store store;
+    DeleteTask deletion;
+    static bool MEGLER_CB pick(void* ctx,const megler_pick_request* req){
+        return GuestPicker::post(&static_cast<Session*>(ctx)->guestPicker,req);
+    }
+    static bool MEGLER_CB install(void* ctx,const char* path,const char* name){
+        return static_cast<Session*>(ctx)->store.request(path,name);
+    }
     Report report;
     bool safeStart = false;
     int width, height, rotation = 0;
@@ -241,8 +268,9 @@ struct Session {
     static DWORD WINAPI inspect(void* ctx) {
         auto* s = static_cast<Session*>(ctx);
         HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
-        char* data = megler_apk_report(s->apk.c_str());
+        char* data = megler_apk_report_splits(s->apk.c_str(),s->splits.empty()?nullptr:s->splits.c_str());
         s->report.read(data);
+        if(s->catalog&&s->report.runnable)s->store.publish(*s->catalog);
         megler_free(data);
         if (SUCCEEDED(hr)) RoUninitialize();
         return 0;
@@ -252,6 +280,9 @@ struct Session {
         HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
         megler_run_config cfg{};
         cfg.apk_path = s->apk.c_str();
+        cfg.splits_dir=s->splits.empty()?nullptr:s->splits.c_str();
+        s->store.current=s->report.package;
+        cfg.apps_dir=s->store.apps.empty()?nullptr:s->store.apps.c_str();
         cfg.wp81_safe_start = s->safeStart;
         cfg.width = s->width;
         cfg.height = s->height;
@@ -267,8 +298,9 @@ struct Session {
         cfg.media = megler::app::MediaHost::shared().callbacks();
         megler::app::platform::preferSoftwareAvc = s->safeStart || s->report.package == L"com.facebook.lite";
         cfg.codec = megler::app::CodecHost::shared().callbacks();
-        cfg.system.user = &s->guestPicker;
-        cfg.system.pick = GuestPicker::post;
+        cfg.system.user = s;
+        cfg.system.pick = Session::pick;
+        cfg.system.install_apk=Session::install;
         cfg.keyboard = {&s->keyboard, Keyboard::show, Keyboard::hide, nullptr, nullptr};
         auto& gfx = megler::app::GfxHost::shared();
         gfx.setDrawing(megler::app::GfxHost::Drawing::graphicsProcessor);
@@ -303,7 +335,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
     wstring dataDir, installDir, message;
     size_t selected = 0;
     UINT32 errorPage = 0, errorPages = 1;
-    enum State { Ready, Copying, Scanning, Checking, Inspecting, Starting, Playing, Finished } state = Ready;
+    enum State { Ready, Copying, Scanning, Deleting, Checking, Inspecting, Starting, Playing, Finished } state = Ready;
     bool closed = false, visible = true, initialized = false, canRun = false, suspended = false;
     bool active() const { return state == Playing || state == Starting; }
 
@@ -362,16 +394,18 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         canRun = megler_init(&cfg);
         if (canRun) { ui.readTheme(); network.start(); }
         initialized = true;
+        session->store.root=dataDir;
         catalog.startupRoot = dataDir;
         refresh(L"");
         return S_OK;
     }
 #include "Launcher.inl"
+#include "SessionUI.inl"
     void start(State next, LPTHREAD_START_ROUTINE fn) {
         state = next;
         ui.dirty = true;
         message.clear();
-        session->worker = CreateThread(nullptr, 0, fn, next == Scanning ? (void*)&catalog : (void*)session, 0, nullptr);
+        session->worker = CreateThread(nullptr, 0, fn, next == Scanning ? (void*)&catalog : next==Deleting ? (void*)&session->deletion : (void*)session, 0, nullptr);
         if (!session->worker) {
             state = Ready;
             message = L"Could not start a worker thread.";
@@ -411,19 +445,26 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             message = L"Windows closed the Android session. Reopen the app to pick again.";
             return S_OK;
         }
-        if (active() || state == Finished || state == Copying) return S_OK;
+        ComPtr<A::Activation::IProtocolActivatedEventArgs> protocol;
+        if(SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&protocol)))){
+            if(state==Ready||state==Scanning)takeTicket();
+            return S_OK;
+        }
         ComPtr<A::Activation::ILaunchActivatedEventArgs> launched;
         if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&launched)))) {
             HString id;
             CHECK(launched->get_TileId(id.GetAddressOf()));
             wstring key = id.Get() ? id.GetRawBuffer(nullptr) : L"";
-            if (key.find(L"apk") == 0 && (state == Ready || state == Scanning)) {
+            if(tileKey(key)){
+                if(active()||state==Finished){switchTo(key);return S_OK;}
+                DeleteFileW(ticket().c_str());
                 pendingTile = key;
                 openTile();
-            }
+            }else if(state==Ready||state==Scanning)takeTicket();
             return S_OK;
         }
-        if (tileOp || state == Inspecting || state == Checking) return S_OK;
+        if(active()||state==Finished||state==Copying)return S_OK;
+        if (tileOp || state == Deleting || state == Inspecting || state == Checking) return S_OK;
         ComPtr<A::Activation::IFileActivatedEventArgs> opened;
         ComPtr<S::IStorageFile> file;
         if (picked) {
@@ -455,7 +496,13 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
     }
     void tick() {
         if (networkDirty) network.update();
-        if (active() && !ui.frames) {
+        if(active()){
+            if(!deferredTile.empty()&&!session->store.busy()){
+                wstring next;next.swap(deferredTile);switchTo(next);return;
+            }
+            updatePrompt();
+        }
+        if (active() && !ui.frames&&!watchdog.seen) {
             unsigned seconds = unsigned((GetTickCount64()-startedAt)/1000);
             if (seconds != elapsed) { elapsed = seconds; ui.dirty = true; }
             if (!sampled && state == Playing && elapsed >= 15 && megler_running()) {
@@ -478,6 +525,14 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             if (WaitForSingleObjectEx(session->worker, 0, FALSE) != WAIT_OBJECT_0) return;
             CloseHandle(session->worker);
             session->worker = nullptr;
+            if(state==Deleting){
+                auto& d=session->deletion;
+                if(d.removed)catalog.items.erase(catalog.items.begin()+d.index);
+                state=Ready;details=confirming=false;
+                message=d.result;noticeUntil=GetTickCount64()+5500;
+                scroll=std::min(scroll,limitScroll());ui.dirty=true;
+                openTile();return;
+            }
             if (state == Scanning) {
                 state = Ready;
                 for (size_t i=3; i<catalog.items.size(); ++i)
@@ -510,7 +565,9 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 }
                 session->width = ui.widthPx;
                 session->height = ui.heightPx;
+                if(!pendingTile.empty()){openTile();return;}
                 startedAt = GetTickCount64();
+                watchdog.reset(startedAt);
                 start(Starting, Session::launch);
                 // The guest owns its APK path and report. There is no return to
                 // the library in this process once launching has succeeded.
@@ -561,7 +618,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             ui.dirty = true;
         }
         if (state == Playing) {
-            updateDisplay();
+            if(!modal())updateDisplay();
             auto& guest = session->guestPicker;
             if (guest.current() == GuestPicker::Requested) {
                 cancelTouches();
@@ -571,6 +628,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             if (FAILED(hr)) guest.failed(hr);
             ui.frame();
             if (ui.frames && showingStartup) closeStartup();
+            if(modal())return;
             session->keyboard.update(ui);
         }
     }
@@ -656,7 +714,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         }
     }
     void paint() {
-        if (state == Playing && ui.frames) {
+        if (state == Playing && ui.frames && !modal()) {
             if (session->safeStart) ui.nonblocking = false;
             ui.uploadFrame();
             if (session->keyboard.visible) {
@@ -683,8 +741,10 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         if (state == Ready) drawLibrary();
         else {
             ui.label(L"MEGLER",18,24,15,ui.ink());
-            ui.label(L"0.1.957.30",253,24,14,ui.muted(),90);
-            if (state == Finished || showingStartup) {
+            ui.label(L"0.2.0.0",253,24,14,ui.muted(),90);
+            if(modal())drawPrompt();
+            else if(active()&&watchdog.seen&&!ui.frames)ui.label(L"Waiting for the app…",18,140,24,ui.ink());
+            else if (state == Finished || showingStartup) {
                 showExit();
             } else if (active()) {
                 char stage[sizeof(launchStage)], method[sizeof(launchMethod)];
@@ -699,7 +759,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 if (elapsed >= 10 && method[0]) ui.label(wide(method),18,252,16,ui.muted(),324,12);
                 if (sampled) command(L"startup details",18,ui.height-77,324);
             } else {
-                ui.label(state == Scanning ? L"Loading apps…" : state == Copying ? L"Copying APK…" : (state == Checking || state == Inspecting) ? L"Reading APK…" :
+                ui.label(state==Deleting ? L"Removing app…" : state == Scanning ? L"Loading apps…" : state == Copying ? L"Copying APK…" : (state == Checking || state == Inspecting) ? L"Reading APK…" :
                          L"Starting app…", 20, 160, 20, ui.ink());
             }
         }
@@ -796,11 +856,13 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         CHECK(window->get_Bounds(&bounds));
         if (bounds.Width <= 0 || bounds.Height <= 0) return S_OK;
         float x = pos.X * 360 / bounds.Width, y = pos.Y * ui.height / bounds.Height;
-        if (state == Finished || (state==Playing && !ui.frames && sampled)) {
+        if(modal())promptInput(phase,id,x,y);
+        else if (state == Finished || (state==Playing && !ui.frames && sampled)) {
             reportInput(phase,id,x,y);
         } else if (state == Playing && megler_running()) {
             UINT64 stamp = 0;
             p->get_Timestamp(&stamp);
+            if(phase==0&&!session->keyboard.visible)watchdog.input(GetTickCount64(),mg_wp81_input_polls());
             input(args, phase, id, stamp, pos, bounds);
         } else if (state == Ready) {
             libraryInput(phase,id,x,y);
@@ -822,6 +884,8 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 boolean shown = false;
                 e->get_Visible(&shown);
                 visible = shown;
+                if(returning)return S_OK;
+                watchdog.reset(GetTickCount64());
                 if (shown && canRun) ui.readTheme();
                 if (!shown) { tracking = false; ui.retries = 0; }
                 if (!shown && state == Playing) cancelTouches();
@@ -837,7 +901,8 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         CHECK(RoGetActivationFactory(HS(L"Windows.Phone.UI.Input.HardwareButtons"), IID_PPV_ARGS(&buttons)));
         CHECK(buttons->add_BackPressed(Callback<F::IEventHandler<B::BackPressedEventArgs*>>(
             [this](IInspectable*, B::IBackPressedEventArgs* e) -> HRESULT {
-                if (tileOp) return e->put_Handled(true);
+                if (tileOp||state==Deleting) return e->put_Handled(true);
+                if(modal()){promptAction(watchdog.alert);return e->put_Handled(true);}
                 if (showingStartup) {
                     closeStartup();
                     return e->put_Handled(true);
@@ -876,6 +941,7 @@ public:
         CHECK(app->add_Suspending(Callback<F::IEventHandler<A::SuspendingEventArgs*>>(
             [this](IInspectable*, A::ISuspendingEventArgs*) -> HRESULT {
                 suspended = true;
+                if(returning)return S_OK;
                 if (state == Playing) {
                     cancelTouches();
                     megler_set_paused(true);
@@ -890,6 +956,8 @@ public:
         return app->add_Resuming(Callback<F::IEventHandler<IInspectable*>>(
             [this](IInspectable*, IInspectable*) -> HRESULT {
                 suspended = false;
+                if(returning)return S_OK;
+                watchdog.reset(GetTickCount64());
                 if (canRun) ui.readTheme();
                 InterlockedExchange(&networkDirty,1);
                 ui.dirty = true;
@@ -912,8 +980,9 @@ public:
         ComPtr<U::ICoreDispatcher> dispatcher;
         CHECK(window->get_Dispatcher(&dispatcher));
         while (!closed) {
-            CHECK(dispatcher->ProcessEvents(visible && !suspended ? U::CoreProcessEventsOption_ProcessAllIfPresent :
+            CHECK(dispatcher->ProcessEvents(returning||(visible && !suspended) ? U::CoreProcessEventsOption_ProcessAllIfPresent :
                                                       U::CoreProcessEventsOption_ProcessOneAndAllPending));
+            if(returning){pollHandoff();continue;}
             if (!visible || suspended || closed) continue;
             if (ui.retries) {
                 Sleep(1);

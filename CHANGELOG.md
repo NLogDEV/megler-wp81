@@ -1,0 +1,16 @@
+# Megler for Windows Phone 8.1
+
+## 0.2.0.0
+
+- **Store installs** — Approve APK or split APK requests inside Megler. Check the package ID before updating.
+- **Unresponsive apps** — Choose **wait** or **close** if startup stalls or an app stops responding to touch.
+- **Start tiles** — Install Megler Switch alongside Megler to open another pinned app in a fresh session.
+- **Delete app** — Removing the last copy now clears private data and caches. The original APK and shared downloads stay.
+- **Packaging** — Both ARM packages ship unsigned. See [signing instructions](docs/BUILD.md#signing).
+
+## 0.1.957.30
+
+- Released launcher icons and unused graphics buffers sooner.
+- Cleaned up timers, event loops and incomplete DEX cache writes.
+
+[Earlier changes and tests](https://github.com/NLogDEV/megler-wp81/blob/v0.1.957.30/docs/WP81.md) · [Releases](https://github.com/NLogDEV/megler-wp81/releases)

@@ -51,14 +51,18 @@
             } while (FindNextFileW(it, &info));
             FindClose(it);
         }
+        catalog.storeRoot=dataDir;
         state = Ready;
         message.clear();
         ui.dirty = true;
-        if (list.size() > 3 || !catalog.startupRoot.empty()) start(Scanning, Catalog::scan);
+        start(Scanning, Catalog::scan);
     }
     void launch(size_t i, State next = Inspecting, bool safeStart = false) {
         if (i >= catalog.items.size() || state != Ready || tileOp) return;
         selected = i;
+        session->tile=catalog.items[i].id;
+        session->splits=utf8(catalog.items[i].splits());
+        session->catalog=next==Inspecting?&catalog:nullptr;
         session->apk = utf8(catalog.items[i].path);
         session->report = {};
         session->safeStart = safeStart;
@@ -131,6 +135,10 @@
         ComPtr<F::IUriRuntimeClass> logo;
         CHECK(RoGetActivationFactory(HS(L"Windows.UI.StartScreen.SecondaryTile"), IID_PPV_ARGS(&factory)));
         CHECK(RoGetActivationFactory(HS(L"Windows.Foundation.Uri"), IID_PPV_ARGS(&uris)));
+        if(e.store&&!e.pixels.empty()){
+            auto png=Entry::read(e.cache(L".png"),256<<10);
+            if(!png.empty())Entry::save(dataDir+L"\\"+e.id+L".png",png.data(),DWORD(png.size()));
+        }
         wstring uri = e.pixels.empty() ? L"ms-appx:///Assets/Square150x150Logo.png" :
                       L"ms-appdata:///local/" + e.id + L".png";
         CHECK(uris->CreateUri(HStringReference(uri.c_str()).Get(), &logo));
@@ -143,22 +151,10 @@
         return tile->RequestCreateAsync(&tileOp);
     }
     void eraseCopy() {
-        const auto& e = catalog.items[selected];
-        if (e.demo || selected < 3 || e.path != dataDir + L"\\" + e.subtitle) return;
-        if (!DeleteFileW(e.path.c_str())) {
-            confirming = false;
-            message = L"Could not delete this copy.";
-            return;
-        }
-        DeleteFileW(e.cache(L".name").c_str());
-        DeleteFileW(e.cache(L".png").c_str());
-        // The DEX cache truncates the basename at 100 UTF-8 bytes. Avoid
-        // ambiguous prefixes shared by two long APK names.
-        if (utf8(e.subtitle).size() <= 100) clearDexFiles(dataDir, e.subtitle);
-        catalog.items.erase(catalog.items.begin()+selected);
-        scroll = std::min(scroll, limitScroll());
-        details = confirming = false;
-        message.clear();
+        if(selected<3||selected>=catalog.items.size()||state!=Ready)return;
+        confirming=false;
+        session->deletion={&catalog,selected,dataDir};
+        start(Deleting,DeleteTask::run);
     }
     void changeTile(bool deleting) {
         removing = deleting;
@@ -225,7 +221,7 @@
             ui.label(e.subtitle,82,149,14,ui.muted(),262);
             if (confirming) {
                 if (remove) {
-                    ui.label(L"Delete the copy in Megler and unpin its tile? Your original APK and saved data will stay on the phone.",18,202,19,ui.ink(),320,6);
+                    ui.label(L"Delete this copy and its tile? Removing the last copy also erases its accounts, settings, files and cache. Your original APK stays. This cannot be undone.",18,202,19,ui.ink(),320,6);
                 } else {
                     ui.label(session->report.package,18,187,15,ui.highlight(),324,3);
                     ui.label(data ?
