@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Keep supported Java TextureView frames on the GPU. Speed up scaling and opaque rows when OpenGL needs CPU composition.
+- Avoid a full-frame copy during software H.264 playback. Reuse GPU slots after failed video conversions and check for a working HEVC decoder.
+- Fix missing textures on some Lumia GPUs and let WebRTC select a recordable EGL configuration.
 - [Install multiple apps](docs/WP81.md#import-from-your-phone) from **+ add app**. Mix standalone APKs, split sets and Android bundles. Review all apps before installing and check each result.
 - Restore disabled Android framework animations for all apps, including store installs and safe start.
 - Detect bundles sent as APKs by stores. Show the reason for failed installs, including missing splits and unsupported processors.

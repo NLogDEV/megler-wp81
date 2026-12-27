@@ -36,11 +36,15 @@ done
 
 The [packager](../app/WP81/package.py) checks hashes before extracting the upstream runtime, demos and ANGLE. The unsigned outputs are `Megler_WP81_ARM.appx` and `MeglerSwitch_WP81_ARM.appx` under `build/wp81`.
 
+## Framework overlays
+
 The framework overlays ship prebuilt. If you edit [build_overlays.py](../app/WP81/build_overlays.py), regenerate them with Java, smali and baksmali 2.5.2 and their dependencies. Update the corresponding hashes in `verify.py` and rebuild the packages.
 
 ```bash
 python app/WP81/build_overlays.py build/wp81/Megler_0.1.0.957_ARM.appx '/path/to/smali-jars/*'
 ```
+
+For [Java EGL changes](../core/framework-overlay/javax/microedition/khronos/egl/MeglerEGL.java), point `ECJ`, `R8` and `ANDROID_JAR` at ECJ 3.40.0, R8 8.3.37 and an Android SDK platform jar. Run `sh app/WP81/egl/build.sh` to rebuild `phone-egl.dex`. The [reader overlay](../app/WP81/reader/build.sh) uses the same ECJ and R8 jars.
 
 ## Signing
 

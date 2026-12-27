@@ -21,7 +21,7 @@ Run compatible Android APKs on an ARM Windows Phone 8.1 device. This experimenta
   </tr>
 </table>
 
-[Downloads](https://github.com/NLogDEV/megler-wp81/releases) · [Phone guide](docs/WP81.md) · [Build and sign](docs/BUILD.md) · [Changelog](CHANGELOG.md)
+[Downloads](https://github.com/NLogDEV/megler-wp81/releases) · [Phone guide](docs/WP81.md) · [Build and sign](docs/BUILD.md) · [Repository map](docs/STRUCTURE.md) · [Changelog](CHANGELOG.md)
 
 ## Get started
 
@@ -37,7 +37,7 @@ Run compatible Android APKs on an ARM Windows Phone 8.1 device. This experimenta
 - Windows Phone launcher, Start tiles, file picker, hardware Back and paged crash reports
 - System theme, reduced motion, rotation lock and fullscreen video rotation
 - Experimental store installs, including split APKs, with a confirmation prompt
-- [Install multiple APKs, split sets and bundles](docs/WP81.md#import-from-your-phone) from **+ add app** in 0.2.0.1
+- [Install multiple APKs, split sets and bundles](docs/WP81.md#import-from-your-phone) from **+ add app** since 0.2.0.1
 
 ## Limitations
 

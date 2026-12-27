@@ -1,0 +1,47 @@
+# Repository map
+
+[Home](../README.md) · [Build and sign](BUILD.md) · [Phone guide](WP81.md)
+
+Start in [App.cpp](../app/WP81/App.cpp) for the phone UI or [megler.h](../core/include/megler.h) for the callbacks between the UI and the Android runtime. The [ARM build script](../tools/build-wp81.py) lists the sources that ship on WP8.1.
+
+## Where to make a change
+
+| Area | Start here |
+| --- | --- |
+| Launcher, installs and updates | [Launcher.inl](../app/WP81/Launcher.inl) draws the library. [Import.inl](../app/WP81/Import.inl) handles the file picker. [Store.h](../app/WP81/Store.h) stages and installs packages. |
+| APKs, splits and bundles | [core/src/apk](../core/src/apk) reads manifests, resources, icons and archives. |
+| Session and Start tiles | [PhoneSession.h](../app/WP81/PhoneSession.h) holds session rules. [Handoff.cpp](../app/WP81/Handoff.cpp) runs in the optional Megler Switch package. |
+| Android startup | [mg_run.c](../core/src/run/mg_run.c) selects the driver. [mg_java.c](../core/src/drivers/mg_java.c) loads the phone overrides and starts Java apps. |
+| Java speed and memory | [core/src/dvm](../core/src/dvm) contains the interpreter, JIT, heap and garbage collector. |
+| Native libraries | [elf](../core/src/elf) and [ld](../core/src/ld) load libraries. [arm](../core/src/arm) handles ARM code. [bionic](../core/src/bionic) and [ndk](../core/src/ndk) implement Android interfaces. |
+| Windows services | [mg_host_win32.c](../core/src/host/mg_host_win32.c) implements memory, threads and files. [mg_host_win32_sockets.inc](../core/src/host/mg_host_win32_sockets.inc) handles sockets. |
+
+## Follow a frame
+
+- **Canvas and text** pass through [mg_java_gfx.c](../core/src/drivers/mg_java_gfx.c) to [GfxHost.cpp](../app/Megler/player/GfxHost.cpp) for Direct2D and DirectWrite.
+- **OpenGL ES** uses [mg_java_gl.c](../core/src/drivers/mg_java_gl.c) and [mg_egl.c](../core/src/ndk/mg_egl.c). A TextureView can share an ANGLE texture. The CPU compositor handles SurfaceView layers and keeps their last frames.
+- **Video** uses [MediaHost.cpp](../app/Megler/player/MediaHost.cpp) for MediaPlayer files and [CodecHost.cpp](../app/Megler/player/CodecHost.cpp) for MediaCodec packets. [PhoneAvc.h](../app/WP81/PhoneAvc.h) provides the software H.264 fallback. Its planes expire on the next decode, so queued pictures need their own storage.
+- **Display** ends in [Output.cpp](../app/WP81/Output.cpp). Only the view thread presents the swap chain. [PhoneDisplay.h](../app/WP81/PhoneDisplay.h) handles rotation and repairs partial CPU frames. Never assume a newly flipped buffer holds the previous screen.
+
+## What ships
+
+[package.py](../app/WP81/package.py) pulls the pinned 0.1.0.957 ARM runtime and ANGLE, then adds the phone binaries and `phone-*.dex` overrides. Editing [framework sources](../core/framework-overlay) alone does not change the installed app. [Rebuild the affected overlay](BUILD.md#framework-overlays) and verify its hash.
+
+The fork reuses three hosts from [app/Megler/player](../app/Megler/player). The other platform shells, [ANGLE patches](../angle) and [Mesa drivers](../drivers) are upstream resources. Generated ARM objects and both unsigned packages go in `build/wp81/`.
+
+## Upstream compatibility
+
+The 0.2.0.2 test build takes selected changes through [Megler 0.1.0.1014](https://github.com/Computershik73/megler-w10m/commit/30dbf05f85b297490da3b594f516e9edd92b004c). Keep the runtime pin in mind when porting more.
+
+| Change | WP8.1 status |
+| --- | --- |
+| [TextureView](https://github.com/Computershik73/megler-w10m/commit/31458352) | The phone EGL overlay shares GPU frames when possible and keeps a CPU fallback. |
+| [Video textures](https://github.com/Computershik73/megler-w10m/commit/848fece1) | The existing hardware buffer and external texture paths request a single level from ANGLE to avoid unused mipmaps. |
+| [VP8 and VP9](https://github.com/Computershik73/megler-w10m/commit/6d5c42c2) | Deferred pending an ARM libvpx build and Android codec registration. |
+| [Chromium video layers](https://github.com/Computershik73/megler-w10m/commit/3a7a21ec) | Deferred until the image reader, SurfaceControl and Direct3D hosts can share the same buffers. |
+
+## Check a change
+
+- [app/WP81](../app/WP81) has phone tests for display, caches, installation, H.264 and packaged ARM code.
+- [core/tests](../core/tests) has the runtime tests and [Android test apps](../core/tests/app). Use [build-tests.sh](../tools/build-tests.sh) to list jobs or run selected groups.
+- For renderer changes, test scrolling, rotation, fullscreen video and resume on a phone. The test graphics driver can compare pixels but cannot measure device frame pacing.
