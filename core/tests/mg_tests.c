@@ -47,6 +47,7 @@
 #include "../src/bionic/mg_fd.h"
 #include "../src/drivers/mg_agsl.h"
 #include "../src/drivers/mg_java.h"
+#include "../src/drivers/mg_yuv420.h"
 #include "../src/dvm/mg_dvm.h"
 #include "../src/mg_core.h"
 #include "../src/host/mg_host.h"
@@ -9344,8 +9345,9 @@ static void test_codec_sound(void)
  */
 static void test_codec_nv12_exact(void)
 {
-    static const int widths[] = { 2, 16, 18, 34, 64, 70 };
+    static const int widths[] = { 1, 2, 15, 16, 17, 18, 34, 64, 69, 70 };
     u8 y[70 * 5], uv[70 * 3], out[70 * 5 * 4];
+    u8 u[39 * 3], v[39 * 3], planar[5 * 289];
     megler_codec_picture p;
     u32 seed = 12345;
     int wi, mode, i, bad = 0;
@@ -9353,6 +9355,11 @@ static void test_codec_nv12_exact(void)
     for (i = 0; i < (int)sizeof(uv); i++) uv[i] = (u8)((seed = seed * 1103515245u + 12345u) >> 16);
     /* (The ends of the ranges too, where the sums clamp.) */
     y[0] = 0, y[1] = 255, uv[0] = 0, uv[1] = 255, uv[2] = 255, uv[3] = 0;
+    for (i = 0; i < 35 * 3; ++i) {
+        int offset = (i / 35) * 39 + i % 35;
+        u[offset] = uv[2 * i];
+        v[offset] = uv[2 * i + 1];
+    }
     for (wi = 0; wi < (int)MG_COUNT(widths); wi++)
         for (mode = 0; mode < 4; mode++) {
             const int w = widths[wi], h = 5;
@@ -9374,6 +9381,22 @@ static void test_codec_nv12_exact(void)
             if (!mg_mcodec_render(&p, out, w, h, w * 4)) {
                 bad++;
                 continue;
+            }
+            /* The synchronous player consumes padded OpenH264 planes.
+             * Match MediaCodec for both output orders, without touching padding. */
+            const mg_yuv420 image = {w, h, 70, 39, y, u, v, b709, full};
+            for (int rgba = 0; rgba <= 1; ++rgba) {
+                memset(planar, 0xa5, sizeof(planar));
+                mg_yuv420_render(&image, planar, 289, rgba != 0);
+                for (py = 0; py < h; ++py) {
+                    for (px = 0; px < w; ++px) {
+                        const u8 *a = out + (py * w + px) * 4;
+                        const u8 *b = planar + py * 289 + px * 4;
+                        if (b[0] != a[rgba ? 2 : 0] || b[1] != a[1] || b[2] != a[rgba ? 0 : 2] || b[3] != 255) bad++;
+                    }
+                    for (int k = w * 4; k < 289; ++k)
+                        if (planar[py * 289 + k] != 0xa5) bad++;
+                }
             }
             for (py = 0; py < h; py++)
                 for (px = 0; px < w; px++) {

@@ -44,10 +44,10 @@ def build(args):
         obj = objects / (src.as_posix().replace('/', '_') + '.obj')
         if src.suffix == '.c':
             mode = ['/TC', '/std:c11', '/Icore/third_party/zlib', '/Icore/third_party/libxaac']
-            # Prioritize the interpreter and collector's inner loops. Keep
-            # cold services and the rest of the binary optimized for size.
+            # Optimize the VM and per-pixel loops for speed. Keep the rest small.
             if src.parent in (webp, Path('core/src/webp')) or src.stem in {
-                    'mg_dvm_interp', 'mg_dvm_object', 'mg_dvm_gc', 'mg_dvm_heap', 'mg_java_gfx'}:
+                    'mg_dvm_interp', 'mg_dvm_object', 'mg_dvm_gc', 'mg_dvm_heap',
+                    'mg_java_gfx', 'mg_java_gl', 'mg_java_media'}:
                 mode.append('/O2')
         else:
             mode = ['/std:c++17', '/D_HAS_EXCEPTIONS=0', '/Icore/include', '/Iapp/Megler']

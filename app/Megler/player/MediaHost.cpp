@@ -79,7 +79,7 @@ struct MediaHost::Film {
 
 #ifdef MG_WP81
     std::unique_ptr<PhoneAvc> avc;
-    std::vector<uint8_t> header, pixels;
+    std::vector<uint8_t> header;
     bool firstUnit = true, draining = false;
 
     // A file played via MediaPlayer bypasses MediaCodec. Let MF demux it
@@ -109,8 +109,9 @@ struct MediaHost::Film {
 
     int readAvc(uint8_t* rgba, int64_t* timeUs, int bitmapStride) {
         for (int tries=0; tries<2000; ++tries) {
-            megler_codec_picture frame{};
-            int result=0;
+            mg_yuv420 frame{};
+            int64_t pts = 0;
+            int result = 0;
             if (!draining) {
                 DWORD flags=0;
                 LONGLONG time=0;
@@ -128,23 +129,31 @@ struct MediaHost::Film {
                     if (firstUnit && !header.empty()) {
                         auto unit=header;
                         unit.insert(unit.end(),data,data+length);
-                        result=avc->decode(unit.data(),unit.size(),time/10,pixels,frame);
-                    } else result=avc->decode(data,length,time/10,pixels,frame);
+                        result = avc->decodePlanes(unit.data(), unit.size(), time / 10, frame, pts);
+                    } else result = avc->decodePlanes(data, length, time / 10, frame, pts);
                     firstUnit=false;
                 } else result=-1;
                 buffer->Unlock();
             } else {
-                result=avc->decode(nullptr,0,0,pixels,frame);
+                result = avc->decodePlanes(nullptr, 0, 0, frame, pts);
                 if (!result) return 0;
             }
-            if (result<0) return -1;
-            if (!result || (skipVideoUntilUs>=0 && frame.time_us+frameUs/2<skipVideoUntilUs)) continue;
-            if ((frame.width|frame.height)&1) return -1;
-            skipVideoUntilUs=-1;
-            frameWidth=frame.width;
-            frameHeight=frame.height;
-            copyPicture(frame.data,frame.stride,rgba,bitmapStride);
-            *timeUs=frame.time_us;
+            if (result < 0) return -1;
+            if (!result || (skipVideoUntilUs >= 0 && pts + frameUs / 2 < skipVideoUntilUs)) continue;
+            if ((frame.width | frame.height) & 1) return -1;
+            skipVideoUntilUs = -1;
+            frameWidth = frame.width;
+            frameHeight = frame.height;
+
+            // Convert before the next decode. Skipped frames never touch the
+            // bitmap, and the decoder's padded planes need no NV12 staging.
+            frame.width = std::min(width, frameWidth);
+            frame.height = std::min(height, frameHeight);
+            const int step = bitmapStride ? bitmapStride : width * 4;
+            if (frame.width < width || frame.height < height)
+                for (int y = 0; y < height; ++y) memset(rgba + size_t(y) * step, 0, size_t(width) * 4);
+            mg_yuv420_render(&frame, rgba, step, bitmapStride == 0);
+            *timeUs = pts;
             ++pictures;
             return 1;
         }

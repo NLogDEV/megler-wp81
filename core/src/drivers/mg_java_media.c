@@ -40,6 +40,7 @@
 #include "../host/mg_host.h"
 #include "../xaac/mg_xaac.h"
 #include "mg_java_gfx.h"
+#include "mg_yuv420.h"
 
 #define N(name) static void name(mg_jcall *c)
 
@@ -929,7 +930,7 @@ i32 mg_mcodec_size(mg_mcodec *c)
 static u8 clamp8(i32 v) { return (u8)(v < 0 ? 0 : v > 255 ? 255 : v); }
 
 /*
- * NV12 to the bitmaps' B, G, R, A: Y'CbCr to R'G'B' with the factors in 256ths, BT.601 or BT.709, video range (luma 16 to
+ * NV12 or I420 to the bitmap's B, G, R, A: Y'CbCr to R'G'B' with the factors in 256ths, BT.601 or BT.709, video range (luma 16 to
  * 235) or full. What the stream does not say is what Android takes: BT.601 under 720 lines, BT.709 from there. Each
  * luma's term (with the rounding) and each chroma's come from tables of 256, a block of 2 x 2 pixels shares its chroma's,
  * and a sum is brought into 0..255 by a table as well, as (sum >> 8) + 384 can only be 95 to 931. The pixels are the same
@@ -958,29 +959,36 @@ static inline void put_bgra(u8 *d, const u8 *clip, i32 l, i32 r, i32 g, i32 b)
 #endif
 
 #if MG_MEDIA_NEON
-static inline uint8x8_t nv12_channel(int32x4_t l0, int32x4_t l1, int32x4_t c0, int32x4_t c1)
+static inline uint8x8_t yuv_channel(int32x4_t l0, int32x4_t l1, int32x4_t c0, int32x4_t c1)
 {
     return vqmovn_u16(vcombine_u16(vqshrun_n_s32(vaddq_s32(l0, c0), 8), vqshrun_n_s32(vaddq_s32(l1, c1), 8)));
 }
 
 /* Eight pixels: luma (s16, Y - y0), the pairs' chroma terms (s32, one each for two pixels) widened to the pixels. */
-static inline void nv12_eight(u8 *d, int16x8_t yy, i32 ky, int32x4_t rlo, int32x4_t rhi, int32x4_t glo, int32x4_t ghi, int32x4_t blo, int32x4_t bhi)
+static inline void yuv_eight(u8 *d, int16x8_t yy, i32 ky, int32x4_t rlo, int32x4_t rhi, int32x4_t glo, int32x4_t ghi, int32x4_t blo, int32x4_t bhi)
 {
     const int32x4_t half = vdupq_n_s32(128);
     int32x4_t l0 = vaddq_s32(vmull_n_s16(vget_low_s16(yy), (int16_t)ky), half), l1 = vaddq_s32(vmull_n_s16(vget_high_s16(yy), (int16_t)ky), half);
     uint8x8x4_t o;
-    o.val[0] = nv12_channel(l0, l1, blo, bhi);
-    o.val[1] = nv12_channel(l0, l1, glo, ghi);
-    o.val[2] = nv12_channel(l0, l1, rlo, rhi);
+    o.val[0] = yuv_channel(l0, l1, blo, bhi);
+    o.val[1] = yuv_channel(l0, l1, glo, ghi);
+    o.val[2] = yuv_channel(l0, l1, rlo, rhi);
     o.val[3] = vdup_n_u8(255);
     vst4_u8(d, o);
 }
 
-static i32 nv12_row_neon(const u8 *row0, const u8 *row1, const u8 *uv, u8 *d0, u8 *d1, i32 w, i32 ky, i32 y0, i32 rv, i32 gu, i32 gv, i32 bu)
+static i32 yuv_row_neon(const u8 *row0, const u8 *row1, const u8 *uv, const u8 *v_plane,
+                        u8 *d0, u8 *d1, i32 w, i32 ky, i32 y0, i32 rv, i32 gu, i32 gv, i32 bu, bool rgba)
 {
     i32 x = 0;
     for (; x + 16 <= w; x += 16) {
-        uint8x8x2_t c = vld2_u8(uv + x);       /* 8 pairs: U, V */
+        uint8x8x2_t c;
+        if (v_plane) {
+            c.val[0] = vld1_u8(uv + x / 2);
+            c.val[1] = vld1_u8(v_plane + x / 2);
+        } else {
+            c = vld2_u8(uv + x);
+        }
         int16x8_t u = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(c.val[0])), vdupq_n_s16(128));
         int16x8_t v = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(c.val[1])), vdupq_n_s16(128));
         int32x4_t r[2], g[2], b[2];
@@ -989,15 +997,22 @@ static i32 nv12_row_neon(const u8 *row0, const u8 *row1, const u8 *uv, u8 *d0, u
         g[0] = vnegq_s32(vmlal_n_s16(vmull_n_s16(vget_low_s16(u), (int16_t)gu), vget_low_s16(v), (int16_t)gv));
         g[1] = vnegq_s32(vmlal_n_s16(vmull_n_s16(vget_high_s16(u), (int16_t)gu), vget_high_s16(v), (int16_t)gv));
         b[0] = vmull_n_s16(vget_low_s16(u), (int16_t)bu), b[1] = vmull_n_s16(vget_high_s16(u), (int16_t)bu);
+        if (rgba) {
+            for (k = 0; k < 2; ++k) {
+                int32x4_t tmp = r[k];
+                r[k] = b[k];
+                b[k] = tmp;
+            }
+        }
         for (k = 0; k < 2; k++) {
             /* (Pairs 4k..4k+3: each term twice, for the pair's two pixels.) */
             int32x4x2_t rr = vzipq_s32(r[k], r[k]), gg = vzipq_s32(g[k], g[k]), bb = vzipq_s32(b[k], b[k]);
             int16x8_t y;
             y = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(row0 + x + 8 * k))), vdupq_n_s16((int16_t)y0));
-            nv12_eight(d0 + 4 * (size_t)(x + 8 * k), y, ky, rr.val[0], rr.val[1], gg.val[0], gg.val[1], bb.val[0], bb.val[1]);
+            yuv_eight(d0 + 4 * (size_t)(x + 8 * k), y, ky, rr.val[0], rr.val[1], gg.val[0], gg.val[1], bb.val[0], bb.val[1]);
             if (row1) {
                 y = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(row1 + x + 8 * k))), vdupq_n_s16((int16_t)y0));
-                nv12_eight(d1 + 4 * (size_t)(x + 8 * k), y, ky, rr.val[0], rr.val[1], gg.val[0], gg.val[1], bb.val[0], bb.val[1]);
+                yuv_eight(d1 + 4 * (size_t)(x + 8 * k), y, ky, rr.val[0], rr.val[1], gg.val[0], gg.val[1], bb.val[0], bb.val[1]);
             }
         }
     }
@@ -1005,9 +1020,10 @@ static i32 nv12_row_neon(const u8 *row0, const u8 *row1, const u8 *uv, u8 *d0, u
 }
 #endif
 
-static void nv12_to_bgra(const megler_codec_picture *p, u8 *dst, i32 w, i32 h, i32 stride)
+void mg_yuv420_render(const mg_yuv420 *p, u8 *dst, int stride, bool rgba)
 {
-    bool b709 = p->matrix == MEGLER_CODEC_BT709 || (p->matrix != MEGLER_CODEC_BT601 && p->height >= 720);
+    const bool b709 = p->bt709;
+    const i32 w = p->width, h = p->height;
     i32 ky, rv, gu, gv, bu, y0, i, x, y;
     i32 lt[256], rt[256], gut[256], gvt[256], bt[256];
     u8 clip[1024];
@@ -1033,16 +1049,21 @@ static void nv12_to_bgra(const megler_codec_picture *p, u8 *dst, i32 w, i32 h, i
         for (i = 0; i < 1024; i++) clip[i] = clamp8(i - 384);
     }
     for (y = 0; y < h; y += 2) {
-        const u8 *row0 = p->data + (size_t)y * (size_t)p->stride, *row1 = row0 + p->stride;
-        const u8 *uv = p->chroma + (size_t)(y / 2) * (size_t)p->chroma_stride;
+        const size_t chroma_offset = (size_t)(y / 2) * p->chroma_stride;
+        const u8 *row0 = p->y + (size_t)y * p->stride, *row1 = row0 + p->stride;
+        const u8 *uv = p->u + chroma_offset;
+        const u8 *v_plane = p->v ? p->v + chroma_offset : NULL;
         u8 *d0 = dst + (size_t)y * (size_t)stride, *d1 = d0 + stride;
         bool second = y + 1 < h;
         x = 0;
 #if MG_MEDIA_NEON
-        x = nv12_row_neon(row0, second ? row1 : NULL, uv, d0, d1, w, ky, y0, rv, gu, gv, bu);
+        x = yuv_row_neon(row0, second ? row1 : NULL, uv, v_plane, d0, d1, w, ky, y0, rv, gu, gv, bu, rgba);
 #endif
         for (; x < w; x += 2) {
-            i32 r = rt[uv[x + 1]], g = -gut[uv[x]] - gvt[uv[x + 1]], b = bt[uv[x]];
+            const u8 u = v_plane ? uv[x / 2] : uv[x];
+            const u8 v = v_plane ? v_plane[x / 2] : uv[x + 1];
+            const i32 r = rgba ? bt[u] : rt[v], b = rgba ? rt[v] : bt[u];
+            const i32 g = -gut[u] - gvt[v];
             bool two = x + 1 < w;
             put_bgra(d0 + 4 * x, clip, lt[row0[x]], r, g, b);
             if (two) put_bgra(d0 + 4 * x + 4, clip, lt[row0[x + 1]], r, g, b);
@@ -1088,7 +1109,9 @@ bool mg_mcodec_render(const megler_codec_picture *p, void *bgra, i32 width, i32 
         }
         return true;
     }
-    nv12_to_bgra(p, (u8 *)bgra, w, h, stride);
+    const bool b709 = p->matrix == MEGLER_CODEC_BT709 || (p->matrix != MEGLER_CODEC_BT601 && p->height >= 720);
+    const mg_yuv420 frame = {w, h, p->stride, p->chroma_stride, p->data, p->chroma, NULL, b709, p->full_range};
+    mg_yuv420_render(&frame, (u8 *)bgra, stride, false);
     return true;
 }
 
