@@ -1,5 +1,11 @@
 # Megler for Windows Phone 8.1
 
+## Unreleased
+
+- [Import Android bundles or a base APK with its splits](docs/WP81.md#import-from-your-phone) from **+ add app**. Expansion files stay in staging until approval.
+- Detect bundles sent as APKs by stores. Show the reason for failed installs, including missing splits and unsupported processors.
+- Reduce screen copying, reuse text layouts and skip unnecessary APK scans. Speed up common Java string operations and socket polling.
+
 ## 0.2.0.0
 
 - **Store installs** — Approve APK or split APK requests inside Megler. Check the package ID before updating.
