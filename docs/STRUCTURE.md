@@ -14,14 +14,15 @@ Start in [App.cpp](../app/WP81/App.cpp) for the phone UI or [megler.h](../core/i
 | Android startup | [mg_run.c](../core/src/run/mg_run.c) selects the driver. [mg_java.c](../core/src/drivers/mg_java.c) loads the phone overrides and starts Java apps. |
 | Java speed and memory | [core/src/dvm](../core/src/dvm) contains the interpreter, JIT, heap and garbage collector. |
 | Native libraries | [elf](../core/src/elf) and [ld](../core/src/ld) load libraries. [arm](../core/src/arm) handles ARM code. [bionic](../core/src/bionic) and [ndk](../core/src/ndk) implement Android interfaces. |
+| Settings | [Settings.inl](../app/WP81/Settings.inl) saves [PhoneSettings.h](../app/WP81/PhoneSettings.h) values in LocalSettings. [DnsOverHttps.inl](../app/WP81/DnsOverHttps.inl) sends HTTPS requests. [PhoneDns.h](../app/WP81/PhoneDns.h) checks DNS replies. |
 | Device state | [DeviceState.inl](../app/WP81/DeviceState.inl) reads the calendar and battery. [PhoneBattery.h](../app/WP81/PhoneBattery.h) maps discharge estimates to Android status values. |
 | Windows services | [mg_host_win32.c](../core/src/host/mg_host_win32.c) implements memory, threads and files. [mg_host_win32_sockets.inc](../core/src/host/mg_host_win32_sockets.inc) handles sockets. |
 
 ## Follow a frame
 
 - **Canvas and text** pass through [mg_java_gfx.c](../core/src/drivers/mg_java_gfx.c) to [GfxHost.cpp](../app/Megler/player/GfxHost.cpp) for Direct2D and DirectWrite.
-- **OpenGL ES** uses [mg_java_gl.c](../core/src/drivers/mg_java_gl.c) and [mg_egl.c](../core/src/ndk/mg_egl.c). TextureView and SurfaceView can share ANGLE textures. For SurfaceView, the shell combines the last GL frame and Android views on the GPU. A refused texture switches the window to CPU composition on the same swap.
-- **Video** uses [MediaHost.cpp](../app/Megler/player/MediaHost.cpp) for MediaPlayer files and [CodecHost.cpp](../app/Megler/player/CodecHost.cpp) for MediaCodec packets. [PhoneAvc.h](../app/WP81/PhoneAvc.h) provides the software H.264 fallback. Its planes expire on the next decode, so queued pictures need their own storage.
+- **OpenGL ES** uses [mg_java_gl.c](../core/src/drivers/mg_java_gl.c) and [mg_egl.c](../core/src/ndk/mg_egl.c). TextureView and SurfaceView can share ANGLE textures. For SurfaceView, the shell combines the last GL frame and Android views on the GPU. If sharing fails, managed ES2 can alternate two pixel pack buffers for CPU composition. Other paths read synchronously.
+- **Video** uses [MediaHost.cpp](../app/Megler/player/MediaHost.cpp) for MediaPlayer files and [CodecHost.cpp](../app/Megler/player/CodecHost.cpp) for MediaCodec packets. [PhoneAvc.h](../app/WP81/PhoneAvc.h) provides the software H.264 fallback. [PhoneAvcRecovery.h](../app/WP81/PhoneAvcRecovery.h) bounds the compressed data retained for recovery if GPU conversion fails.
 - **Display** ends in [Output.cpp](../app/WP81/Output.cpp). Only the view thread presents the swap chain. [PhoneDisplay.h](../app/WP81/PhoneDisplay.h) handles rotation and repairs partial CPU frames. Never assume a newly flipped buffer holds the previous screen.
 
 ## What ships
@@ -32,10 +33,12 @@ The fork reuses three hosts from [app/Megler/player](../app/Megler/player). The 
 
 ## Upstream compatibility
 
-The 0.2.0.3 test build includes selected changes through [Megler 0.1.0.1014](https://github.com/Computershik73/megler-w10m/commit/30dbf05f85b297490da3b594f516e9edd92b004c). Keep the runtime pin in mind when porting more.
+The 0.2.0.4 test build includes selected changes through [Megler 0.1.0.1014](https://github.com/Computershik73/megler-w10m/commit/30dbf05f85b297490da3b594f516e9edd92b004c). Keep the runtime pin in mind when porting more.
 
 | Change | WP8.1 status |
 | --- | --- |
+| [Thread exit](https://github.com/Computershik73/megler-w10m/commit/46648d30) | Release Android thread state and remove ended Java threads from collector scans. |
+| [DNS server list](https://github.com/Computershik73/megler-w10m/commit/2be71c19) | Cache the Windows server list for one second. The Android framework stays pinned. |
 | [TextureView](https://github.com/Computershik73/megler-w10m/commit/31458352) | The phone EGL overlay shares GPU frames when possible and keeps a CPU fallback. |
 | [Video textures](https://github.com/Computershik73/megler-w10m/commit/848fece1) | The existing hardware buffer and external texture paths request a single level from ANGLE to avoid unused mipmaps. |
 | [VP8 and VP9](https://github.com/Computershik73/megler-w10m/commit/6d5c42c2) | Deferred pending an ARM libvpx build and Android codec registration. |

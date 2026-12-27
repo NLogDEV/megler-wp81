@@ -1,0 +1,33 @@
+#pragma once
+#include "megler.h"
+
+namespace phone {
+struct Provider {
+    const wchar_t* label;
+    const wchar_t* url;
+};
+
+inline constexpr Provider providers[] = {
+    {L"Phone default", nullptr},
+    {L"Cloudflare", L"https://cloudflare-dns.com/dns-query"},
+    {L"Google Public DNS", L"https://dns.google/dns-query"},
+    {L"Quad9", L"https://dns.quad9.net/dns-query"},
+};
+inline constexpr const wchar_t* logLevels[] = {
+    L"Debug", L"Info", L"Warnings", L"Errors", L"Off"
+};
+
+struct PhoneSettings {
+    unsigned provider = 0;
+    unsigned log = MEGLER_LOG_INFO;
+    static constexpr unsigned providerCount = sizeof(providers)/sizeof(providers[0]);
+    static constexpr unsigned levelCount = sizeof(logLevels)/sizeof(logLevels[0]);
+    bool writes(int level) const { return log <= MEGLER_LOG_ERROR && level >= int(log); }
+    unsigned encode() const { return 0x01000000u | (provider << 8) | log; }
+    static PhoneSettings decode(unsigned value) {
+        PhoneSettings s{(value >> 8) & 255, value & 255};
+        if (s.encode() != value || s.provider >= providerCount || s.log >= levelCount) return {};
+        return s;
+    }
+};
+}

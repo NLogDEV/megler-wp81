@@ -3,10 +3,17 @@
 #include "Keyboard.h"
 #include "PhoneSession.h"
 extern "C" unsigned mg_wp81_input_polls(void);
+extern "C" {
 #include "../../core/src/apk/mg_apk.h"
+}
 #include "PhoneDisplay.h"
 #include "PhoneCache.h"
 #include "PhoneBattery.h"
+#include "PhoneDns.h"
+#include "PhoneSettings.h"
+#include <windows.web.http.h>
+#include <windows.web.http.filters.h>
+#include <robuffer.h>
 #include <windows.globalization.h>
 #include <windows.ui.viewmanagement.h>
 #include "PhoneMedia.h"
@@ -74,11 +81,12 @@ static HRESULT path(S::IStorageFolder* folder, wstring& out) {
 static HANDLE logFile = INVALID_HANDLE_VALUE;
 static SRWLOCK logLock = SRWLOCK_INIT;
 static DWORD logBytes;
+static PhoneSettings settings;
 static char launchStage[96], launchMethod[240], launchStack[4096];
 static unsigned mainThread;
 static char lastTLS[420];
 static bool collectingMain;
-static void logLine(int, const char* s, void*) {
+static void logLine(int level, const char* s, void*) {
     if (!s) return;
     AcquireSRWLockExclusive(&logLock);
     // Preserve the host and final issuer only, never request URLs or headers.
@@ -109,7 +117,7 @@ static void logLine(int, const char* s, void*) {
         size_t used = strlen(launchStack);
         snprintf(launchStack+used,sizeof(launchStack)-used,"\n%s",s+10);
     }
-    if (logFile != INVALID_HANDLE_VALUE && logBytes < 4 * 1024 * 1024) {
+    if (settings.writes(level) && logFile != INVALID_HANDLE_VALUE && logBytes < 4 * 1024 * 1024) {
         DWORD n = 0;
         WriteFile(logFile, s, DWORD(strlen(s)), &n, nullptr);
         logBytes += n;
@@ -119,6 +127,7 @@ static void logLine(int, const char* s, void*) {
     ReleaseSRWLockExclusive(&logLock);
 }
 
+#include "DnsOverHttps.inl"
 #include "DeviceState.inl"
 
 // Deliver changes to Android's ConnectivityManager, including after resume.
@@ -141,6 +150,7 @@ struct Network {
     }
     void update() {
         if (!info || !InterlockedExchange(&networkDirty,0)) return;
+        dns::reset(settings.provider);
         ComPtr<Net::IConnectionProfile> profile;
         if (FAILED(info->GetInternetConnectionProfile(&profile))) return;
         megler_network state{};
@@ -403,7 +413,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         CHECK(package->get_InstalledLocation(&root));
         CHECK(path(root.Get(), installDir));
         RoGetActivationFactory(HS(L"Windows.System.MemoryManager"), IID_PPV_ARGS(&memory));
-        logFile = CreateFile2((dataDir + L"\\megler.log").c_str(), GENERIC_WRITE, FILE_SHARE_READ, CREATE_ALWAYS, nullptr);
+        loadSettings(data.Get());
         megler::app::platform::dataDir = dataDir;
         megler::app::shellLog::sink = [](const char* line) { logLine(1,line,nullptr); };
         auto dataPath = utf8(dataDir), packagePath = utf8(installDir);
@@ -432,10 +442,12 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         refresh(L"");
         return S_OK;
     }
+#include "Settings.inl"
 #include "Launcher.inl"
 #include "SessionUI.inl"
     void start(State next, LPTHREAD_START_ROUTINE fn) {
         state = next;
+        page = Page::Library;
         ui.dirty = true;
         message.clear();
         session->worker = CreateThread(nullptr, 0, fn, next == Scanning ? (void*)&catalog : next==Deleting ? (void*)&session->deletion : (void*)session, 0, nullptr);
@@ -737,7 +749,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         if (state == Ready) drawLibrary();
         else {
             ui.label(L"MEGLER",18,24,15,ui.ink());
-            ui.label(L"0.2.0.3",253,24,14,ui.muted(),90);
+            ui.label(L"0.2.0.4",253,24,14,ui.muted(),90);
             if(modal())drawPrompt();
             else if(active()&&watchdog.seen&&!ui.frames)ui.label(L"Waiting for the app…",18,140,24,ui.ink());
             else if (state == Finished || showingStartup) {
@@ -901,6 +913,10 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 if(modal()){promptAction(watchdog.alert);return e->put_Handled(true);}
                 if (showingStartup) {
                     closeStartup();
+                    return e->put_Handled(true);
+                }
+                if (state == Ready && page != Page::Library) {
+                    settingsBack();
                     return e->put_Handled(true);
                 }
                 if (state == Ready && details) {

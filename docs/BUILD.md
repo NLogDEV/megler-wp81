@@ -36,6 +36,19 @@ done
 
 The [packager](../app/WP81/package.py) checks hashes before extracting the upstream runtime, demos and ANGLE. The unsigned outputs are `Megler_WP81_ARM.appx` and `MeglerSwitch_WP81_ARM.appx` under `build/wp81`.
 
+## Test DNS and video
+
+Run these checks from the repository root after building. The ARM tests use the matching linker map and mock Windows responses. Check actual provider connectivity, video output and frame timing on the phone.
+
+```bash
+g++ -std=c++17 -Icore/include app/WP81/test_dns.cpp -o build/wp81/test_dns
+build/wp81/test_dns
+python -m pip install unicorn pefile
+for test in dns_runtime 420o; do
+  python "app/WP81/test_$test.py" build/wp81/Megler_WP81_ARM.appx build/wp81/Megler.map || exit 1
+done
+```
+
 ## Framework overlays
 
 The framework overlays ship prebuilt. If you edit [build_overlays.py](../app/WP81/build_overlays.py), regenerate them with Java, smali and baksmali 2.5.2 and their dependencies. Update the corresponding hashes in `verify.py` and rebuild the packages.

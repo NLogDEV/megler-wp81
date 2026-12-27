@@ -21,7 +21,7 @@ Run compatible Android APKs on an ARM Windows Phone 8.1 device. This experimenta
   </tr>
 </table>
 
-[Downloads](https://github.com/NLogDEV/megler-wp81/releases) · [Phone guide](docs/WP81.md) · [Build and sign](docs/BUILD.md) · [Repository map](docs/STRUCTURE.md) · [Changelog](CHANGELOG.md)
+[Downloads](https://github.com/NLogDEV/megler-wp81/releases) · [Phone guide](docs/WP81.md) · [DNS and logs](docs/WP81.md#dns-and-logs) · [Build and sign](docs/BUILD.md) · [Repository map](docs/STRUCTURE.md) · [Changelog](CHANGELOG.md)
 
 ## Get started
 

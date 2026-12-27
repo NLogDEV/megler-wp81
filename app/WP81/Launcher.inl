@@ -211,6 +211,7 @@
     }
     void drawLibrary() {
         ui.label(L"MEGLER",18,24,15,ui.ink());
+        if (page != Page::Library) { drawSettings(); return; }
         if (details) {
             auto& e = catalog.items[selected];
             bool remove = action == Action::Remove, data = action == Action::Data;
@@ -275,10 +276,16 @@
         float y=ui.height-68;
         block(0,y,360,68,ui.bar());
         ui.brush->SetColor(D2D1::ColorF(ui.ink()));
-        ui.target->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(180,y+24),17,17),ui.brush.Get(),2);
-        block(171,y+23,18,2,ui.ink());
-        block(179,y+15,2,18,ui.ink());
-        ui.label(L"add app",155,y+43,14,ui.ink(),80);
+        ui.target->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(125,y+24),17,17),ui.brush.Get(),2);
+        block(116,y+23,18,2,ui.ink());
+        block(124,y+15,2,18,ui.ink());
+        ui.label(L"add app",100,y+43,14,ui.ink(),80);
+        ui.target->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(235,y+24),17,17),ui.brush.Get(),2);
+        for (int i=0;i<3;++i) {
+            block(225,y+17+6*i,20,2,ui.ink());
+            block(i==1 ? 237 : 229,y+15+6*i,3,6,ui.ink());
+        }
+        ui.label(L"settings",210,y+43,14,ui.ink(),80);
     }
     void libraryInput(int phase, UINT32 id, float x, float y) {
         if (tileOp) return;
@@ -294,7 +301,7 @@
         ui.dirty=true;
         if (fabsf(dx)>9 || fabsf(dy)>9) dragged=true;
         if (dragged) {
-            if (details) return;
+            if (details || page != Page::Library) return;
             if (fabsf(dx)>fabsf(dy)) {
                 scroll=origin;
                 if (phase==2 && fabsf(dx)>52) { demos=!demos; scroll=0; message.clear(); }
@@ -302,6 +309,11 @@
             return;
         }
         if (phase!=2) return;
+        if (page != Page::Library) {
+            message.clear();
+            settingsTap(x,y);
+            return;
+        }
         bool notice = !details && !message.empty() && y>=ui.height-142 && y<ui.height-68;
         message.clear();
         noticeUntil=0;
@@ -333,7 +345,8 @@
             if (y<40) return;
             demos=x>=134; scroll=0;
         } else if (y>=ui.height-68) {
-            if (x>=130 && x<230 && FAILED(pick())) message=L"Could not open the file picker.";
+            if (x>=180 && x<290) page = Page::Settings;
+            else if (x>=70 && x<180 && FAILED(pick())) message=L"Could not open the file picker.";
         } else {
             size_t i=first()+size_t((y-top+scroll)/row);
             if (i>=last()) return;

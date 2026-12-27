@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Choose [DNS over HTTPS and log detail](docs/WP81.md#dns-and-logs) in the launcher. Settings also apply to Start tiles.
+- Overlap ES2 frame readback with rendering on supported GPUs, smooth late frames and support GPU conversion of H.264 420O video.
+- Clean up runtime state when threads exit and cache the phone’s DNS server list for one second.
+
 - Compose supported OpenGL SurfaceViews on the GPU. Resume normal frame spacing after a stall and report the slowest swap in each five-second interval.
 - Skip non-heap addresses during Java stack scans. Return unused heap pages and reduce graphics caches as the phone approaches its memory limit.
 - Give apps the [phone’s time zone and battery level](docs/WP81.md#clock-and-battery).

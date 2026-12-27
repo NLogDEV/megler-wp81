@@ -30,6 +30,9 @@
 #include <intrin.h>
 
 #include "mg_host.h"
+#ifdef MG_WP81
+#include "../../include/megler_wp81_dns.h"
+#endif
 
 #include <signal.h>
 #include <malloc.h>
@@ -7237,6 +7240,61 @@ static int eai_of(int e)
     }
 }
 
+#ifdef MG_WP81
+/* Respect AI_ADDRCONFIG without sending the name to GetAddrInfoW. Use
+ * the same one-second snapshot as Android's getifaddrs. If the snapshot
+ * is incomplete, leave the caller's requested families alone. */
+static void phone_address_families(bool *v4, bool *v6)
+{
+    mg_netif interfaces[8];
+    int n = mg_net_interfaces(interfaces, 8), i, j;
+    bool has4 = false, has6 = false;
+    if (n < 0 || n > 8) return;
+    for (i = 0; i < n; ++i) {
+        const mg_netif *f = &interfaces[i];
+        if (!(f->flags & MG_IFF_UP) || f->kind == MG_IF_LOOPBACK) continue;
+        for (j = 0; j < f->naddrs; ++j) {
+            const mg_sockaddr *addr = &f->addrs[j].addr;
+            if (addr->family == MG_AF_INET) has4 = true;
+            if (addr->family == MG_AF_INET6) has6 = true;
+        }
+    }
+    *v4 = *v4 && has4;
+    *v6 = *v6 && has6;
+}
+
+/* Return -1 only for a lookup that belongs to Windows. A failed HTTPS
+ * request must not send the same public name to the system resolver. */
+static int phone_resolve(const char *name, int family, int flags, mg_sockaddr **addrs, int *count, char **canonical)
+{
+    megler_dns_result result = {0};
+    bool v4 = family != MG_AF_INET6, v6 = family != MG_AF_INET;
+    int status, n, i;
+    if (flags & MG_RESOLVE_ADDRCONFIG) phone_address_families(&v4, &v6);
+    status = mg_wp81_dns_lookup(name, v4, v6, &result);
+    n = result.count4 + result.count6;
+    if (status == MEGLER_DNS_DEFAULT) return -1;
+    if (status == MEGLER_DNS_MISSING) return MG_EAI_NONAME;
+    if (status == MEGLER_DNS_EMPTY) return MG_EAI_NODATA;
+    if (status != MEGLER_DNS_OK || !n) return MG_EAI_AGAIN;
+    *addrs = (mg_sockaddr *)mg_alloc(sizeof(**addrs) * (size_t)n);
+    *count = n;
+    for (i = 0; i < n; ++i) {
+        mg_sockaddr *a = &(*addrs)[i];
+        memset(a, 0, sizeof(*a));
+        if (i < result.count4) {
+            a->family = MG_AF_INET;
+            memcpy(a->addr, result.v4[i], 4);
+        } else {
+            a->family = MG_AF_INET6;
+            memcpy(a->addr, result.v6[i - result.count4], 16);
+        }
+    }
+    if (canonical && (flags & MG_RESOLVE_CANONICAL)) *canonical = mg_strdup(result.canonical);
+    return MG_EAI_OK;
+}
+#endif
+
 int mg_net_resolve(const char *name, int family, int flags, mg_sockaddr **addrs, int *count, char **canonical)
 {
     ADDRINFOW hints, *res = NULL, *ai;
@@ -7247,6 +7305,12 @@ int mg_net_resolve(const char *name, int family, int flags, mg_sockaddr **addrs,
     *count = 0;
     if (canonical) *canonical = NULL;
     if (!wsa_start()) return MG_EAI_SYSTEM;
+#ifdef MG_WP81
+    if (mg_wp81_doh_enabled()) {
+        e = phone_resolve(name, family, flags, addrs, count, canonical);
+        if (e >= 0) return e;
+    }
+#endif
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = family == MG_AF_INET ? AF_INET : family == MG_AF_INET6 ? AF_INET6 : AF_UNSPEC;
     /* (One answer for each address: with no type every address would come once for each.) */
@@ -7441,6 +7505,11 @@ int mg_net_dns_servers(char (*out)[48], int max)
 {
     ULONGLONG now = GetTickCount64();
     int n;
+#ifdef MG_WP81
+    /* LinkProperties lists ordinary DNS servers. An HTTPS endpoint is
+       not a DNS server an app can send datagrams to. */
+    if (mg_wp81_doh_enabled()) return 0;
+#endif
     if (max > DNS_KEPT) return dns_servers_now(out, max);
     AcquireSRWLockExclusive(&g_dns_lock);
     if (g_ndns < 0 || now - g_dns_at >= 1000) {
