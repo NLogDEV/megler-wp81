@@ -119,6 +119,8 @@ def verify(package, directories):
             if directories:check_imports({exe.lower():image},directories)
             print('Helper package checks passed')
             return
+        extensions = {e.text for e in manifest.findall('.//{*}FileType')}
+        require({'.apk', '.apks', '.xapk', '.apkm'} <= extensions, 'Missing Android file associations')
         framework = b''.join(z.read(n) for n in names.values()
                              if n.startswith('android/framework/megler-framework') and n.endswith('.dex'))
         for symbol in (b'Lmegler/Installs;', b'Lmegler/PhoneApps;', b'installApk', b'appsList',

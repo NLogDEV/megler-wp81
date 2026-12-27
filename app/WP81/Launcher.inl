@@ -247,7 +247,7 @@
         ui.label(L"demos",144,39,48,demos ? ui.ink() : ui.muted(),200);
         if (first() == last()) {
             ui.label(L"no apps yet",18,146,30,ui.ink());
-            ui.label(L"Tap + to add an APK from your phone. Only open apps you trust.",18,204,19,ui.muted(),306,5);
+            ui.label(L"Tap + to add an APK or bundle. For split apps, select the base APK and its splits together. Only open apps you trust.",18,204,19,ui.muted(),306,5);
         }
         ui.target->PushAxisAlignedClip(D2D1::RectF(0,top,360,ui.height-68),D2D1_ANTIALIAS_MODE_ALIASED);
         for (size_t i=first()+size_t(scroll/row); i<last(); ++i) {

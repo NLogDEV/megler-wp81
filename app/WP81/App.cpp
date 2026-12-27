@@ -3,6 +3,7 @@
 #include "Keyboard.h"
 #include "PhoneSession.h"
 extern "C" unsigned mg_wp81_input_polls(void);
+#include "../../core/src/apk/mg_apk.h"
 #include "PhoneDisplay.h"
 #include "PhoneCache.h"
 #include <windows.ui.viewmanagement.h>
@@ -18,6 +19,7 @@ extern "C" unsigned mg_wp81_input_polls(void);
 #include <windows.storage.pickers.h>
 #include <windows.data.json.h>
 #include <windows.system.h>
+#include <windows.system.userprofile.h>
 #include <wrl/wrappers/corewrappers.h>
 #include <windows.ui.startscreen.h>
 #include <windows.networking.connectivity.h>
@@ -180,17 +182,17 @@ static uint64_t usage() {
 }
 
 struct Report {
-    wstring title, package, engine, abi, error, activity, version;
+    wstring title, package, engine, abi, error, activity, version, split;
     unsigned code=0;
     string listing() const {
-        if(!packageId(package)||!runnable)return {};
+        if(!packageId(package)||(!runnable&&!addon))return {};
         auto clean=[](wstring s){
             for(auto& c:s)if(c<32)c=L' ';
             return utf8(s.substr(0,320));
         };
         return clean(package)+"\t"+clean(activity)+"\t"+clean(title.empty()?package:title)+"\t"+clean(version)+"\t"+std::to_string(code)+"\n";
     }
-    bool runnable = false;
+    bool ok = false, runnable = false, addon = false, archive = false;
     void read(const char* json) {
         error = L"Could not read the APK report.";
         if (!json) return;
@@ -211,14 +213,23 @@ struct Report {
             return SUCCEEDED(obj->GetNamedBoolean(key, &b)) && b;
         };
         title = field(HS(L"label"));
-        if (yes(HS(L"ok"))) package = field(HS(L"package"));
+        ok = yes(HS(L"ok"));
+        if(!ok){
+            archive=yes(HS(L"archive"));
+            auto reason=field(HS(L"error"));
+            if(!reason.empty())error=reason;
+            return;
+        }
+        package = field(HS(L"package"));
+        split=field(HS(L"split"));
         version=field(HS(L"versionName"));
         activity=field(HS(L"activity"));
         double v=0;
         if(SUCCEEDED(obj->GetNamedNumber(HS(L"versionCode"),&v))&&v>=-2147483648.&&v<=4294967295.)code=unsigned(int64_t(v));
         engine = field(HS(L"engine"));
         abi = field(HS(L"abi"));
-        runnable = yes(HS(L"ok")) && yes(HS(L"runnable")) && yes(HS(L"supported"));
+        runnable = yes(HS(L"runnable"));
+        addon = yes(HS(L"addon"));
         error = field(HS(L"error"));
         if (!runnable && error.empty()) error = field(HS(L"reason"));
         if (!runnable && error.empty()) error = L"This APK needs a different processor or engine.";
@@ -268,7 +279,7 @@ struct Session {
     static DWORD WINAPI inspect(void* ctx) {
         auto* s = static_cast<Session*>(ctx);
         HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
-        char* data = megler_apk_report_splits(s->apk.c_str(),s->splits.empty()?nullptr:s->splits.c_str());
+        char* data = mg_wp81_apk_report(s->apk.c_str(),s->splits.empty()?nullptr:s->splits.c_str(),false);
         s->report.read(data);
         if(s->catalog&&s->report.runnable)s->store.publish(*s->catalog);
         megler_free(data);
@@ -335,7 +346,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
     wstring dataDir, installDir, message;
     size_t selected = 0;
     UINT32 errorPage = 0, errorPages = 1;
-    enum State { Ready, Copying, Scanning, Deleting, Checking, Inspecting, Starting, Playing, Finished } state = Ready;
+    enum State { Ready, Copying, Importing, Scanning, Deleting, Checking, Inspecting, Starting, Playing, Finished } state = Ready;
     bool closed = false, visible = true, initialized = false, canRun = false, suspended = false;
     bool active() const { return state == Playing || state == Starting; }
 
@@ -395,6 +406,17 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         if (canRun) { ui.readTheme(); network.start(); }
         initialized = true;
         session->store.root=dataDir;
+        ComPtr<W::System::UserProfile::IGlobalizationPreferencesStatics> prefs;
+        ComPtr<F::Collections::IVectorView<HSTRING>> languages;
+        UINT32 count=0;
+        if(SUCCEEDED(RoGetActivationFactory(HS(L"Windows.System.UserProfile.GlobalizationPreferences"),IID_PPV_ARGS(&prefs))) &&
+           SUCCEEDED(prefs->get_Languages(&languages))&&languages&&SUCCEEDED(languages->get_Size(&count))){
+            for(UINT32 i=0;i<count&&i<15;i++){
+                HString tag;
+                if(SUCCEEDED(languages->GetAt(i,tag.GetAddressOf()))&&tag.Get())
+                    session->store.languages+=","+utf8(tag.GetRawBuffer(nullptr));
+            }
+        }
         catalog.startupRoot = dataDir;
         refresh(L"");
         return S_OK;
@@ -411,18 +433,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             message = L"Could not start a worker thread.";
         }
     }
-    HRESULT pick() {
-        ComPtr<IInspectable> raw;
-        ComPtr<S::Pickers::IFileOpenPicker> picker;
-        ComPtr<S::Pickers::IFileOpenPicker2> continuation;
-        CHECK(RoActivateInstance(HS(L"Windows.Storage.Pickers.FileOpenPicker"), &raw));
-        CHECK(raw.As(&picker));
-        CHECK(raw.As(&continuation));
-        ComPtr<F::Collections::IVector<HSTRING>> types;
-        CHECK(picker->get_FileTypeFilter(&types));
-        CHECK(types->Append(HS(L".apk")));
-        return continuation->PickSingleFileAndContinue();
-    }
+#include "Import.inl"
     HRESULT activation(A::Activation::IActivatedEventArgs* args) {
         CHECK(window->Activate());
         visible = true;
@@ -463,39 +474,18 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             }else if(state==Ready||state==Scanning)takeTicket();
             return S_OK;
         }
-        if(active()||state==Finished||state==Copying)return S_OK;
-        if (tileOp || state == Deleting || state == Inspecting || state == Checking) return S_OK;
+        if(tileOp||(state!=Ready&&state!=Scanning))return S_OK;
         ComPtr<A::Activation::IFileActivatedEventArgs> opened;
-        ComPtr<S::IStorageFile> file;
-        if (picked) {
-            ComPtr<F::Collections::IVectorView<S::StorageFile*>> entries;
-            CHECK(picked->get_Files(&entries));
-            UINT32 count = 0;
-            if (!entries || FAILED(entries->get_Size(&count)) || !count) return S_OK;
-            CHECK(entries->GetAt(0, &file));
-        } else if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&opened)))) {
-            ComPtr<F::Collections::IVectorView<S::IStorageItem*>> entries;
-            ComPtr<S::IStorageItem> item;
-            CHECK(opened->get_Files(&entries));
-            CHECK(entries->GetAt(0, &item));
-            CHECK(item.As(&file));
-        } else return S_OK;
-        HString type;
-        CHECK(file->get_FileType(type.GetAddressOf()));
-        if (_wcsicmp(type.GetRawBuffer(nullptr), L".apk")) return E_INVALIDARG;
-        // The OS may restart us for the continuation. Keep the launch-time
-        // inspection running until it finishes, then consume the copy result.
-        ComPtr<S::IStorageItem> source;
-        HString filename;
-        CHECK(file.As(&source));
-        CHECK(source->get_Name(filename.GetAddressOf()));
-        CHECK(file->CopyOverload(local.Get(), filename.Get(), S::NameCollisionOption_GenerateUniqueName, &copy));
-        state = Copying;
-        ui.dirty = true;
+        if(!picked&&FAILED(args->QueryInterface(IID_PPV_ARGS(&opened))))return S_OK;
+        if(FAILED(queueImport(picked.Get(),opened.Get()))){
+            message=L"Select one APK or bundle, or a base with up to "+std::to_wstring(MG_APK_MAX_SPLITS)+L" split APKs.";
+            noticeUntil=0;ui.dirty=true;
+        }
         return S_OK;
     }
     void tick() {
         if (networkDirty) network.update();
+        if(state==Importing){updatePrompt();return;}
         if(active()){
             if(!deferredTile.empty()&&!session->store.busy()){
                 wstring next;next.swap(deferredTile);switchTo(next);return;
@@ -582,22 +572,15 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             }
             ui.dirty = true;
         }
-        if (state == Copying) {
-            ComPtr<IAsyncInfo> status;
-            AsyncStatus value{};
-            if (SUCCEEDED(copy.As(&status)) && SUCCEEDED(status->get_Status(&value)) && value == AsyncStatus::Started) return;
-            ComPtr<S::IStorageFile> file;
-            ComPtr<S::IStorageItem> item;
-            HString name;
-            HRESULT hr = copy->GetResults(&file);
-            copy.Reset();
-            if (SUCCEEDED(hr) && file && SUCCEEDED(file.As(&item)) && SUCCEEDED(item->get_Path(name.GetAddressOf())))
-                refresh(name.GetRawBuffer(nullptr));
-            else {
-                state = Ready;
-                message = L"APK copy failed. Check the free space on the phone.";
-                ui.dirty = true;
+        if(state==Copying){
+            if(FAILED(advanceImport())){
+                clearImport();
+                eraseTree(dataDir+L"\\~import");
+                state=Ready;
+                message=L"Could not copy the selection. Check storage space.";
+                noticeUntil=0;ui.dirty=true;
             }
+            return;
         }
         if (state == Playing && InterlockedCompareExchange(&session->ended, 0, 0)) {
             state = Finished;
@@ -759,7 +742,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 if (elapsed >= 10 && method[0]) ui.label(wide(method),18,252,16,ui.muted(),324,12);
                 if (sampled) command(L"startup details",18,ui.height-77,324);
             } else {
-                ui.label(state==Deleting ? L"Removing app…" : state == Scanning ? L"Loading apps…" : state == Copying ? L"Copying APK…" : (state == Checking || state == Inspecting) ? L"Reading APK…" :
+                ui.label(state==Deleting ? L"Removing app…" : state == Scanning ? L"Loading apps…" : state == Copying ? L"Copying "+std::to_wstring(copied.size()+1)+L" of "+std::to_wstring(selection.size())+L"…" : (state == Checking || state == Inspecting) ? L"Reading APK…" :
                          L"Starting app…", 20, 160, 20, ui.ink());
             }
         }

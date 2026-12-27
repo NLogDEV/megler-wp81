@@ -12,6 +12,19 @@ inline bool packageId(const std::wstring& name) {
     }
     return !first;
 }
+inline bool bundleExtension(std::wstring ext) {
+    for (auto& c : ext) if (c >= L'A' && c <= L'Z') c += L'a' - L'A';
+    return ext == L".apks" || ext == L".xapk" || ext == L".apkm";
+}
+// Only a manifest split ID becomes a filename. Do not reuse names from
+// the picker or extract a directory structure supplied by an app.
+inline bool splitId(const std::wstring& id) {
+    if (id.empty() || id.size() > 95 || id.front() == L'.' || id.back() == L'.') return false;
+    for (wchar_t c : id)
+        if (!(c >= L'A' && c <= L'Z') && !(c >= L'a' && c <= L'z') &&
+            !(c >= L'0' && c <= L'9') && c != L'_' && c != L'.' && c != L'-') return false;
+    return true;
+}
 inline bool tileKey(const std::wstring& key) {
     return key.size()>3&&key.size()<=23&&key.compare(0,3,L"apk")==0&&key.find_first_not_of(L"0123456789",3)==std::wstring::npos;
 }

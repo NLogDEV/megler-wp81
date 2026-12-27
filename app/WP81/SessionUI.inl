@@ -3,7 +3,7 @@
     bool promptPress=false;
     UINT32 promptPointer=0;
     bool promptLeft=false;
-    bool modal()const{return active()&&(watchdog.alert||lastStoreState>=Store::Preparing);}
+    bool modal()const{return (active()||state==Importing)&&(watchdog.alert||lastStoreState>=Store::Preparing);}
     void updatePrompt(){
         auto now=GetTickCount64();
         auto st=session->store.state();
@@ -28,6 +28,7 @@
         auto& s=session->store;
         InterlockedExchange(&s.step,Store::Idle);
         lastStoreState=Store::Idle;
+        if(state==Importing)refresh(s.installed);
         watchdog.reset(GetTickCount64());ui.dirty=true;
     }
     void promptAction(bool left){

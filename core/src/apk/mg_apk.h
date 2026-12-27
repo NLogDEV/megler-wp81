@@ -139,6 +139,7 @@ bool mg_apk_read_app(const char *apk_path, const char *const *splits, int nsplit
 int mg_apk_list_splits(const char *dir, char ***paths);
 void mg_apk_free_list(char **paths, int n);
 void mg_apk_info_free(mg_apk_info *info);
+char *mg_wp81_apk_report(const char *path, const char *dir, bool identity_only);
 const char *mg_apk_meta_value(const mg_apk_info *info, const char *name);
 /* The drawable at `path` of the APK (an adaptive icon, a vector, ...) drawn as an icon: a PNG, malloc'd, or NULL (mg_icon.h). */
 u8 *mg_apk_icon_draw(const char *apk_path, const char *path, size_t *size);

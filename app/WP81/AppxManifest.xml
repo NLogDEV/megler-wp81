@@ -37,6 +37,9 @@
             <DisplayName>Android application</DisplayName>
             <SupportedFileTypes>
               <FileType ContentType="application/vnd.android.package-archive">.apk</FileType>
+              <FileType>.apks</FileType>
+              <FileType>.xapk</FileType>
+              <FileType>.apkm</FileType>
             </SupportedFileTypes>
           </FileTypeAssociation>
         </Extension>

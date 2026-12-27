@@ -55,9 +55,51 @@ static void describe(const wstring& dir,const wstring& pkg,const wstring& apk,co
 static wstring storeBase(const wstring& root,const wstring& pkg){
     return root+L"\\store\\"+pkg+L"\\"+pkg+L".apk";
 }
+// A directory swap commits the APK before any assets leave staging.
+// Move one file at a time. A restart retries the files left behind.
+static bool moveAssets(const wstring& src,const wstring& dest,bool replace,unsigned depth=0){
+    if(depth>40||!directory(src)||!folder(dest))return false;
+    WIN32_FIND_DATAW item{};
+    HANDLE it=FindFirstFileExW((src+L"\\*").c_str(),FindExInfoBasic,&item,FindExSearchNameMatch,nullptr,0);
+    if(it!=INVALID_HANDLE_VALUE){
+        do{
+            wstring name=item.cFileName;
+            if(name==L"."||name==L".."||(item.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))continue;
+            auto from=src+L"\\"+name,to=dest+L"\\"+name;
+            if(item.dwFileAttributes&FILE_ATTRIBUTE_DIRECTORY)moveAssets(from,to,replace,depth+1);
+            else if(!moveFile(from,to,replace?MOVEFILE_REPLACE_EXISTING:0)&&!replace){
+                // Preserve app-created files when an update brings seed data.
+                WIN32_FILE_ATTRIBUTE_DATA a{};
+                if(GetFileAttributesExW(to.c_str(),GetFileExInfoStandard,&a)&&
+                   !(a.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)))DeleteFileW(from.c_str());
+            }
+        }while(FindNextFileW(it,&item));
+        FindClose(it);
+    }
+    return RemoveDirectoryW(src.c_str())!=0;
+}
+static bool finishAssets(const wstring& root,const wstring& pkg){
+    auto src=storeBase(root,pkg)+L".splits\\expansions";
+    if(!directory(src))return true;
+    auto dest=root;
+    for(auto leaf:{wstring(L"apps"),pkg,wstring(L"sdcard"),wstring(L"Android")}){
+        dest+=L"\\"+leaf;
+        if(!folder(dest))return false;
+    }
+    for(auto sub:{L"obb",L"data"}){
+        auto part=src+L"\\Android\\"+sub,parent=dest+L"\\"+sub;
+        if(!directory(part))continue;
+        auto files=part+L"\\"+pkg;
+        if(directory(files)&&(!folder(parent)||!moveAssets(files,parent+L"\\"+pkg,wstring(sub)==L"obb")))return false;
+        if(!RemoveDirectoryW(part.c_str()))return false;
+    }
+    RemoveDirectoryW((src+L"\\Android").c_str());
+    return RemoveDirectoryW(src.c_str())!=0;
+}
 static void scanStore(const wstring& root,std::vector<Entry>& items){
     auto dir=root+L"\\store";
     if(!folder(dir))return;
+    eraseTree(root+L"\\~import");
     eraseTree(dir+L"\\~stage");
     // Recover an interrupted directory swap before enumerating the library.
     auto marker=dir+L"\\~updating";
@@ -78,6 +120,7 @@ static void scanStore(const wstring& root,std::vector<Entry>& items){
     do{
         wstring pkg=info.cFileName;
         if(!packageId(pkg)||!directory(dir+L"\\"+pkg))continue;
+        finishAssets(root,pkg);
         Entry e;
         e.store=true;e.subtitle=pkg+L".apk";e.title=pkg;e.path=storeBase(root,pkg);
         e.id=Entry::tileId(L"store/"+pkg,blank);
@@ -91,8 +134,11 @@ struct Store {
     enum Step : LONG {Idle,Posting,Preparing,Confirm,Working,Result};
     volatile LONG step=Idle;
     wstring root,source,name,current,notice;
-    string apps,listing;
+    string apps,listing,languages="en";
     Report candidate;
+    std::vector<wstring> imports;
+    bool launcher=false,incompatible=false;
+    wstring installed;
     bool accepted=false,bundle=false,update=false;
     LONG state(){return InterlockedCompareExchange(&step,0,0);}
     void publish(const Catalog& catalog){
@@ -121,16 +167,31 @@ struct Store {
         if(label.empty()||label.size()>166||label.find_first_of(L"\\/:*?\"<>|\t\n\r")!=wstring::npos||
            _wcsnicmp(path.c_str(),prefix.c_str(),prefix.size())||path.find(L"\\..\\")!=wstring::npos)return false;
         if(InterlockedCompareExchange(&step,Posting,Idle)!=Idle)return false;
-        source=path;name=label;notice.clear();
+        launcher=false;
+        source=path;name=label;
+        return begin();
+    }
+    bool importFiles(std::vector<wstring> files,const Catalog& catalog){
+        if(files.empty()||state()!=Idle)return false;
+        launcher=true;
+        imports=std::move(files);
+        source=imports.front();name=source;
+        listing.clear();
+        for(const auto& e:catalog.items)listing+=e.line;
+        return begin();
+    }
+    bool begin(){
+        notice.clear();installed.clear();incompatible=false;
         // Stage a private copy first so the approval describes the exact APK
         // that will be installed, even if the sender changes its source file.
         InterlockedExchange(&step,Preparing);
         HANDLE worker=CreateThread(nullptr,2<<20,prepare,this,0,nullptr);
-        if(!worker){InterlockedExchange(&step,Idle);return false;}
+        if(!worker){imports.clear();InterlockedExchange(&step,Idle);return false;}
         CloseHandle(worker);
         return true;
     }
     void outcome(const string& reason){
+        if(launcher)return;
         auto line=std::to_string(GetTickCount64())+"\t"+reason+"\t"+utf8(notice)+"\n";
         replaceText(root+L"\\phone-apps\\installs\\"+name+L".txt",line);
     }
@@ -138,14 +199,51 @@ struct Store {
         auto& s=*static_cast<Store*>(ctx);
         HRESULT hr=RoInitialize(RO_INIT_MULTITHREADED);
         bool ok=SUCCEEDED(hr)&&s.stageCandidate();
+        if(s.launcher){
+            s.imports.clear();
+            eraseTree(s.root+L"\\~import");
+        }
         if(!ok){
             if(s.notice.empty())s.notice=L"Could not prepare the APK. Check storage space.";
-            s.outcome("failed");
+            s.outcome(s.incompatible?"incompatible":"failed");
             eraseTree(s.root+L"\\store\\~stage");
         }
         if(SUCCEEDED(hr))RoUninitialize();
         InterlockedExchange(&s.step,ok?Confirm:Result);
         return 0;
+    }
+    bool looseParts(const wstring& base,const wstring& parts){
+        if(!folder(parts))return false;
+        wstring package;
+        unsigned version=0;
+        bool foundBase=false;
+        for(const auto& path:imports){
+            Report part;
+            auto json=mg_wp81_apk_report(utf8(path).c_str(),nullptr,true);
+            part.read(json);megler_free(json);
+            if(!part.ok||!packageId(part.package)){notice=L"Could not read a selected APK.";return false;}
+            if(package.empty()){package=part.package;version=part.code;}
+            if(package!=part.package||version!=part.code){
+                notice=L"Choose APKs for the same package and version.";return false;
+            }
+            if(part.split.empty()){
+                if(foundBase){notice=L"Select one base APK and its splits.";return false;}
+                if(!moveFile(path,base))return false;
+                foundBase=true;
+            }else if(!splitId(part.split)||!moveFile(path,parts+L"\\split_"+part.split+L".apk")){
+                notice=L"Duplicate or invalid split APK.";return false;
+            }
+        }
+        if(!foundBase)notice=L"The base APK is missing. Select it with the splits.";
+        return foundBase;
+    }
+    bool unpack(const wstring& file,const wstring& base,const wstring& parts){
+        auto result=megler_bundle_unpack(utf8(file).c_str(),utf8(base).c_str(),utf8(parts).c_str(),
+                                         213,languages.c_str(),nullptr,nullptr);
+        Report unpacked;
+        unpacked.read(result);megler_free(result);
+        if(!unpacked.ok)notice=unpacked.error;
+        return unpacked.ok;
     }
     bool stageCandidate(){
         auto dir=root+L"\\store",stage=dir+L"\\~stage",old=dir+L"\\~old";
@@ -153,21 +251,32 @@ struct Store {
         auto base=stage+L"\\new.apk",parts=base+L".splits";
         auto dot=name.rfind(L'.');
         auto ext=dot==wstring::npos?L"":name.substr(dot);
-        bundle=!_wcsicmp(ext.c_str(),L".apks")||!_wcsicmp(ext.c_str(),L".xapk");
-        if(bundle){
-            auto result=megler_bundle_unpack(utf8(source).c_str(),utf8(base).c_str(),utf8(parts).c_str(),213,nullptr,nullptr,nullptr);
-            megler_free(result);
+        bundle=imports.size()>1||bundleExtension(ext);
+        if(imports.size()>1){
+            if(!looseParts(base,parts))return false;
+        }else if(bundle){
+            if(!unpack(source,base,parts))return false;
         }else{
             COPYFILE2_EXTENDED_PARAMETERS options{};
             options.dwSize=sizeof(options);options.dwCopyFlags=COPY_FILE_FAIL_IF_EXISTS;
             if(FAILED(CopyFile2(source.c_str(),base.c_str(),&options)))return false;
         }
-        candidate=Report{};
         auto& r=candidate;
-        auto json=megler_apk_report_splits(utf8(base).c_str(),bundle?utf8(parts).c_str():nullptr);
-        r.read(json);megler_free(json);
+        auto inspect=[&]{
+            r=Report{};
+            auto json=mg_wp81_apk_report(utf8(base).c_str(),bundle?utf8(parts).c_str():nullptr,false);
+            r.read(json);megler_free(json);
+        };
+        inspect();
+        if(!bundle&&r.archive){
+            auto archive=stage+L"\\payload.apks";
+            if(!moveFile(base,archive)||!unpack(archive,base,parts)||!DeleteFileW(archive.c_str()))return false;
+            bundle=true;
+            inspect();
+        }
         auto pkg=r.package;
-        if(!packageId(pkg)||!r.runnable){notice=L"APK incompatible with Megler.";return false;}
+        if(!r.runnable&&!r.addon){incompatible=r.ok;notice=r.error;return false;}
+        if(!packageId(pkg)){notice=L"Invalid Android package name.";return false;}
         if(!_wcsicmp(pkg.c_str(),current.c_str())){notice=L"Close this app before replacing it.";return false;}
         auto dest=dir+L"\\"+pkg;
         update=directory(dest);
@@ -201,7 +310,7 @@ struct Store {
             return false;
         }
         auto appdir=root+L"\\phone-apps",apk=storeBase(root,pkg);
-        if(!replaceText(appdir+L"\\apps.txt",next)){
+        if(!folder(appdir)||!replaceText(appdir+L"\\apps.txt",next)){
             if(moveFile(dest,stage)&&update)moveFile(old,dest);
             return false;
         }
@@ -209,7 +318,11 @@ struct Store {
         if(update)eraseTree(old);
         if(!directory(old))DeleteFileW(marker.c_str());
         describe(appdir,pkg,apk,bundle?apk+L".splits":L"",std::to_string(GetTickCount64()));
-        notice=L"Installed "+(r.title.empty()?pkg:r.title)+L". Reopen Megler to launch it.";
+        installed=apk;
+        notice=L"Installed "+(r.title.empty()?pkg:r.title)+L".";
+        if(!finishAssets(root,pkg))notice+=L" Some assets could not be moved. Check storage and reopen Megler.";
+        else if(r.addon)notice+=L" Open it from its parent app.";
+        else if(!launcher)notice+=L" Reopen Megler to launch it.";
         return true;
     }
     static DWORD WINAPI finish(void* ctx){
@@ -232,6 +345,7 @@ struct Store {
         HANDLE worker=CreateThread(nullptr,2<<20,finish,this,0,nullptr);
         if(!worker){
             notice=L"Could not start the installer.";outcome("failed");
+            eraseTree(root+L"\\store\\~stage");
             InterlockedExchange(&step,Result);
         }else CloseHandle(worker);
     }
@@ -254,7 +368,7 @@ struct DeleteTask {
     void remove(){
         const auto& e=catalog->items[index];
         auto apk=utf8(e.path);
-        auto json=megler_apk_report(apk.c_str());
+        auto json=mg_wp81_apk_report(apk.c_str(),nullptr,true);
         Report report;report.read(json);megler_free(json);
         auto pkg=report.package;
         bool shared=false;
@@ -264,7 +378,7 @@ struct DeleteTask {
             if(id.empty()){
                 // An incompatible APK may still own data from an earlier build.
                 Report copy;
-                auto data=megler_apk_report(utf8(other.path).c_str());
+                auto data=mg_wp81_apk_report(utf8(other.path).c_str(),nullptr,true);
                 copy.read(data);megler_free(data);
                 id=copy.package;
             }
@@ -308,7 +422,7 @@ struct DeleteTask {
             ok=eraseTree(dir+L"\\"+pkg)&&ok;
             ok=eraseTree(dir+L"\\"+pkg+L".png")&&ok;
             auto installs=dir+L"\\installs";
-            if(directory(installs))for(auto ext:{L".apk.txt",L".apks.txt",L".xapk.txt",L".uninstall.txt"})
+            if(directory(installs))for(auto ext:{L".apk.txt",L".apks.txt",L".xapk.txt",L".apkm.txt",L".uninstall.txt"})
                 ok=eraseTree(installs+L"\\"+pkg+ext)&&ok;
             string text;
             for(const auto& other:catalog->items)if(&other!=&e)text+=other.line;

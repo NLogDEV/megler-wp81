@@ -1714,6 +1714,86 @@ static bool retriever_in_code(const char *apk_path, char *const *splits, int nsp
     return s->found;
 }
 
+/* Store providers may label an archive as an APK. Only retry as a
+ * bundle if the file has embedded APKs and no manifest of its own. */
+static bool phone_bundle(const char *path)
+{
+    mg_zip zip;
+    u32 i;
+    char err[100];
+    bool found = false;
+    if (!mg_zip_open(&zip, path, err, sizeof(err))) return false;
+    if (!mg_zip_find(&zip, "AndroidManifest.xml")) {
+        for (i = 0; i < zip.count; ++i) {
+            const char *file = zip.entries[i].name;
+            size_t n = strlen(file);
+            if (n > 4 && file[n-4] == '.' && (file[n-3] | 32) == 'a' && (file[n-2] | 32) == 'p' && (file[n-1] | 32) == 'k') {
+                found = true;
+                break;
+            }
+        }
+    }
+    mg_zip_close(&zip);
+    return found;
+}
+
+/* The phone launcher only needs identity, display and compatibility.
+ * Avoid inflating DEX files for the optional SMS Retriever report and
+ * inspecting every library's exports on every launch. Individual parts
+ * and deletion need only the manifest. */
+char *mg_wp81_apk_report(const char *path, const char *dir, bool identity_only)
+{
+    mg_apk_info *a = (mg_apk_info *)mg_alloc(sizeof(*a));
+    mg_jbuf j = {0};
+    bool ok;
+    if (identity_only) {
+        mg_zip *zip = (mg_zip *)mg_alloc(sizeof(*zip));
+        ok = read_manifest(path, zip, a);
+        if (ok) mg_zip_close(zip);
+        free(zip);
+    } else {
+        char **parts;
+        int n = mg_apk_list_splits(dir, &parts);
+        ok = mg_apk_read_app(path, (const char *const *)parts, n, dir, a);
+        mg_apk_free_list(parts, n);
+    }
+    mg_jraw(&j, "{");
+    mg_jkey(&j, "ok", true);
+    mg_jraw(&j, ok ? "true" : "false");
+    if (ok) {
+        mg_jkey(&j, "package", false); mg_jstr(&j, a->package);
+        mg_jkey(&j, "split", false); mg_jstr(&j, a->split);
+        mg_jkey(&j, "versionCode", false); mg_jint(&j, a->version_code);
+        if (!identity_only) {
+            bool missing = !a->nabis && strstr(a->required_split_types, "__abi");
+            bool wrong = a->nabis && !a->abi[0];
+            bool addon = !a->activity[0] && !a->split[0] && !missing && !wrong && !strcmp(a->engine, "unknown");
+            mg_jkey(&j, "label", false); mg_jstr(&j, a->label);
+            mg_jkey(&j, "versionName", false); mg_jstr(&j, a->version_name);
+            mg_jkey(&j, "activity", false); mg_jstr(&j, a->activity);
+            mg_jkey(&j, "engine", false); mg_jstr(&j, a->engine);
+            mg_jkey(&j, "abi", false); mg_jstr(&j, a->abi);
+            mg_jkey(&j, "runnable", false); mg_jraw(&j, a->runnable && a->supported ? "true" : "false");
+            mg_jkey(&j, "addon", false); mg_jraw(&j, addon ? "true" : "false");
+            if (!a->runnable) {
+                mg_jkey(&j, "reason", false);
+                if (a->split[0] || missing) mg_jstr(&j, "Select the base APK and its splits together. Include the armeabi-v7a split for native apps.");
+                else if (wrong) mg_jstr(&j, "No 32-bit ARM libraries. Choose an armeabi-v7a or universal build in the store.");
+                else if (addon) mg_jstr(&j, "Installed extension or service. Open it from its parent app.");
+                else mg_jstr(&j, a->reason);
+            }
+        }
+    } else {
+        mg_jkey(&j, "error", false); mg_jstr(&j, a->error);
+        if (!identity_only && !dir && phone_bundle(path)) {
+            mg_jkey(&j, "archive", false); mg_jraw(&j, "true");
+        }
+    }
+    mg_jraw(&j, "}");
+    free(a);
+    return j.s;
+}
+
 /* The report of an app in one or more APKs (megler.h): the base, its splits, and the folder with a bundle's record, if any. */
 static char *report(const char *apk_path, char *const *splits, int nsplits, const char *record_dir)
 {

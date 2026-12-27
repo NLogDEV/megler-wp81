@@ -189,6 +189,9 @@ static bool safe_rest(const char *s)
     for (;;) {
         const char *end = strchr(part, '/');
         size_t n = end ? (size_t)(end - part) : strlen(part), i;
+#ifdef MG_WP81
+        if (n && (part[n-1] == '.' || part[n-1] == ' ')) return false;
+#endif
         if (!n || (n == 1 && part[0] == '.') || (n == 2 && part[0] == '.' && part[1] == '.')) return false;
         for (i = 0; i < n; i++)
             if (part[i] == '\\' || part[i] == ':' || (unsigned char)part[i] < 32) return false;
@@ -467,7 +470,13 @@ static char *expansion_target(const ctx *c, const char *install_path)
         size_t n = strlen(parts[i]);
         const char *rest = install_path + n;
         if (strncmp(install_path, parts[i], n) || strncmp(rest, c->package, plen) || rest[plen] != '/' || !safe_rest(rest)) continue;
+#ifdef MG_WP81
+        /* The installer may still decline. Keep assets in the private
+         * staging tree until the approved APK has been committed. */
+        own = mg_sprintf("%s/expansions", c->work);
+#else
         own = mg_run_own_storage(megler_storage_dir(), c->package);
+#endif
         out = mg_sprintf("%s/%s", own, install_path);
         free(own);
         return out;
@@ -572,6 +581,13 @@ static bool take_split(ctx *c, item *it, int index)
         else if (strcmp(c->part->package, c->package)) snprintf(it->why, sizeof(it->why), "a part of another app (%s)", c->part->package);
         else mg_strlcpy(it->why, "a second base APK of the same app", sizeof(it->why));
     } else {
+#ifdef MG_WP81
+        if (c->part->version_code != c->base->version_code) {
+            mg_strlcpy(c->error, "The split and base APK versions differ. Choose files from the same release.", sizeof(c->error));
+            free(tmp);
+            return false;
+        }
+#endif
         /* The name its manifest gives is the one that counts: chosen again if it says otherwise than the file's name did. */
         int named = it->kind, k;
         mg_strlcpy(it->name, c->part->split, sizeof(it->name));
@@ -772,14 +788,6 @@ char *megler_bundle_unpack(const char *bundle_path, const char *apk_path, const 
     mg_zip_each(&c->zip, "Android/obb/", expansion_seen, obbs);
     mg_zip_each(&c->zip, "Android/data/", expansion_seen, obbs);
     expansions_of_manifest(c, obbs);
-#ifdef MG_WP81
-    /* WP8.1 inspects a staged bundle before asking for approval. Expansion
-     * files would write into live app storage outside the staging folder. */
-    if (obbs->n) {
-        mg_strlcpy(c->error, "expansion files cannot be staged on Windows Phone 8.1", sizeof(c->error));
-        goto end;
-    }
-#endif
     /* What is to be written, for the progress (the base reckoned as the biggest APK until it is found). */
     for (i = 0; i < c->nitems; i++)
         if (c->items[i].keep && c->items[i].e->usize > c->total) c->total = c->items[i].e->usize;

@@ -431,6 +431,10 @@ static void test_app_bundle(const char *java_dir, const char *scratch, const cha
     CHECK(exists(path) == xapk);
     free(path);
 
+    report = mg_wp81_apk_report(apk, splits, false);
+    CHECK(report && strstr(report, "\"package\":\"megler.test.splits\"") && strstr(report, "\"versionCode\":7"));
+    CHECK(report && strstr(report, "\"runnable\":true") && !strstr(report, "\"archive\":true"));
+    megler_free(report);
     /* The report of the app as one. */
     report = megler_apk_report_splits(apk, splits);
     say("  report: %s", report ? report : "(none)");
@@ -1380,6 +1384,45 @@ static void test_sdcard_zip(const char *scratch)
     free(dir);
 }
 
+/* A PackageInstaller session may use .apk for an archive. The phone
+ * must retry a container, but never reinterpret an APK with a broken
+ * manifest just because its assets include another APK. */
+static void test_phone_reports(const char *java_dir, const char *scratch)
+{
+    char *dir = mg_sprintf("%s/phone-reports", scratch);
+    char *file = mg_sprintf("%s/download.apk", dir);
+    char *hello = mg_sprintf("%s/hello.apk", java_dir);
+    char *report;
+    int i;
+    mg_path_mkdirs(dir);
+    for (i = 0; i < 3; ++i) {
+        zip_out z = {0};
+        int err = 0;
+        z.f = mg_file_open(file, MG_O_WRITE | MG_O_CREATE | MG_O_TRUNC, &err);
+        CHECK(z.f != NULL);
+        if (!z.f) break;
+        zip_add(&z, i == 0 ? "other.dat" : "nested/base.APK", (const u8 *)"test", 4);
+        if (i == 2) zip_add(&z, "AndroidManifest.xml", (const u8 *)"bad", 3);
+        zip_end(&z);
+        report = mg_wp81_apk_report(file, NULL, false);
+        CHECK(report && strstr(report, "\"ok\":false") && strstr(report, "\"error\":"));
+        CHECK(report && (strstr(report, "\"archive\":true") != NULL) == (i == 1));
+        megler_free(report);
+    }
+    if (exists(hello)) {
+        report = mg_wp81_apk_report(hello, NULL, false);
+        CHECK(report && strstr(report, "\"package\":\"megler.test.hello\"") && strstr(report, "\"runnable\":true"));
+        megler_free(report);
+        report = mg_wp81_apk_report(hello, NULL, true);
+        CHECK(report && strstr(report, "\"package\":\"megler.test.hello\"") && !strstr(report, "\"runnable\""));
+        megler_free(report);
+    }
+    remove_tree(dir);
+    free(hello);
+    free(file);
+    free(dir);
+}
+
 int mg_bundle_tests_run(const char *java_dir, const char *scratch, const char *real_dir)
 {
     static const char *const bip_kept[] = { "config.armeabi_v7a", "config.xxhdpi", "config.xxxhdpi" };
@@ -1404,6 +1447,7 @@ int mg_bundle_tests_run(const char *java_dir, const char *scratch, const char *r
     int i;
     g_checks = g_failed = 0;
     mg_path_mkdirs(scratch);
+    test_phone_reports(java_dir, scratch);
     test_app_bundle(java_dir, scratch, megler_data_dir(), false);
     test_app_bundle(java_dir, scratch, megler_data_dir(), true);
     test_odd_bundles(java_dir, scratch);

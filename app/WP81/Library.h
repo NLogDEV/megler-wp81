@@ -56,7 +56,7 @@ struct Entry {
             auto apk = utf8(path);
             Report report;
             string dir=utf8(splits());
-            char* json=megler_apk_report_splits(apk.c_str(),store?dir.c_str():nullptr);
+            char* json=mg_wp81_apk_report(apk.c_str(),store?dir.c_str():nullptr,false);
             report.read(json);
             megler_free(json);
             line=report.listing();
