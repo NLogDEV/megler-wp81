@@ -1380,7 +1380,7 @@ static i32 recv_any(gsock *s, void *buf, u32 n, int flags, void *from, u32 *from
             else give_local_name(NULL, 0, from, fromlen);
         }
     } else {
-        r = host_recv(s, (u8 *)buf, n, flags, &a, &cut, nonblock);
+        r = host_recv(s, (u8 *)buf, n, flags, from && fromlen ? &a : NULL, &cut, nonblock);
         if (!(flags & G_MSG_PEEK)) io_note(s, false, buf, r);
         if (r >= 0 && from && fromlen) {
             if (s->type == G_SOCK_STREAM || !a.family) *fromlen = 0;

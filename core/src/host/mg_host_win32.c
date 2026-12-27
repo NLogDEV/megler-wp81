@@ -6919,7 +6919,7 @@ i32 mg_sock_recv(mg_sock *k, void *buf, u32 n, int flags, mg_sockaddr *from, int
     int len = (int)sizeof(ss), r;
     if (said) *said = 0;
     if (k->ping) return ping_recv(k, buf, n, flags, from, said, err);
-    memset(&ss, 0, sizeof(ss));
+    if (from) memset(&ss, 0, sizeof(ss));
     BEFORE_SYSTEM_WRITE(buf, n);
     r = recvfrom(k->s, (char *)buf, n > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)n, native_flags(flags), from ? (struct sockaddr *)&ss : NULL, from ? &len : NULL);
     if (r == SOCKET_ERROR) {
@@ -6973,17 +6973,15 @@ int mg_sock_ready(mg_sock *k)
     struct timeval none = { 0, 0 };
     int out = 0;
     if (k->ping) return MG_SOCK_OUT | (k->ping->ready ? MG_SOCK_IN : 0);
-    FD_ZERO(&r);
-    FD_ZERO(&w);
-    FD_ZERO(&x);
-    FD_SET(k->s, &r);
-    FD_SET(k->s, &w);
-    FD_SET(k->s, &x);
+    /* Winsock sets are counted arrays. With a single socket there
+       is no membership search to do on either side of select(). */
+    r.fd_count = w.fd_count = x.fd_count = 1;
+    r.fd_array[0] = w.fd_array[0] = x.fd_array[0] = k->s;
     if (select(0, &r, &w, &x, &none) > 0) {
-        if (FD_ISSET(k->s, &r)) out |= MG_SOCK_IN;
-        if (FD_ISSET(k->s, &w)) out |= MG_SOCK_OUT;
+        if (r.fd_count) out |= MG_SOCK_IN;
+        if (w.fd_count) out |= MG_SOCK_OUT;
         /* Among the exceptions while connecting: the attempt failed (otherwise it is urgent data, which nothing here waits for). */
-        if (FD_ISSET(k->s, &x) && k->connecting && !k->failed) {
+        if (x.fd_count && k->connecting && !k->failed) {
             InterlockedExchange(&k->error_pending, 1);
             InterlockedExchange(&k->failed, 1);
             InterlockedExchange(&k->connecting, 0);

@@ -974,6 +974,28 @@ static void test_waiting(void)
     rd[900 / 32] |= 1u << (900 % 32);
     CHECK(N.select(901, rd, NULL, NULL, NULL) == -1 && err() == GE_BADF);
 
+    /* Sparse and dense masks, including bit 31, more than one word and
+       more descriptors than fit in the local poll list. */
+    {
+        int io[40], i, used = 0;
+        memset(rd, 0, sizeof(rd));
+        for (i = 0; i < 40; i++) {
+            int fd = N.eventfd(1, 0);
+            CHECK(fd >= 0 && fd < 900);
+            if (fd < 0 || fd >= 900) break;
+            io[used++] = fd;
+            rd[fd / 32] |= 1u << (fd % 32);
+        }
+        tv[0] = tv[1] = 0;
+        rd[900 / 32] |= 1u << (900 % 32);
+        CHECK(N.select(900, rd, NULL, NULL, tv) == used);
+        CHECK(!(rd[900 / 32] & (1u << (900 % 32))));
+        for (i = 0; i < used; i++) CHECK(rd[io[i] / 32] & (1u << (io[i] % 32)));
+        rd[900 / 32] |= 1u << (900 % 32);
+        CHECK(N.select(901, rd, NULL, NULL, tv) == -1 && err() == GE_BADF);
+        for (i = 0; i < used; i++) N.close(io[i]);
+    }
+
     /* epoll: the socket edge-triggered, the pipe and the eventfd level-triggered. */
     ep = N.epoll_create1(0);
     CHECK(ep >= 0);

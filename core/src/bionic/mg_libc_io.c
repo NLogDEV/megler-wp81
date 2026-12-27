@@ -6979,7 +6979,7 @@ static int g_ppoll(mg_pollfd *fds, unsigned count, const g_timespec *ts, const g
  */
 static int select_wait(int nfds, u32 *rd, u32 *wr, u32 *ex, int timeout_ms, const gulong *mask)
 {
-    mg_pollfd *p;
+    mg_pollfd local[16], *p = local;
     poll_ctx c;
     int n = 0, i, hits, total = 0;
     size_t bytes = (size_t)((nfds + 8 * sizeof(gulong) - 1) / (8 * sizeof(gulong))) * sizeof(gulong);
@@ -6987,32 +6987,48 @@ static int select_wait(int nfds, u32 *rd, u32 *wr, u32 *ex, int timeout_ms, cons
         mg_set_errno(GE_INVAL);
         return -1;
     }
-    p = (mg_pollfd *)mg_alloc(sizeof(mg_pollfd) * (size_t)(nfds + 1));
+    /* Only the set bits need a poll entry. Prepare the list outside the
+       shared descriptor lock, including the uncommon large-set allocation. */
+    for (i = 0; i < nfds; i += 32) {
+        u32 read_bits = rd ? rd[i / 32] : 0, write_bits = wr ? wr[i / 32] : 0, except_bits = ex ? ex[i / 32] : 0;
+        u32 bits = read_bits | write_bits | except_bits;
+        if (nfds - i < 32) bits &= (1u << (nfds - i)) - 1;
+        while (bits) {
+            u32 bit = bits & (0u - bits);
+#if defined(__clang__) || defined(__GNUC__)
+            int offset = __builtin_ctz(bits);
+#else
+            int offset = 0;
+            while (!(bit >> offset & 1u)) offset++;
+#endif
+            if (n == (int)MG_COUNT(local)) {
+                p = (mg_pollfd *)mg_alloc(sizeof(*p) * (size_t)nfds);
+                memcpy(p, local, sizeof(local));
+            }
+            p[n].fd = i + offset;
+            p[n].events = (i16)(((read_bits & bit) ? G_POLLIN : 0) | ((write_bits & bit) ? G_POLLOUT : 0) |
+                                ((except_bits & bit) ? G_POLLPRI : 0));
+            n++;
+            bits &= bits - 1;
+        }
+    }
     io_init();
     mg_lock_acquire(&g_io_lock);
-    for (i = 0; i < nfds; i++) {
-        int ev = 0;
-        if (rd && (rd[i / 32] >> (i % 32)) & 1) ev |= G_POLLIN;
-        if (wr && (wr[i / 32] >> (i % 32)) & 1) ev |= G_POLLOUT;
-        if (ex && (ex[i / 32] >> (i % 32)) & 1) ev |= G_POLLPRI;
-        if (!ev) continue;
-        if (!g_fds[i]) {
+    for (i = 0; i < n; i++) {
+        if (!g_fds[p[i].fd]) {
             /* Linux refuses a set with a descriptor that is not open in it, before waiting. */
             mg_lock_release(&g_io_lock);
-            free(p);
+            if (p != local) free(p);
             mg_set_errno(GE_BADF);
             return -1;
         }
-        p[n].fd = i;
-        p[n].events = (i16)ev;
-        n++;
     }
     mg_lock_release(&g_io_lock);
     c.fds = p;
     c.count = n;
     hits = wait_ready(poll_check, &c, timeout_ms, true, mask);
     if (hits < 0) {
-        free(p);
+        if (p != local) free(p);
         return -1;
     }
     if (rd) memset(rd, 0, bytes);
@@ -7024,7 +7040,7 @@ static int select_wait(int nfds, u32 *rd, u32 *wr, u32 *ex, int timeout_ms, cons
         if (wr && (p[i].revents & (G_POLLOUT | G_POLLERR)) && (p[i].events & G_POLLOUT)) { wr[fd / 32] |= 1u << (fd % 32); total++; }
         if (ex && (p[i].revents & G_POLLPRI) && (p[i].events & G_POLLPRI)) { ex[fd / 32] |= 1u << (fd % 32); total++; }
     }
-    free(p);
+    if (p != local) free(p);
     return total;
 }
 
