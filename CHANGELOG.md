@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Compose supported OpenGL SurfaceViews on the GPU. Resume normal frame spacing after a stall and report the slowest swap in each five-second interval.
+- Skip non-heap addresses during Java stack scans. Return unused heap pages and reduce graphics caches as the phone approaches its memory limit.
+- Give apps the [phone’s time zone and battery level](docs/WP81.md#clock-and-battery).
+
 - Keep supported Java TextureView frames on the GPU. Speed up scaling and opaque rows when OpenGL needs CPU composition.
 - Avoid a full-frame copy during software H.264 playback. Reuse GPU slots after failed video conversions and check for a working HEVC decoder.
 - Fix missing textures on some Lumia GPUs and let WebRTC select a recordable EGL configuration.

@@ -6,6 +6,8 @@ extern "C" unsigned mg_wp81_input_polls(void);
 #include "../../core/src/apk/mg_apk.h"
 #include "PhoneDisplay.h"
 #include "PhoneCache.h"
+#include "PhoneBattery.h"
+#include <windows.globalization.h>
 #include <windows.ui.viewmanagement.h>
 #include "PhoneMedia.h"
 #include "player/MediaHost.h"
@@ -116,6 +118,8 @@ static void logLine(int, const char* s, void*) {
     }
     ReleaseSRWLockExclusive(&logLock);
 }
+
+#include "DeviceState.inl"
 
 // Deliver changes to Android's ConnectivityManager, including after resume.
 // The event may arrive on any thread. Keep WinRT calls on the view thread.
@@ -345,6 +349,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
     ComPtr<B::IHardwareButtonsStatics> buttons;
     Output ui;
     Network network;
+    DeviceState device;
     ULONGLONG startedAt = 0;
     unsigned elapsed = 0;
     bool sampled = false, showingStartup = false;
@@ -491,6 +496,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
     }
     void tick() {
         if (networkDirty) network.update();
+        if (active() && device.battery && GetTickCount64() >= device.nextSample) device.sample();
         if(state==Importing){updatePrompt();return;}
         if(active()){
             if(!deferredTile.empty()&&!session->store.busy()){
@@ -564,6 +570,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 if(!pendingTile.empty()){openTile();return;}
                 startedAt = GetTickCount64();
                 watchdog.reset(startedAt);
+                device.start();
                 start(Starting, Session::launch);
                 // The guest owns its APK path and report. There is no return to
                 // the library in this process once launching has succeeded.
@@ -730,7 +737,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         if (state == Ready) drawLibrary();
         else {
             ui.label(L"MEGLER",18,24,15,ui.ink());
-            ui.label(L"0.2.0.2",253,24,14,ui.muted(),90);
+            ui.label(L"0.2.0.3",253,24,14,ui.muted(),90);
             if(modal())drawPrompt();
             else if(active()&&watchdog.seen&&!ui.frames)ui.label(L"Waiting for the app…",18,140,24,ui.ink());
             else if (state == Finished || showingStartup) {
@@ -948,6 +955,7 @@ public:
                 if(returning)return S_OK;
                 watchdog.reset(GetTickCount64());
                 if (canRun) ui.readTheme();
+                if (active()) device.sample();
                 InterlockedExchange(&networkDirty,1);
                 ui.dirty = true;
                 if (state == Playing) {
