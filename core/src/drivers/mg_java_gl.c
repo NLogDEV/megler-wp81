@@ -16,6 +16,9 @@
 #include "mg_java_gfx.h"
 
 #include <stdio.h>
+#if defined(__ARM_NEON) || defined(_M_ARM)
+#include <arm_neon.h>
+#endif
 
 #include "../bionic/mg_bionic.h"
 #include "../dvm/mg_dvm_internal.h"
@@ -821,6 +824,9 @@ static struct {
     bool have_views, shown_whole;
     bool views_empty;                  /* the views' picture is stop_shell's empty one: their next picture is taken whole */
     layer layers[MAX_LAYERS];
+    /* One scale map shared under g_window_lock. It holds no pixel data. */
+    i32 source_width, view_width;
+    u16 columns[4096];
     bool roots;
     mg_java_gl_stats stats, window;    /* in all, and as they stood at the start of the log's window */
     u64 first_swap, window_started;
@@ -992,21 +998,92 @@ static void show_part(i32 x0, i32 y0, i32 x1, i32 y1)
     if (C.show) C.show(C.out, C.width, C.height, C.width * 4, part);
 }
 
-/* How the views' picture lies over a layer, row by row, for the screen's rows [top, bottom). */
+/* Read only until we know a row needs blending. A transparent or fully
+ * covered row must be uniform across the entire visible part of the layer. */
+static u8 row_kind(const u8 *pixels, i32 count)
+{
+    u8 alpha = pixels[3];
+    if (alpha != 0 && alpha != 255) return ROW_MIXED;
+#if defined(__ARM_NEON) || defined(_M_ARM)
+    const u64 expected = alpha ? UINT64_MAX : 0;
+    while (count >= 8) {
+        uint8x8x4_t block = vld4_u8(pixels);
+        if (vget_lane_u64(vreinterpret_u64_u8(block.val[3]), 0) != expected) return ROW_MIXED;
+        pixels += 32;
+        count -= 8;
+    }
+#endif
+    for (; count > 0; --count, pixels += 4)
+        if (pixels[3] != alpha) return ROW_MIXED;
+    return alpha ? ROW_COVERED : ROW_HOLE;
+}
+
 static void classify(layer *l, i32 top, i32 bottom)
 {
-    i32 x0 = max_i(l->x, 0), x1 = min_i(l->x + l->w, C.width), n = x1 - x0, r, i;
-    size_t stride = (size_t)C.width * 4;
+    i32 x0 = max_i(l->x, 0), x1 = min_i(l->x + l->w, C.width);
     top = max_i(top, max_i(l->y, 0));
     bottom = min_i(bottom, min_i(l->y + l->h, C.height));
-    for (r = top; r < bottom; r++) {
-        const u8 *a = C.views + (size_t)r * stride + (size_t)x0 * 4 + 3;
-        i32 holes = 0, covered = 0;
-        for (i = 0; i < n; i++, a += 4) {
-            if (*a == 0) holes++;
-            else if (*a == 255) covered++;
+    for (i32 r = top; r < bottom; r++) {
+        const u8 *row = C.views + (size_t)r * C.width * 4;
+        l->rows[r - l->y] = x1 <= x0 ? ROW_COVERED : row_kind(row + (size_t)x0 * 4, x1 - x0);
+    }
+}
+
+/* Nearest-neighbour sampling is identical on every row. Index relative to
+ * the layer, so clipping and moving it never change the sampling phase.
+ * Oversized surfaces keep the original exact calculation. */
+static const u16 *scale_columns(const layer *l)
+{
+    if (l->fw == l->w || l->fw > UINT16_MAX || l->w > (i32)MG_COUNT(C.columns)) return NULL;
+    if (C.source_width != l->fw || C.view_width != l->w) {
+        for (i32 i = 0; i < l->w; ++i) C.columns[i] = (u16)(i * l->fw / l->w);
+        C.source_width = l->fw;
+        C.view_width = l->w;
+    }
+    return C.columns;
+}
+
+static inline i32 source_x(const layer *l, const u16 *columns, i32 x)
+{
+    if (columns) return columns[x];
+    return l->w == l->fw ? x : (i32)((i64)x * l->fw / l->w);
+}
+
+/* No view pixels to blend. Use the same opaque conversion for a layer
+ * above the views and for RGBA drawn through a hole in them. */
+static void opaque_row(u8 *dst, const u8 *row, i32 start, i32 count, bool bgra, const u16 *columns)
+{
+    if (columns) {
+        for (i32 i = 0; i < count; ++i, dst += 4) {
+            const u8 *pixel = row + columns[start + i] * 4;
+            dst[0] = pixel[bgra ? 0 : 2];
+            dst[1] = pixel[1];
+            dst[2] = pixel[bgra ? 2 : 0];
+            dst[3] = 255;
         }
-        l->rows[r - l->y] = (u8)(n <= 0 || covered == n ? ROW_COVERED : holes == n ? ROW_HOLE : ROW_MIXED);
+        return;
+    }
+    const u8 *src = row + (size_t)start * 4;
+#if defined(__ARM_NEON) || defined(_M_ARM)
+    while (count >= 8) {
+        uint8x8x4_t block = vld4_u8(src);
+        if (!bgra) {
+            uint8x8_t red = block.val[0];
+            block.val[0] = block.val[2];
+            block.val[2] = red;
+        }
+        block.val[3] = vdup_n_u8(255);
+        vst4_u8(dst, block);
+        src += 32;
+        dst += 32;
+        count -= 8;
+    }
+#endif
+    for (; count > 0; --count, src += 4, dst += 4) {
+        dst[0] = src[bgra ? 0 : 2];
+        dst[1] = src[1];
+        dst[2] = src[bgra ? 2 : 0];
+        dst[3] = 255;
     }
 }
 
@@ -1025,19 +1102,22 @@ static void compose(layer *l, i32 x0, i32 y0, i32 x1, i32 y1)
     x1 = min_i(min_i(x1, l->x + l->w), C.width);
     y1 = min_i(min_i(y1, l->y + l->h), C.height);
     if (!l->frame || l->fw <= 0 || l->fh <= 0 || x0 >= x1 || y0 >= y1) return;
+    const u16 *columns = scale_columns(l);
     for (r = y0; r < y1; r++) {
-        i32 lr = r - l->y, fr = l->fh - 1 - (i32)((i64)lr * l->fh / l->h);
+        i32 lr = r - l->y, fr = l->fh - 1 - (l->fh == l->h ? lr : (i32)((i64)lr * l->fh / l->h));
         const u8 *g = l->frame + (size_t)fr * frow;
         u8 *o = C.out + (size_t)r * stride;
         const u8 *v = C.views + (size_t)r * stride;
         u8 kind = l->rows_valid ? l->rows[lr] : (u8)ROW_MIXED;
         if (kind == ROW_COVERED) continue;      /* the composed picture has the views' row there already */
-        if (kind == ROW_HOLE && same && bgra) {
-            memcpy(o + (size_t)x0 * 4, g + (size_t)(x0 - l->x) * 4, (size_t)(x1 - x0) * 4);
+        if (kind == ROW_HOLE && (same || columns)) {
+            u8 *dst = o + (size_t)x0 * 4;
+            if (same && bgra) memcpy(dst, g + (size_t)(x0 - l->x) * 4, (size_t)(x1 - x0) * 4);
+            else opaque_row(dst, g, x0 - l->x, x1 - x0, bgra, columns);
             continue;
         }
         for (col = x0; col < x1; col++) {
-            const u8 *gp = g + (size_t)(same ? col - l->x : (i32)((i64)(col - l->x) * l->fw / l->w)) * 4, *vp = v + (size_t)col * 4;
+            const u8 *gp = g + (size_t)source_x(l, columns, col - l->x) * 4, *vp = v + (size_t)col * 4;
             u8 *op = o + (size_t)col * 4;
             u32 a = kind == ROW_HOLE ? 0 : vp[3], left = 255 - a;
             u32 b = bgra ? gp[0] : gp[2], gg = gp[1], rr = bgra ? gp[2] : gp[0];
@@ -1075,12 +1155,17 @@ static void compose_above(layer *l, i32 x0, i32 y0, i32 x1, i32 y1)
     x1 = min_i(min_i(x1, l->x + l->w), C.width);
     y1 = min_i(min_i(y1, l->y + l->h), C.height);
     if (!l->frame || l->fw <= 0 || l->fh <= 0 || x0 >= x1 || y0 >= y1) return;
+    const u16 *columns = scale_columns(l);
     for (r = y0; r < y1; r++) {
-        i32 lr = r - l->y, fr = l->fh - 1 - (i32)((i64)lr * l->fh / l->h);
+        i32 lr = r - l->y, fr = l->fh - 1 - (l->fh == l->h ? lr : (i32)((i64)lr * l->fh / l->h));
         const u8 *g = l->frame + (size_t)fr * frow;
         u8 *o = C.out + (size_t)r * stride;
+        if (!translucent && (same || columns)) {
+            opaque_row(o + (size_t)x0 * 4, g, x0 - l->x, x1 - x0, bgra, columns);
+            continue;
+        }
         for (col = x0; col < x1; col++) {
-            const u8 *gp = g + (size_t)(same ? col - l->x : (i32)((i64)(col - l->x) * l->fw / l->w)) * 4;
+            const u8 *gp = g + (size_t)source_x(l, columns, col - l->x) * 4;
             u8 *op = o + (size_t)col * 4;
             u32 b = bgra ? gp[0] : gp[2], gg = gp[1], rr = bgra ? gp[2] : gp[0], a = translucent ? gp[3] : 255, left = 255 - a;
             if (a == 255) {

@@ -7195,7 +7195,6 @@ static int run_gl(void)
     expect_resumed("I/GlTest: onResume", at, &said);
     expect_line("I/GlTest: created 2 thread=GLThread ", &at, 60);
     expect_line("I/GlTest: changed ", &at, 30);
-    resumed_end(&at, said);
     for (tries = 0; tries < 1000 && st1.swaps == st0.swaps && running(); tries++) {
         mg_sleep_ns(10000000ull);
         mg_java_gl_get_stats(&st1);
@@ -7214,7 +7213,9 @@ static int run_gl(void)
         u64 before;
         const char *size = strstr(line_at(at), "changed ");
         mg_gl_standin_stats sb;
-        /* (The surface the thread makes is told from the other view's by its size.) */
+        /* onResume can be logged after the GL thread's size. Consume both
+         * events only after taking the size from the change event. */
+        resumed_end(&at, said);
         CHECK(size && sscanf(size + 8, "%dx%d", &sw, &sh) == 2 && sw > 0 && sh > 0 && (sw != egl[2] || sh != egl[3]));
         megler_set_paused(true);
         expect_line("I/GlTest: onPause", &at, 30);

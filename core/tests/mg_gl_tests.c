@@ -2809,6 +2809,19 @@ static void test_window(void)
         CHECK_HEX(window_pixel(11, 8), 0xFFFF00);
         CHECK_HEX(window_pixel(12, 9), 0xFFFF00);
     }
+    /* A partial update at the last column changes the row classification.
+     * Re-sampling a clipped row must use the layer's original x origin. */
+    {
+        const i32 edge[] = {49, 25, 50, 26};
+        u8 *alpha = views + (25 * 64 + 49) * 4 + 3;
+        *alpha = 128;
+        CHECK(mg_java_gl_views(views, 64, 48, 64 * 4, edge));
+        CHECK_HEX(window_pixel(49, 25), 0x00007F);
+        CHECK_HEX(window_pixel(48, 25), 0x0000FF);
+        *alpha = 0;
+        CHECK(mg_java_gl_views(views, 64, 48, 64 * 4, edge));
+        CHECK_HEX(window_pixel(49, 25), 0x0000FF);
+    }
     /* The view moves (the views' next picture has its hole elsewhere): the old place is the views' again, the new one the frame's. */
     free(views);
     views = views_picture(64, 48, 20, 24, 40, 20, -1);
