@@ -4728,103 +4728,6 @@ static EGLBoolean window_swap(EGLDisplay d, surface *w)
 typedef void (*fn_read_pixels)(i32 x, i32 y, i32 width, i32 height, u32 format, u32 type, void *pixels);
 typedef void (*fn_pixel_store)(u32 pname, i32 param);
 #define GL_RGBA_ 0x1908
-#if MG_MOBILE_GRAPHICS
-#define GL_UNSIGNED_BYTE_ 0x1401
-#define GL_PACK_ALIGNMENT_ 0x0D05
-#define GL_PACK_ROW_LENGTH_ 0x0D02
-#define GL_PIXEL_PACK_BUFFER_ 0x88EB
-#define GL_PIXEL_PACK_BUFFER_BINDING_ 0x88ED
-#define GL_READ_FRAMEBUFFER_BINDING_ 0x8CAA
-#define GL_READ_FRAMEBUFFER_ 0x8CA8
-typedef void (*fn_bind_buffer)(u32 target, u32 buffer);
-typedef void (*fn_bind_framebuffer)(u32 target, u32 framebuffer);
-static mg_lock g_readback_lock = MG_LOCK_INIT;
-static u8 *g_readback, *g_readback_rgba;
-static size_t g_readback_size;
-#ifdef MG_WP81
-/* Use the guaranteed ES2 RGBA/UNSIGNED_BYTE pair on Phone ANGLE. */
-static int g_read_bgra = 0;
-#else
-static int g_read_bgra = -1;
-#endif   /* glReadPixels gives B, G, R, A here (GL_EXT_read_format_bgra): 1, 0, -1 not asked */
-
-static void mesa_present(int width, int height)
-{
-    const megler_run_config *run = mg_run_config();
-    fn_read_pixels read = A(fn_read_pixels, "glReadPixels");
-    fn_pixel_store store = A(fn_pixel_store, "glPixelStorei");
-    fn_gl_get_integerv get = A(fn_gl_get_integerv, "glGetIntegerv");
-    fn_bind_buffer bind_buffer = A(fn_bind_buffer, "glBindBuffer");
-    fn_bind_framebuffer bind_fb = A(fn_bind_framebuffer, "glBindFramebuffer");
-    size_t row = (size_t)width * 4, size = row * (size_t)height;
-    int pack = 0, pbo = 0, fb = 0, y;
-    if (!read || !store || !get || width <= 0 || height <= 0 || !run->window.present_pixels) {
-#ifdef MG_WP81
-        mg_note_once("egl: readback failed, %dx%d, read %d store %d get %d output %d", width, height,
-                     !!read, !!store, !!get, !!run->window.present_pixels);
-#endif
-        return;
-    }
-    mg_lock_acquire(&g_readback_lock);
-    if (size > g_readback_size) {
-        free(g_readback);
-        free(g_readback_rgba);
-        g_readback = (u8 *)malloc(size);
-        g_readback_rgba = (u8 *)malloc(size);
-        g_readback_size = g_readback && g_readback_rgba ? size : 0;
-    }
-    if (g_readback_size) {
-        /* The app's own state is put back as it was: its pack alignment, a pack buffer it has bound, the framebuffer it reads. */
-        get(GL_PACK_ALIGNMENT_, &pack);
-#if defined(MG_WP81)
-        /* ES 2 has a single framebuffer binding and no pack buffer. */
-        typedef const u8 *(*fn_version)(u32);
-        fn_version version = A(fn_version, "glGetString");
-        const char *es = version ? (const char *)version(0x1F02) : NULL;
-        bool es3 = es && strstr(es, "OpenGL ES 3");
-        if (es3) get(GL_PIXEL_PACK_BUFFER_BINDING_, &pbo);
-        get(es3 ? GL_READ_FRAMEBUFFER_BINDING_ : 0x8CA6, &fb);
-        u32 target = es3 ? GL_READ_FRAMEBUFFER_ : 0x8D40;
-#else
-        u32 target = GL_READ_FRAMEBUFFER_;
-        get(GL_PIXEL_PACK_BUFFER_BINDING_, &pbo);
-        get(GL_READ_FRAMEBUFFER_BINDING_, &fb);
-#endif
-        if (pbo && bind_buffer) bind_buffer(GL_PIXEL_PACK_BUFFER_, 0);
-        if (fb && bind_fb) bind_fb(target, 0);
-        store(GL_PACK_ALIGNMENT_, 4);
-        if (g_read_bgra < 0) {
-            typedef const u8 *(*fn_get_string_)(u32);
-            fn_get_string_ string = A(fn_get_string_, "glGetString");
-            const u8 *ext = string ? string(0x1F03) : NULL;
-            g_read_bgra = ext && strstr((const char *)ext, "GL_EXT_read_format_bgra") ? 1 : 0;
-        }
-        read(0, 0, width, height, g_read_bgra ? 0x80E1 : GL_RGBA_, GL_UNSIGNED_BYTE_, g_readback_rgba);
-        store(GL_PACK_ALIGNMENT_, pack ? pack : 4);
-        if (pbo && bind_buffer) bind_buffer(GL_PIXEL_PACK_BUFFER_, (u32)pbo);
-        if (fb && bind_fb) bind_fb(target, (u32)fb);
-        for (y = 0; y < height; y++) {
-            const u8 *from = g_readback_rgba + (size_t)(height - 1 - y) * row;
-            u8 *to = g_readback + (size_t)y * row;
-            int x;
-            if (g_read_bgra) {
-                /* Already B, G, R, A (GL_EXT_read_format_bgra): the rows turned over, and made opaque a word at a time. */
-                u32 *w = (u32 *)to;
-                memcpy(to, from, row);
-                for (x = 0; x < width; x++) w[x] |= 0xff000000u;
-                continue;
-            }
-            for (x = 0; x < width; x++, from += 4, to += 4) {
-                to[0] = from[2];
-                to[1] = from[1];
-                to[2] = from[0];
-                to[3] = 0xff;
-            }
-        }
-        run->window.present_pixels(run->window.user, g_readback, width, height, (int)row);
-    }
-    mg_lock_release(&g_readback_lock);
-#else
 #define GL_BGRA_EXT_ 0x80E1
 #define GL_IMPLEMENTATION_COLOR_READ_TYPE_ 0x8B9A
 #define GL_IMPLEMENTATION_COLOR_READ_FORMAT_ 0x8B9B
@@ -4901,6 +4804,102 @@ void mg_egl_readback_pack_finish(const mg_egl_readback_pack *saved, void (*store
     if (saved->buffer) bind(GL_PIXEL_PACK_BUFFER_, (u32)saved->buffer);
 }
 
+bool mg_egl_es2_pack_buffers(const char *extensions)
+{
+    return has_ext(extensions, "GL_NV_pixel_buffer_object") &&
+           has_ext(extensions, "GL_EXT_map_buffer_range") &&
+           has_ext(extensions, "GL_OES_mapbuffer");
+}
+
+#if MG_MOBILE_GRAPHICS
+static mg_lock g_readback_lock = MG_LOCK_INIT;
+static u8 *g_readback, *g_readback_rgba;
+static size_t g_readback_size;
+#ifdef MG_WP81
+/* Use the guaranteed ES2 RGBA/UNSIGNED_BYTE pair on Phone ANGLE. */
+static int g_read_bgra = 0;
+#else
+static int g_read_bgra = -1;
+#endif   /* glReadPixels gives B, G, R, A here (GL_EXT_read_format_bgra): 1, 0, -1 not asked */
+
+static void mesa_present(int width, int height)
+{
+    const megler_run_config *run = mg_run_config();
+    fn_read_pixels read = A(fn_read_pixels, "glReadPixels");
+    fn_pixel_store store = A(fn_pixel_store, "glPixelStorei");
+    fn_gl_get_integerv get = A(fn_gl_get_integerv, "glGetIntegerv");
+    fn_bind_buffer bind_buffer = A(fn_bind_buffer, "glBindBuffer");
+    fn_bind_framebuffer bind_fb = A(fn_bind_framebuffer, "glBindFramebuffer");
+    size_t row = (size_t)width * 4, size = row * (size_t)height;
+    int pack = 0, pbo = 0, fb = 0, y;
+    if (!read || !store || !get || width <= 0 || height <= 0 || !run->window.present_pixels) {
+#ifdef MG_WP81
+        mg_note_once("egl: readback failed, %dx%d, read %d store %d get %d output %d", width, height,
+                     !!read, !!store, !!get, !!run->window.present_pixels);
+#endif
+        return;
+    }
+    mg_lock_acquire(&g_readback_lock);
+    if (size > g_readback_size) {
+        free(g_readback);
+        free(g_readback_rgba);
+        g_readback = (u8 *)malloc(size);
+        g_readback_rgba = (u8 *)malloc(size);
+        g_readback_size = g_readback && g_readback_rgba ? size : 0;
+    }
+    if (g_readback_size) {
+        /* The app's own state is put back as it was: its pack alignment, a pack buffer it has bound, the framebuffer it reads. */
+        get(GL_PACK_ALIGNMENT_, &pack);
+#if defined(MG_WP81)
+        /* ES 2 has one framebuffer binding, and may expose pack buffers via NV. */
+        typedef const u8 *(*fn_version)(u32);
+        fn_version version = A(fn_version, "glGetString");
+        const char *es = version ? (const char *)version(0x1F02) : NULL;
+        bool es3 = es && strstr(es, "OpenGL ES 3");
+        if (es3 || (version && has_ext((const char *)version(0x1F03), "GL_NV_pixel_buffer_object")))
+            get(GL_PIXEL_PACK_BUFFER_BINDING_, &pbo);
+        get(es3 ? GL_READ_FRAMEBUFFER_BINDING_ : 0x8CA6, &fb);
+        u32 target = es3 ? GL_READ_FRAMEBUFFER_ : 0x8D40;
+#else
+        u32 target = GL_READ_FRAMEBUFFER_;
+        get(GL_PIXEL_PACK_BUFFER_BINDING_, &pbo);
+        get(GL_READ_FRAMEBUFFER_BINDING_, &fb);
+#endif
+        if (pbo && bind_buffer) bind_buffer(GL_PIXEL_PACK_BUFFER_, 0);
+        if (fb && bind_fb) bind_fb(target, 0);
+        store(GL_PACK_ALIGNMENT_, 4);
+        if (g_read_bgra < 0) {
+            typedef const u8 *(*fn_get_string_)(u32);
+            fn_get_string_ string = A(fn_get_string_, "glGetString");
+            const u8 *ext = string ? string(0x1F03) : NULL;
+            g_read_bgra = ext && strstr((const char *)ext, "GL_EXT_read_format_bgra") ? 1 : 0;
+        }
+        read(0, 0, width, height, g_read_bgra ? 0x80E1 : GL_RGBA_, GL_UNSIGNED_BYTE_, g_readback_rgba);
+        store(GL_PACK_ALIGNMENT_, pack ? pack : 4);
+        if (pbo && bind_buffer) bind_buffer(GL_PIXEL_PACK_BUFFER_, (u32)pbo);
+        if (fb && bind_fb) bind_fb(target, (u32)fb);
+        for (y = 0; y < height; y++) {
+            const u8 *from = g_readback_rgba + (size_t)(height - 1 - y) * row;
+            u8 *to = g_readback + (size_t)y * row;
+            int x;
+            if (g_read_bgra) {
+                /* Already B, G, R, A (GL_EXT_read_format_bgra): the rows turned over, and made opaque a word at a time. */
+                u32 *w = (u32 *)to;
+                memcpy(to, from, row);
+                for (x = 0; x < width; x++) w[x] |= 0xff000000u;
+                continue;
+            }
+            for (x = 0; x < width; x++, from += 4, to += 4) {
+                to[0] = from[2];
+                to[1] = from[1];
+                to[2] = from[0];
+                to[3] = 0xff;
+            }
+        }
+        run->window.present_pixels(run->window.user, g_readback, width, height, (int)row);
+    }
+    mg_lock_release(&g_readback_lock);
+#else
 static mg_lock g_readback_lock = MG_LOCK_INIT;
 static u8 *g_readback, *g_readback_rgba;
 static size_t g_readback_size;

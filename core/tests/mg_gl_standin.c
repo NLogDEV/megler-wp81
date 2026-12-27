@@ -120,6 +120,17 @@ static sb_context *volatile g_renderer;   /* the context made current last, on a
 static u64 g_dwell_ns;
 static bool g_complete, g_complete3;  /* the complete mode, and its OpenGL ES 3.0 (mg_gl_standin_set_complete3) */
 static bool complete_integer(u32 name, i32 *v);
+static bool es2_pack, fail_pack_map;
+static volatile i32 pack_maps;
+
+void mg_gl_standin_es2_pack(bool fail_map)
+{
+    es2_pack = true;
+    fail_pack_map = fail_map;
+    pack_maps = 0;
+}
+
+int mg_gl_standin_pack_maps(void) { return pack_maps; }
 
 /* ------------------------------------------------------------------- EGL */
 
@@ -1424,6 +1435,8 @@ void mg_gl_standin_set_reset_status(u32 status) { g_reset_status = status; }
  */
 static const char *extensions(void)
 {
+    if (es2_pack) return "GL_EXT_read_format_bgra GL_OES_rgb8_rgba8 GL_OES_depth24 GL_OES_EGL_image GL_ANGLE_get_tex_level_parameter "
+                         "GL_NV_pixel_buffer_object GL_EXT_map_buffer_range GL_OES_mapbuffer";
     return S.bgra ? "GL_EXT_read_format_bgra GL_OES_rgb8_rgba8 GL_OES_depth24 GL_OES_EGL_image GL_ANGLE_get_tex_level_parameter"
                   : "GL_OES_rgb8_rgba8 GL_OES_depth24 GL_OES_EGL_image GL_ANGLE_get_tex_level_parameter";
 }
@@ -1460,10 +1473,8 @@ static MG_GLAPI void g_GetIntegerv(u32 name, i32 *v)
     case GL_VIEWPORT: memcpy(v, t_ctx->viewport, sizeof(t_ctx->viewport)); break;
     case GL_FRAMEBUFFER_BINDING: *v = t_ctx->fb; break;
     case GL_READ_FRAMEBUFFER_BINDING: *v = t_ctx->read_fb; break;
-#if !MG_MOBILE_GRAPHICS
     case 0x8B9A: *v = 0x1401; break; /* GL_IMPLEMENTATION_COLOR_READ_TYPE: GL_UNSIGNED_BYTE */
     case 0x8B9B: *v = S.bgra ? GL_BGRA_EXT : GL_RGBA; break; /* GL_IMPLEMENTATION_COLOR_READ_FORMAT */
-#endif
     case GL_PACK_ALIGNMENT: *v = t_ctx->pack_align; break;
     case GL_UNPACK_ALIGNMENT: *v = t_ctx->unpack_align; break;
     case GL_PIXEL_PACK_BUFFER_BINDING: *v = (i32)t_ctx->pack_buffer; break;
@@ -1726,8 +1737,30 @@ void mg_gl_standin_set_complete3(bool on)
 
 /* ------------------------------------------------------------- the table */
 
+static MG_GLAPI void pack_size(u32 target, u32 pname, i32 *value)
+{
+    u32 b = t_ctx ? t_ctx->pack_buffer : 0;
+    *value = target == GL_PIXEL_PACK_BUFFER && pname == 0x8764 && b && b < MAX_OBJECTS ? (i32)S.buffers[b].size : 0;
+}
+
+static MG_GLAPI void *pack_map(u32 target, intptr_t offset, intptr_t length, u32 access)
+{
+    u32 b = t_ctx ? t_ctx->pack_buffer : 0;
+    if (fail_pack_map || target != GL_PIXEL_PACK_BUFFER || offset || access != 1 || !b ||
+        b >= MAX_OBJECTS || (size_t)length != S.buffers[b].size) return NULL;
+    mg_atomic_add(&pack_maps, 1);
+    return S.buffers[b].data;
+}
+
+static MG_GLAPI u8 pack_unmap(u32 target) { return target == GL_PIXEL_PACK_BUFFER; }
+
 void *mg_gl_standin(const char *name)
 {
+    if (es2_pack) {
+        if (!strcmp(name, "glGetBufferParameteriv")) return (void *)pack_size;
+        if (!strcmp(name, "glMapBufferRangeEXT")) return (void *)pack_map;
+        if (!strcmp(name, "glUnmapBufferOES")) return (void *)pack_unmap;
+    }
     static const struct { const char *name; void *fn; } k[] = {
         { "eglGetPlatformDisplayEXT", (void *)e_GetPlatformDisplay }, { "eglGetPlatformDisplay", (void *)e_GetPlatformDisplayAttrib },
         { "eglGetDisplay", (void *)e_GetDisplay }, { "eglInitialize", (void *)e_Initialize },
@@ -1806,6 +1839,7 @@ void mg_gl_standin_refuse_surfaces(int count, int width, int height)
 
 void mg_gl_standin_reset(bool bgra, bool es1)
 {
+    es2_pack = false;
     mg_lock_acquire(&g_lock);
     memset(&S.stats, 0, sizeof(S.stats));
     S.bgra = bgra;

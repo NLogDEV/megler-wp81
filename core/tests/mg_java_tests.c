@@ -7077,11 +7077,17 @@ static int run_gl(void)
        names five extensions, GL_ANGLE_get_tex_level_parameter among them, which the core asks of an EGL image's texture; the app is told
        two more, GL_KHR_texture_compression_astc_ldr and GL_OES_compressed_ETC1_RGB8_texture, whose textures the core decodes:
        ndk/mg_gltex.c.) */
-    CHECK(wait_line("I/GlTest: egl14 strings vendor=Megler renderer=stand-in for OpenGL ES version=OpenGL ES 2.0 (stand-in) extensions=7", 0, 30) >= 0);
+    int extensions = 7;
+#ifdef MG_WP81
+    if (GL.refuse) extensions += 3;
+#endif
+    snprintf(text, sizeof(text), "I/GlTest: egl14 strings vendor=Megler renderer=stand-in for OpenGL ES version=OpenGL ES 2.0 (stand-in) extensions=%d", extensions);
+    CHECK(wait_line(text, 0, 30) >= 0);
     /* The renderer, on the GL thread with its context current: created, changed, drawn, in that order. */
     expect_line("I/GlTest: created 1 thread=GLThread ", &at, 120);
     CHECK(strstr(line_at(at), "current=true version=2 config=8/16") != NULL);
-    expect_line("I/GlTest: strings vendor=Megler renderer=stand-in for OpenGL ES version=OpenGL ES 2.0 (stand-in) extensions=7 gl10=Megler", &at, 30);
+    snprintf(text, sizeof(text), "I/GlTest: strings vendor=Megler renderer=stand-in for OpenGL ES version=OpenGL ES 2.0 (stand-in) extensions=%d gl10=Megler", extensions);
+    expect_line(text, &at, 30);
     expect_line("I/GlTest: program linked=1 position=0 color=0 log=stand-in: program", &at, 30);
     /* GLUtils as Android's: an ALPHA_8 bitmap up as GL_ALPHA bytes, the app's unpack alignment of 4 kept. */
     expect_line("I/GlTest: glutils alpha8 format=0x1906 type=0x1401 error=0 align=4", &at, 30);
@@ -7132,6 +7138,20 @@ static int run_gl(void)
         now = due + period + a_ms;
         CHECK(mg_java_gl_pace(&due, now) == 0 && due == now - a_ms);
         CHECK(mg_java_gl_pace(&due, now + 5 * a_ms) == period - 6 * a_ms);
+        // Alternating slow and fast draws should not lose 3 ms per pair.
+        now = due;
+        for (k = 0; k < 30; ++k) {
+            const u64 slow = now + period + 3 * a_ms;
+            CHECK(mg_java_gl_pace(&due, slow) == 0);
+            CHECK(mg_java_gl_pace(&due, slow + 8 * a_ms) == period - 11 * a_ms);
+            now += 2 * period;
+        }
+        CHECK(due == now);
+        now += period + 8 * a_ms;
+        CHECK(mg_java_gl_pace(&due, now) == 0 && due == now - period / 4);
+        CHECK(mg_java_gl_pace(&due, now + a_ms) == period - period / 4 - a_ms);
+        now = due + 2 * period;
+        CHECK(mg_java_gl_pace(&due, now) == 0 && due == now);
 #else
         now += 60 * a_ms;
         waited += mg_java_gl_pace(&due, now);
@@ -7178,6 +7198,13 @@ static int run_gl(void)
         (int)GL.frames, (int)GL.places, (int)GL.composed);
     if (GL.refuse) CHECK(find_line("java: the shell did not take an OpenGL ES frame", 0) >= 0 && GL.composed == 0);
     else CHECK(find_line("java: the app draws with EGL on a view: from now on its window is composed by the shell", 0) >= 0 && GL.frames > 0 && GL.places > 0 && GL.composed > 0);
+#ifdef MG_WP81
+    if (GL.refuse) {
+        CHECK(find_line("java: asynchronous ES2 readback", 0) >= 0);
+        CHECK((find_line("java: ES2 pack buffers unavailable", 0) >= 0) == (getenv("MG_TEST_PACK_FAIL") != NULL));
+        if (!getenv("MG_TEST_PACK_FAIL")) CHECK(mg_gl_standin_pack_maps() >= 30);
+    }
+#endif
     /* The views over the frames: the GL view's blue, the triangle's yellow at its centroid, the label over it, the EGL10 view's green. */
     CHECK(pixel(gl[0] + 4, gl[1] + 4) == 0x0080FF);
     CHECK(pixel(gl[0] + gl[2] / 2, gl[1] + gl[3] * 7 / 12) == 0xFFFF00);
@@ -8972,6 +8999,9 @@ int mg_tests_java_run(const char *which, const char *apk, const char *android_ro
         mg_egl_set_provider(mg_gl_standin);
     }
     mg_gl_standin_reset(true, !GL.refuse);
+#ifdef MG_WP81
+    if (GL.refuse && !strcmp(which, "gl")) mg_gl_standin_es2_pack(getenv("MG_TEST_PACK_FAIL") != NULL);
+#endif
     /*
      * An app that brings a GL stack of its own -- the WebView's Chromium, whose ANGLE loads every function of EGL and OpenGL ES
      * and makes its context before the first page -- gets every function there (the stand-in's complete mode). A test app

@@ -176,6 +176,11 @@ typedef struct mg_egl_readback_surface {
 i32 mg_egl_readback_surface_begin(void *display, void *draw, mg_egl_readback_surface *saved);
 i32 mg_egl_readback_surface_end(void *display, void *draw, const mg_egl_readback_surface *saved);
 
+/* Check for a reset reported by the current Mesa D3D12 context, when it supports reset notification. */
+void mg_egl_poll_mesa_reset(void);
+#endif
+
+bool mg_egl_es2_pack_buffers(const char *extensions);
 /* With the read framebuffer selected, whether its implementation-defined format is byte BGRA. */
 bool mg_egl_readback_bgra(bool es2, const char *extensions, void (*get)(u32, i32 *));
 
@@ -188,9 +193,6 @@ typedef struct mg_egl_readback_pack {
 bool mg_egl_readback_pack_begin(mg_egl_readback_pack *saved, bool es3, const char *extensions,
                                 void (*get)(u32, i32 *), void (*store)(u32, i32), void (*bind)(u32, u32));
 void mg_egl_readback_pack_finish(const mg_egl_readback_pack *saved, void (*store)(u32, i32), void (*bind)(u32, u32));
-/* Check for a reset reported by the current Mesa D3D12 context, when it supports reset notification. */
-void mg_egl_poll_mesa_reset(void);
-#endif
 bool mg_egl_lost_take_current(void);
 void mg_egl_lost_refused(const char *what);
 extern u64 mg_egl_lost_grace_ns;

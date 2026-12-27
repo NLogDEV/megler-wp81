@@ -36,7 +36,7 @@ enum {
     GL_INFO_LOG_LENGTH = 0x8B84, GL_SHADER_SOURCE_LENGTH = 0x8B88, GL_ACTIVE_UNIFORM_MAX_LENGTH = 0x8B87,
     GL_ACTIVE_ATTRIBUTE_MAX_LENGTH = 0x8B8A, GL_TRANSFORM_FEEDBACK_VARYING_MAX_LENGTH = 0x8C76, GL_UNIFORM_BLOCK_NAME_LENGTH = 0x8A41,
 #if MG_MOBILE_GRAPHICS
-    GL_BUFFER_MAP_LENGTH = 0x9120, GL_NAME_LENGTH = 0x92F9,
+    GL_STREAM_DRAW = 0x88E0, GL_BUFFER_SIZE = 0x8764, GL_BUFFER_MAP_LENGTH = 0x9120, GL_NAME_LENGTH = 0x92F9,
     GL_FRAMEBUFFER = 0x8D40, GL_FRAMEBUFFER_BINDING = 0x8CA6, GL_READ_FRAMEBUFFER = 0x8CA8, GL_READ_FRAMEBUFFER_BINDING = 0x8CAA,
     GL_PIXEL_PACK_BUFFER = 0x88EB, GL_PIXEL_PACK_BUFFER_BINDING = 0x88ED, GL_PACK_ROW_LENGTH = 0x0D02, GL_PACK_SKIP_ROWS = 0x0D03,
     GL_PACK_SKIP_PIXELS = 0x0D04, GL_PACK_ALIGNMENT = 0x0D05, GL_STREAM_READ = 0x88E1, GL_MAP_READ_BIT = 0x0001,
@@ -204,7 +204,7 @@ enum {
     F_READ_BUFFER, F_FRAMEBUFFER_STATUS,
 #endif
     F_GEN_BUFFERS, F_DELETE_BUFFERS, F_BUFFER_DATA, F_UNMAP_BUFFER,
-    F_COUNT
+    F_MAP_EXT, F_UNMAP_OES, F_BUFFER_IV, F_COUNT
 };
 static void *g_fn[F_COUNT];
 #define FN(type, id, name) ((type)mg_java_gl_fn(&g_fn[id], name))
@@ -579,6 +579,9 @@ typedef struct gl_ctx {
     EGLContext handle;
     int version;                       /* as made: 1, 2 or 3 */
 #if MG_MOBILE_GRAPHICS
+#ifdef MG_WP81
+    bool es2_pack;
+#endif
     i32 bgra;                          /* frames read back as B, G, R, A: 1 yes, 0 no, -1 not asked yet */
 } gl_ctx;
 
@@ -693,7 +696,10 @@ typedef struct gl_surf {
     bool share_asked;
     u32 swaps;
     u64 traced_at;                     /* trace-surfaces: when its frame was last looked at */
-    u32 pbo[2];                        /* read_back's two pixel pack buffers, of pbo_ctx's (OpenGL ES 3): one frame read into one */
+#ifdef MG_WP81
+    bool pending, pbo_disabled;         /* Managed ES2: one outstanding read at most. */
+#endif
+    u32 pbo[2];                        /* One frame is read into one pack buffer */
     bool pbo_full[2];                  /*   while the frame before is taken out of the other */
 #else
     bool share_asked, mutex_failed;
@@ -1575,7 +1581,9 @@ static u32 frame_pixel(const u8 *px, int width, int x, int y, bool bgra)
 }
 
 #if MG_MOBILE_GRAPHICS
-static bool read_back(gl_surf *s, gl_ctx *x);
+typedef enum { READ_CURRENT, READ_SWAP, READ_LAST } read_request;
+typedef enum { READ_FAILED, READ_READY, READ_QUEUED } read_result;
+static read_result read_back(gl_surf *s, gl_ctx *x, read_request request);
 #else
 static bool read_back(gl_surf *s, gl_ctx *x, bool allow_async, bool force_rgba);
 #endif
@@ -1593,7 +1601,7 @@ static void trace_frame(gl_surf *s, gl_ctx *x, layer *l)
     bool bgra;
     u32 centre;
 #if MG_MOBILE_GRAPHICS
-    if (!read_back(s, x)) return;
+    if (read_back(s, x, READ_CURRENT) != READ_READY) return;
 #else
     if (!read_back(s, x, false, false)) return;
 #endif
@@ -1730,59 +1738,131 @@ failed:
 #endif
 }
 
-/*
- * The frame of a window surface, read back on the thread that drew it with its context current: rows bottom first, as
- * B, G, R, A where this OpenGL ES offers that (GL_EXT_read_format_bgra), else R, G, B, A. From the surface whatever
- * framebuffer the app has bound, into memory whatever pack buffer and pack state it has; all of that as it was after.
- */
 #if MG_MOBILE_GRAPHICS
-static bool read_back(gl_surf *s, gl_ctx *x)
+#ifdef MG_WP81
+/* Only the managed GL thread owns the context through resize and can drain
+ * the last picture when a continuous renderer changes to requestRender. */
+static void release_pack_buffers(gl_surf *s)
+{
+    fn_gen_buffers del = FN(fn_gen_buffers, F_DELETE_BUFFERS, "glDeleteBuffers");
+    if (del && (s->pbo[0] || s->pbo[1])) del(2, s->pbo);
+    s->pbo[0] = s->pbo[1] = 0;
+    s->pending = false;
+}
+
+/* Queue the current frame before mapping the previous one. Never wait on
+ * the buffer we just submitted. READ_LAST consumes without submitting. */
+static read_result es2_readback(gl_surf *s, gl_ctx *x, read_request request, fn_read_pixels read, fn_bind bind, size_t size)
+{
+    typedef void (*fn_flush)(void);
+    fn_gen_buffers gen = FN(fn_gen_buffers, F_GEN_BUFFERS, "glGenBuffers");
+    fn_gen_buffers del = FN(fn_gen_buffers, F_DELETE_BUFFERS, "glDeleteBuffers");
+    fn_buffer_data data = FN(fn_buffer_data, F_BUFFER_DATA, "glBufferData");
+    fn_getiv get = FN(fn_getiv, F_BUFFER_IV, "glGetBufferParameteriv");
+    fn_map_range map = FN(fn_map_range, F_MAP_EXT, "glMapBufferRangeEXT");
+    fn_unmap_buffer unmap = FN(fn_unmap_buffer, F_UNMAP_OES, "glUnmapBufferOES");
+    fn_flush flush = FN(fn_flush, F_FLUSH, "glFlush");
+    int next = s->pbo_next;
+    const void *pixels;
+    bool pending = s->pending;
+    if (!s->pbo[0]) {
+        u64 limit = mg_mem_limit();
+        int i;
+        if (!gen || !del || !data || !get || !map || !unmap || !flush ||
+            size > (4u << 20) || (limit && mg_mem_usage() + (64ull << 20) > limit)) goto failed;
+        gen(2, s->pbo);
+        if (!s->pbo[0] || !s->pbo[1]) goto failed;
+        for (i = 0; i < 2; ++i) {
+            i32 bytes = 0;
+            bind(GL_PIXEL_PACK_BUFFER, s->pbo[i]);
+            /* STREAM_DRAW is a valid ES2 hint even on drivers which do
+               not accept the ES3 STREAM_READ enum. */
+            data(GL_PIXEL_PACK_BUFFER, (intptr_t)size, NULL, GL_STREAM_DRAW);
+            get(GL_PIXEL_PACK_BUFFER, GL_BUFFER_SIZE, &bytes);
+            if (bytes != (i32)size) goto failed;
+        }
+        mg_info("java: asynchronous ES2 readback, two %dx%d pack buffers", s->width, s->height);
+    }
+    if (request == READ_SWAP) {
+        bind(GL_PIXEL_PACK_BUFFER, s->pbo[next]);
+        read(0, 0, s->width, s->height, x->bgra ? GL_BGRA_EXT : GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        flush();
+        s->pbo_next ^= 1;
+        s->pending = true;
+        if (!pending) {
+            bind(GL_PIXEL_PACK_BUFFER, 0);
+            return READ_QUEUED;
+        }
+    } else {
+        s->pending = false;
+    }
+    bind(GL_PIXEL_PACK_BUFFER, s->pbo[next ^ 1]);
+    pixels = map(GL_PIXEL_PACK_BUFFER, 0, (intptr_t)size, GL_MAP_READ_BIT);
+    if (!pixels) goto failed;
+    memcpy(s->pixels, pixels, size);
+    if (!unmap(GL_PIXEL_PACK_BUFFER)) goto failed;
+    bind(GL_PIXEL_PACK_BUFFER, 0);
+    return READ_READY;
+
+failed:
+    bind(GL_PIXEL_PACK_BUFFER, 0);
+    release_pack_buffers(s);
+    s->pbo_disabled = true;
+    mg_note_once("java: ES2 pack buffers unavailable, using synchronous readback");
+    return READ_FAILED;
+}
+#endif
+
+/* Read the default framebuffer bottom-first. Leave the app's framebuffer,
+ * pack buffer and pixel-store settings intact on every path. */
+static read_result read_back(gl_surf *s, gl_ctx *x, read_request request)
 {
     fn_get_integerv get = FN(fn_get_integerv, F_GET_INTEGERV, "glGetIntegerv");
     fn_bind bind_fb = FN(fn_bind, F_BIND_FRAMEBUFFER, "glBindFramebuffer"), bind_buffer = FN(fn_bind, F_BIND_BUFFER, "glBindBuffer");
     fn_pixel_storei store = FN(fn_pixel_storei, F_PIXEL_STOREI, "glPixelStorei");
     fn_read_pixels read = FN(fn_read_pixels, F_READ_PIXELS, "glReadPixels");
-    i32 fb = 0, pack = 4, pack_buffer = 0, row_length = 0, skip_rows = 0, skip_pixels = 0;
+    fn_get_string string = FN(fn_get_string, F_GET_STRING, "glGetString");
+    const char *ext = string ? (const char *)string(GL_EXTENSIONS) : NULL;
+    mg_egl_readback_pack pack;
+    i32 fb = 0;
     u32 fb_target = x->version >= 3 ? GL_READ_FRAMEBUFFER : GL_FRAMEBUFFER;
-    size_t need = (size_t)s->width * (size_t)s->height * 4;
-    if (!get || !store || !read) return false;
-    if (x->bgra < 0) {
-        fn_get_string string = FN(fn_get_string, F_GET_STRING, "glGetString");
-        const u8 *ext = string ? string(GL_EXTENSIONS) : NULL;
-        x->bgra = ext && strstr((const char *)ext, "GL_EXT_read_format_bgra") ? 1 : 0;
-    }
+    read_result result = READ_FAILED;
+    size_t need;
+    if (!get || !store || !read || (x->version >= 2 && !bind_fb) || s->width <= 0 || s->height <= 0 ||
+        (size_t)s->width > SIZE_MAX / 4 / (size_t)s->height) return READ_FAILED;
+    need = (size_t)s->width * (size_t)s->height * 4;
     if (s->pixels_size < need) {
-        free(s->pixels);
-        s->pixels = (u8 *)mg_alloc(need);
+        u8 *pixels = (u8 *)realloc(s->pixels, need);
+        if (!pixels) return READ_FAILED;
+        s->pixels = pixels;
         s->pixels_size = need;
     }
-    if (x->version >= 2 && bind_fb) {
+    if (x->version >= 2) {
         get(x->version >= 3 ? GL_READ_FRAMEBUFFER_BINDING : GL_FRAMEBUFFER_BINDING, &fb);
         if (fb) bind_fb(fb_target, 0);
     }
-    if (x->version >= 3) {
-        get(GL_PIXEL_PACK_BUFFER_BINDING, &pack_buffer);
-        get(GL_PACK_ROW_LENGTH, &row_length);
-        get(GL_PACK_SKIP_ROWS, &skip_rows);
-        get(GL_PACK_SKIP_PIXELS, &skip_pixels);
-        if (pack_buffer && bind_buffer) bind_buffer(GL_PIXEL_PACK_BUFFER, 0);
-        if (row_length) store(GL_PACK_ROW_LENGTH, 0);
-        if (skip_rows) store(GL_PACK_SKIP_ROWS, 0);
-        if (skip_pixels) store(GL_PACK_SKIP_PIXELS, 0);
+    if (x->bgra < 0) {
+#ifdef MG_WP81
+        x->es2_pack = x->version == 2 && mg_egl_es2_pack_buffers(ext);
+        x->bgra = mg_egl_readback_bgra(x->version >= 2, ext, get);
+#else
+        x->bgra = ext && strstr(ext, "GL_EXT_read_format_bgra") ? 1 : 0;
+#endif
     }
-    get(GL_PACK_ALIGNMENT, &pack);
-    if (pack != 4) store(GL_PACK_ALIGNMENT, 4);
-    if (!read_back_async(s, x, read, bind_buffer, need))
-        read(0, 0, s->width, s->height, x->bgra ? GL_BGRA_EXT : GL_RGBA, GL_UNSIGNED_BYTE, s->pixels);
-    if (pack != 4) store(GL_PACK_ALIGNMENT, pack);
-    if (x->version >= 3) {
-        if (bind_buffer) bind_buffer(GL_PIXEL_PACK_BUFFER, (u32)pack_buffer);
-        if (row_length) store(GL_PACK_ROW_LENGTH, row_length);
-        if (skip_rows) store(GL_PACK_SKIP_ROWS, skip_rows);
-        if (skip_pixels) store(GL_PACK_SKIP_PIXELS, skip_pixels);
+    if (mg_egl_readback_pack_begin(&pack, x->version >= 3, ext, get, store, bind_buffer)) {
+#ifdef MG_WP81
+        if (x->es2_pack && s->pbo_ctx == x && !s->pbo_disabled && request != READ_CURRENT)
+            result = es2_readback(s, x, request, read, bind_buffer, need);
+#endif
+        if (result == READ_FAILED) {
+            if (request == READ_CURRENT || x->version < 3 || !read_back_async(s, x, read, bind_buffer, need))
+                read(0, 0, s->width, s->height, x->bgra ? GL_BGRA_EXT : GL_RGBA, GL_UNSIGNED_BYTE, s->pixels);
+            result = READ_READY;
+        }
+        mg_egl_readback_pack_finish(&pack, store, bind_buffer);
     }
     if (fb) bind_fb(fb_target, (u32)fb);
-    return true;
+    return result;
 #else
 static bool read_back_current(gl_surf *s, gl_ctx *x, bool allow_async, bool force_rgba)
 {
@@ -1883,13 +1963,19 @@ u64 mg_java_gl_pace(u64 *due, u64 now)
 #ifdef MG_WP81
     /* The phone presents the latest picture. Bursts after a long frame
        only displace pictures before the UI can present them. Keep the
-       phase through small scheduling jitter, reset it after a miss. */
-    const u64 late = period + 2000000ull;
+       phase through small scheduling jitter. Recover at most a quarter
+       frame on the next turn, and discard a whole missed interval. */
+    if (!*due || now >= *due + 2 * period) {
+        *due = now;
+    } else {
+        *due += period;
+        if (now > *due + period / 4) *due = now - period / 4;
+    }
 #else
     const u64 late = 100000000ull;
-#endif
     if (!*due || now > *due + late) *due = now;
     else *due += period;
+#endif
     return *due > now ? *due - now : 0;
 }
 
@@ -2181,6 +2267,49 @@ static bool shell_frame(gl_surf *s, layer *l, bool *shown, u64 *finished)
     return taken;
 }
 
+static void show_readback(gl_surf *s, gl_ctx *x, layer *l, u64 t0, u64 t1)
+{
+    u64 t2 = 0, t3;
+    bool shown = false;
+    void *paused;
+    /* (Composing and showing make no call of OpenGL ES: not in the display's turn.) */
+    paused = mg_egl_turn_pause();
+    mg_lock_acquire(&g_window_lock);
+    if (l->active) {
+        /* The frame just read is the layer's now; the layer's last one is where the next is read to. */
+        u8 *spare = l->frame;
+        size_t spare_size = l->frame_size;
+        l->frame = s->pixels;
+        l->frame_size = s->pixels_size;
+        l->fw = s->width;
+        l->fh = s->height;
+        l->bgra = x->bgra == 1;
+        s->pixels = spare;
+        s->pixels_size = spare_size;
+        if (C.have_views && l->placed && l->w > 0 && l->h > 0) {
+            /* A layer over the views or a media overlay, or one another layer's rectangle crosses: its rectangle composed whole, the layers in their order. */
+            if ((l->flags & (MEGLER_GL_ABOVE | MEGLER_GL_OVERLAY)) || crossed(l)) {
+                compose_part(l->x, l->y, l->x + l->w, l->y + l->h);
+            } else {
+                if (!l->rows_valid) {
+                    classify(l, 0, C.height);
+                    l->rows_valid = true;
+                }
+                compose(l, l->x, l->y, l->x + l->w, l->y + l->h);
+            }
+            t2 = mg_time_monotonic_ns();
+            show_part(l->x, l->y, l->x + l->w, l->y + l->h);
+            shown = true;
+        }
+    }
+    if (!shown) t2 = mg_time_monotonic_ns();
+    t3 = mg_time_monotonic_ns();
+    record_swap(t0, t1, t2, t3, shown);
+    mg_lock_release(&g_window_lock);
+    mg_egl_turn_resume(paused);
+    if (shown) mg_run_count_frame();
+}
+
 /*
  * A swap: a window surface's frame handed to the shell, which composes the window (shell_frame), or read back, composed
  * under the views here and shown; and the swap paced. A pbuffer's swap does nothing, as on Android. The thread is the one
@@ -2189,9 +2318,8 @@ static bool shell_frame(gl_surf *s, layer *l, bool *shown, u64 *finished)
 static bool swap(gl_surf *s, gl_ctx *x)
 {
     layer *l;
-    u64 t0, t1, t2 = 0, t3;
+    u64 t0, t1;
     bool shown = false;
-    void *paused;
     if (!s || !x) return false;
 #if !MG_MOBILE_GRAPHICS
     mg_egl_poll_mesa_reset();
@@ -2255,7 +2383,11 @@ static bool swap(gl_surf *s, gl_ctx *x)
         stop_shell();
         mg_lock_release(&g_window_lock);
     }
-    if (!read_back(s, x)) return false;
+    switch (read_back(s, x, READ_SWAP)) {
+        case READ_FAILED: return false;
+        case READ_QUEUED: pace(s); return true;
+        case READ_READY: break;
+    }
 #else
         if (s->mutex_failed) {
             t_error = mg_egl_device_removed() ? EGL_CONTEXT_LOST : EGL_BAD_SURFACE;
@@ -2268,42 +2400,7 @@ static bool swap(gl_surf *s, gl_ctx *x)
     if (!read_back(s, x, true, false)) return false;
 #endif
     t1 = mg_time_monotonic_ns();
-    /* (Composing and showing make no call of OpenGL ES: not in the display's turn.) */
-    paused = mg_egl_turn_pause();
-    mg_lock_acquire(&g_window_lock);
-    if (l->active) {
-        /* The frame just read is the layer's now; the layer's last one is where the next is read to. */
-        u8 *spare = l->frame;
-        size_t spare_size = l->frame_size;
-        l->frame = s->pixels;
-        l->frame_size = s->pixels_size;
-        l->fw = s->width;
-        l->fh = s->height;
-        l->bgra = x->bgra == 1;
-        s->pixels = spare;
-        s->pixels_size = spare_size;
-        if (C.have_views && l->placed && l->w > 0 && l->h > 0) {
-            /* A layer over the views or a media overlay, or one another layer's rectangle crosses: its rectangle composed whole, the layers in their order. */
-            if ((l->flags & (MEGLER_GL_ABOVE | MEGLER_GL_OVERLAY)) || crossed(l)) {
-                compose_part(l->x, l->y, l->x + l->w, l->y + l->h);
-            } else {
-                if (!l->rows_valid) {
-                    classify(l, 0, C.height);
-                    l->rows_valid = true;
-                }
-                compose(l, l->x, l->y, l->x + l->w, l->y + l->h);
-            }
-            t2 = mg_time_monotonic_ns();
-            show_part(l->x, l->y, l->x + l->w, l->y + l->h);
-            shown = true;
-        }
-    }
-    if (!shown) t2 = mg_time_monotonic_ns();
-    t3 = mg_time_monotonic_ns();
-    record_swap(t0, t1, t2, t3, shown);
-    mg_lock_release(&g_window_lock);
-    mg_egl_turn_resume(paused);
-    if (shown) mg_run_count_frame();
+    show_readback(s, x, l, t0, t1);
     pace(s);
     return true;
 }
@@ -2654,7 +2751,7 @@ bool mg_java_gl_window_swap_texture(void *surface, int width, int height, int te
     } else {
         /* On no view: the frame read back for the texture, R, G, B, A as SurfaceTexture.meglerPostRgba takes it, and the swap paced. */
         n->ctx.bgra = 0;
-        if (read_back(n->s, &n->ctx)) {
+        if (read_back(n->s, &n->ctx, READ_CURRENT) == READ_READY) {
             u8 *spare = n->frame;
             size_t spare_size = n->frame_size;
             n->frame = n->s->pixels;
@@ -2810,6 +2907,16 @@ static void tell_egl(gl_view *g, gl_ctx *x, gl_surf *s)
     if (!mg_dvm_call_static("javax/microedition/khronos/egl/MeglerEGL", "meglerRenderThread", "(JJIIILandroid/view/SurfaceView;)V", args, NULL)) mg_dvm_clear_pending();
 }
 
+static void free_render_surface(gl_surf *s, gl_ctx *x)
+{
+#ifdef MG_WP81
+    if (s->pbo_ctx == x && s->pbo[0] && !mg_egl_lost() && make_current(s, x))
+        release_pack_buffers(s);
+#endif
+    make_current(NULL, x);
+    surf_free(s);
+}
+
 static MG_HOSTCB void gl_main(void *arg)
 {
     gl_view *g = (gl_view *)arg;
@@ -2868,8 +2975,7 @@ static MG_HOSTCB void gl_main(void *arg)
         if (state & (FRAME_NO_SURFACE | FRAME_PAUSED)) {
             /* As Android's GLThread: the surface goes when the view's does and on pause, and the context too on pause unless the app asked to keep it. */
             if (s) {
-                make_current(NULL, x);
-                surf_free(s);
+                free_render_surface(s, x);
                 s = NULL;
                 tell_egl(g, x, NULL);
             }
@@ -2917,9 +3023,12 @@ static MG_HOSTCB void gl_main(void *arg)
                 continue;
             }
             s = surf_new(sw, sh, l);
+#ifdef MG_WP81
+            if (s && x->version == 2 && g_shell && g_shell->present && !mg_flag("gl-sync-readback"))
+                s->pbo_ctx = x;
+#endif
             if (old) {
-                make_current(NULL, x);
-                surf_free(old);
+                free_render_surface(old, x);
             }
             if (!s) {
                 /*
@@ -3007,7 +3116,7 @@ static MG_HOSTCB void gl_main(void *arg)
             args[0].l = g->gl10;
             if (!mg_dvm_call_virtual(g->renderer, "onDrawFrame", "(Ljavax/microedition/khronos/opengles/GL10;)V", args, NULL)) break;
             /* (The renderer may have made another context current: the frame is this one's.) */
-            make_current(s, x);
+            if (!make_current(s, x) && !mg_egl_lost()) break;
             if (!swap(s, x) && mg_egl_lost()) {
                 /*
                  * EGL_CONTEXT_LOST: Mesa's device is lost (ndk/mg_egl.c, "a lost device"). As Android's GLThread then, the
@@ -3056,8 +3165,7 @@ static MG_HOSTCB void gl_main(void *arg)
 #if !MG_MOBILE_GRAPHICS
             }
             if (!swapped && s->mutex_failed) {
-                make_current(NULL, x);
-                surf_free(s);
+                free_render_surface(s, x);
                 s = NULL;
                 owed = true;
                 w = h = 0;
@@ -3067,6 +3175,13 @@ static MG_HOSTCB void gl_main(void *arg)
 #endif
             }
         } else {
+#ifdef MG_WP81
+            if (s->pending && !mg_egl_lost() && make_current(s, x)) {
+                u64 start = mg_time_monotonic_ns();
+                if (read_back(s, x, READ_LAST) == READ_READY)
+                    show_readback(s, x, s->layer, start, mg_time_monotonic_ns());
+            }
+#endif
             gl_wait(seen);
         }
     }
@@ -3080,8 +3195,7 @@ end:
         mg_dvm_clear_pending();
     }
     if (s) {
-        make_current(NULL, x);
-        surf_free(s);
+        free_render_surface(s, x);
     }
     if (x) {
         make_current(NULL, NULL);

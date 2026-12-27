@@ -96,6 +96,8 @@ void mg_gl_standin_displays(int *asked, int *warp);
  * system's: the WebView's Chromium. Off unless asked for, and left as it is by mg_gl_standin_reset.
  */
 void mg_gl_standin_set_complete(bool on);
+void mg_gl_standin_es2_pack(bool fail_map);
+int mg_gl_standin_pack_maps(void);
 /*
  * The complete mode of OpenGL ES 3.0: contexts of 3.0 made, its limits answered, buffers mapped to memory of their own,
  * fences signalled as they are made, every other function there doing nothing -- for an engine that refuses a device of
