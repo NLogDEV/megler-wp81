@@ -2937,6 +2937,7 @@ static struct {
     volatile u32 last_px;              /* the last frame's first pixel, 0xRRGGBBAA */
     void *shares[8];
     volatile i32 nshares;
+    bool reject;
 } DV;
 
 static void dv_size(const mg_nwindow *w, int *width, int *height)
@@ -2976,6 +2977,7 @@ static MEGLER_CB bool dv_gl_frame(void *user, int layer, void *share, int width,
     (void)user;
     (void)layer;
     if (!share) return true;
+    if (DV.reject) return false;
     keyed = mg_gl_standin_keyed(share, true);
     if (mg_gl_standin_shared(share, &rgba, &w, &h) && w > 0 && h > 0) {
         i32 n = DV.frames;
@@ -3202,6 +3204,63 @@ end:
     mg_java_gl_set_shell(was);
     mg_gl_standin_reset(true, false);
     mg_java_gl_reset();
+    thrown();
+}
+
+// Exercise the Java ES2 path independently of the native EGL guest fixture.
+// Use an oversized surface cropped at both edges, as in portrait games.
+static void test_shared_surface(void)
+{
+    megler_gfx_host host = {0};
+    const megler_gfx_host *was = mg_java_gl_shell();
+    mg_gl_standin_stats before, after;
+    mg_jobj *view = mg_dvm_new("java/lang/Object", "()V", NULL);
+    i64 x, surf;
+    say("OpenGL ES 2: shared SurfaceView and a rejected frame");
+    memset(&DV, 0, sizeof(DV));
+    host.gl_frame = dv_gl_frame;
+    host.gl_place = dv_gl_place;
+    host.present = dv_present;
+    mg_gl_standin_reset(true, false);
+    mg_java_gl_reset();
+    mg_java_gl_set_shell(&host);
+    mg_java_gl_start(48, 80, shown);
+    x = EGL("createContext", "(IJ)J", 2, I(2), J(0)).j;
+    surf = EGL("createWindowSurface", "(Ljava/lang/Object;II)J", 3, L(view), I(48), I(85)).j;
+    CHECK(EGL("makeCurrent", "(JJ)Z", 2, J(surf), J(x)).z);
+    EGL("place", "(Ljava/lang/Object;IIIII)V", 6, L(view), I(0), I(-2), I(48), I(85), I(0));
+    mg_java_gl_views_shown();
+    mg_gl_standin_stats_get(&before);
+    for (int i = 1; i <= 6; ++i) {
+        GL20("glClearColor", "(FFFF)V", 4, F((float)i / 6), F(0), F(0), F(1));
+        GL20("glClear", "(I)V", 1, I(0x4000));
+        CHECK(EGL("swap", "(JJIIII)Z", 6, J(surf), J(x), I(0), I(-2), I(48), I(85)).z);
+    }
+    mg_gl_standin_stats_get(&after);
+    CHECK(after.reads == before.reads && !mg_java_gl_composing());
+    CHECK(DV.frames == 6 && DV.out_of_order == 0 && DV.nshares == 1);
+    CHECK(DV.last_w == 48 && DV.last_h == 85);
+    CHECK_HEX(DV.last_px, 0xFF0000FF);
+
+    // Failure must show the current frame by readback on this very swap.
+    DV.reject = true;
+    GL20("glClearColor", "(FFFF)V", 4, F(0), F(1), F(0), F(1));
+    GL20("glClear", "(I)V", 1, I(0x4000));
+    CHECK(EGL("swap", "(JJIIII)Z", 6, J(surf), J(x), I(0), I(-2), I(48), I(85)).z);
+    mg_gl_standin_stats_get(&after);
+    CHECK(after.reads == before.reads + 1 && mg_java_gl_composing());
+    CHECK(DV.frames == 6 && W.width == 48 && W.height == 80);
+    if (W.width == 48 && W.height == 80) {
+        CHECK_HEX(window_pixel(0, 0), 0x00FF00);
+        CHECK_HEX(window_pixel(47, 79), 0x00FF00);
+    }
+    EGL("makeCurrent", "(JJ)Z", 2, J(0), J(0));
+    EGL("destroySurface", "(J)V", 1, J(surf));
+    EGL("destroyContext", "(J)V", 1, J(x));
+    mg_java_gl_set_shell(was);
+    mg_java_gl_reset();
+    free(W.pixels);
+    memset(&W, 0, sizeof(W));
     thrown();
 }
 
@@ -4048,6 +4107,7 @@ int mg_gl_natives_tests_run(mg_test_sink sink, void *user, int *checks)
     mg_java_gl_reset();
     test_two_threads();
     test_dava_window();
+    test_shared_surface();
     test_cost();
     mg_java_gl_start(0, 0, NULL);
     mg_egl_set_provider(NULL);

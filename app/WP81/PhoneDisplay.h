@@ -3,6 +3,15 @@
 #include "megler.h"
 
 namespace phone {
+// A phone can have contiguous address space left but very little of its
+// process allowance. Leave room for a decoder and avoid cycling the caches
+// every time the working set fluctuates across the high watermark.
+inline bool trimGraphics(bool trimmed, uint64_t used, uint64_t limit) {
+    if (!limit || !used) return false;
+    const uint64_t reserve = (trimmed ? 96ull : 64ull) << 20;
+    return used + reserve >= limit || (limit <= (512ull << 20) && used * 100 >= limit * (trimmed ? 68 : 77));
+}
+
 // The shell stays upright. Android's rotation 1 puts the guest's top
 // along the phone's right edge. Only explicit requests turn the surface.
 inline int requestedTurn(int request, int current) {
@@ -23,6 +32,26 @@ inline void guestPoint(int turn, float& x, float& y) {
     if (turn == 1) { x = y; y = 1 - oldX; }
     if (turn == 2) { x = 1 - x; y = 1 - y; }
     if (turn == 3) { x = 1 - y; y = oldX; }
+}
+
+// Map pixel edges to the retained portrait texture. ANGLE supplies rows
+// bottom first, whereas Canvas and the phone screen are top first.
+struct PictureMatrix {
+    float xx, xy, yx, yy, x, y;
+};
+
+inline PictureMatrix pictureMatrix(int turn, float w, float h, bool bottomFirst) {
+    PictureMatrix m{1, 0, 0, 1, 0, 0};
+    if (turn == 1) m = {0, 1, -1, 0, h, 0};
+    if (turn == 2) m = {-1, 0, 0, -1, w, h};
+    if (turn == 3) m = {0, -1, 1, 0, 0, w};
+    if (bottomFirst) {
+        m.x += h * m.yx;
+        m.y += h * m.yy;
+        m.yx = -m.yx;
+        m.yy = -m.yy;
+    }
+    return m;
 }
 
 // A CPU buffer returned by the UI is missing the changes since the last

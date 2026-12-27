@@ -317,12 +317,18 @@ struct Session {
         gfx.setDrawing(megler::app::GfxHost::Drawing::graphicsProcessor);
         gfx.setLog([](const char* line, void*) { logLine(1, line, nullptr); }, nullptr);
         cfg.gfx = gfx.callbacks();
-        // Keep video inside its view. GL composition still needs CPU pixels.
+        // Video stays inside its view. A standalone native window does
+        // not participate in SurfaceView composition.
         gfx.setVideoUnder(false);
-        if (s->safeStart) cfg.gfx.present = nullptr;
-        else Output::connect(cfg.gfx);
         cfg.gfx.window_frame = nullptr;
-        cfg.gfx.gl_frame = nullptr;
+        if (s->safeStart) {
+            cfg.gfx.present = nullptr;
+            cfg.gfx.gl_frame = nullptr;
+        } else {
+            Output::connect(cfg.gfx, [](bool trimmed) {
+                return trimGraphics(trimmed, usage(), limit());
+            });
+        }
         bool ok = megler_run(&cfg);
         if (!ok) exited(s, -1, megler_last_error());
         if (SUCCEEDED(hr)) RoUninitialize();

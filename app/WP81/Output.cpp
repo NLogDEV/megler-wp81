@@ -17,6 +17,7 @@ static ComPtr<ID3D11Texture2D> picture;
 static int screenW, screenH;
 static bool gpuPending, refresh = true;
 static decltype(megler_gfx_host::present) drawCanvas;
+static decltype(megler_gfx_host::gl_frame) drawLayer;
 using megler::app::GfxHost;
 
 // D2D already serializes its calls on the shared factory. Cover external
@@ -38,7 +39,7 @@ void Output::waitFrame() {
     WaitOnAddress(&ready, &idle, sizeof(idle), 5);
 }
 
-// Called synchronously by GfxHost::present while the frame lock is held.
+// Called by both canvas and GL producers while the frame lock is held.
 // Preserve the complete picture between updates, including across skipped
 // frames. Only the view thread touches the swap chain.
 static ID3D11Texture2D* canvasTarget(void*, int w, int h) {
@@ -46,29 +47,50 @@ static ID3D11Texture2D* canvasTarget(void*, int w, int h) {
     return picture.Get();
 }
 
+// GfxHost can accept a layer before it has the views to compose over it.
+// Publish only when EndDraw has actually produced a complete picture.
+static void pictureReady(void*) {
+    refresh = false;
+    changes = {};
+    gpuPending = true;
+    pw = 0;
+    publish();
+}
+
 static bool canvas(void* user, void* source, int x, int y, int w, int h) {
     AcquireSRWLockExclusive(&lock);
     bool shown = picture && (refresh ? drawCanvas(user,source,0,0,0,0) : drawCanvas(user,source,x,y,w,h));
-    refresh = !shown;
-    if (shown) {
-        changes = {};
-        gpuPending = true;
-        pw = 0;
-        publish();
-    }
+    if (!shown) refresh = true;
     ReleaseSRWLockExclusive(&lock);
     return shown;
 }
 
-void Output::connect(megler_gfx_host& gfx) {
-    if (!gfx.present) return;
+static bool layer(void* user, int index, void* handle, int w, int h) {
+    // Same lock order as canvas. DXGI stays on the view thread. Returning
+    // false asks the core to read back this very swap and keep composing.
+    AcquireSRWLockExclusive(&lock);
+    bool taken = picture && drawLayer(user, index, handle, w, h);
+    if (!taken) refresh = true;
+    ReleaseSRWLockExclusive(&lock);
+    return taken;
+}
+
+void Output::connect(megler_gfx_host& gfx, bool (*trim)(bool)) {
+    if (!gfx.present) {
+        gfx.gl_frame = nullptr;
+        return;
+    }
     GfxHost::Window sink{};
     sink.target = canvasTarget;
     sink.phoneTurn = [] { return turn; };
-    sink.show = [](void*) {};
+    sink.phoneRefresh = [] { return refresh; };
+    sink.phoneTrim = trim;
+    sink.show = pictureReady;
     GfxHost::shared().setWindow(sink);
     drawCanvas = gfx.present;
     gfx.present = canvas;
+    drawLayer = gfx.gl_frame;
+    if (drawLayer) gfx.gl_frame = layer;
 }
 
 // Called with lock held. Keep the displayed image until its replacement.
@@ -241,19 +263,33 @@ void Output::frame() {
     if (!ready) return;
     AcquireSRWLockExclusive(&lock);
     InterlockedExchange(&ready, 0);
+    std::vector<BYTE> retired;
     int w = pw, h = ph;
     if (gpuPending) {
         gpuPending = false;
         gpuFront = picture;
         w = screenW;
         h = screenH;
+        // Avoid churning buffers on short transitions. After a sustained
+        // run on the GPU we can give both CPU pictures back. Invalidate
+        // damage history before accepting another partial CPU update.
+        if (gpuStreak < 60 && ++gpuStreak == 60) {
+            retired.swap(pending);
+            changes = {};
+        }
     } else if (w) {
+        gpuStreak = 0;
         gpuFront.Reset();
         front.swap(pending);
         changes.swapped();
         pw = 0;
     }
     ReleaseSRWLockExclusive(&lock);
+    if (gpuStreak == 60 && (front.capacity() || scaled.capacity())) {
+        std::vector<BYTE>().swap(front);
+        std::vector<BYTE>().swap(scaled);
+        std::vector<int>().swap(from);
+    }
     if (w) {
         frameWidth = w;
         frameHeight = h;

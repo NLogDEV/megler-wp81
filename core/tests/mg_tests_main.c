@@ -11,7 +11,7 @@
  *   mg_tests --dvm-only <fixtures dir> <scratch dir> <android root | -> [trace] [guest library dir]
  *       only the Dalvik runtime's tests: on Android's own libcore from that root
  *       (tools/dvm-android-root.sh makes one), or with "-" on the built-in java.lang
- *   mg_tests --gl-only <scratch dir> <android root | ->
+ *   mg_tests --gl-only <scratch dir> <android root | -> [guest library dir]
  *       only the tests of OpenGL ES from Java and of the WebView's draw functor (mg_gl_tests.c), which the first form runs
  *       after the runtime's: the runtime started on that root's libcore, or with "-" on the built-in java.lang
  *   mg_tests --dvm-link <android root> <dex file>...
@@ -2554,6 +2554,12 @@ int main(int argc, char **argv)
         if (!(argv[3][0] == '-' && !argv[3][1] ? mg_dvm_start(NULL, 0) : mg_dvm_start_android(argv[3]))) {
             printf("the runtime did not start\n");
             return 1;
+        }
+        /* Include the native render thread and surface resize when the
+           caller built libt_eglswap.so with tools/build-guest.sh. */
+        if (argc >= 5) {
+            mg_ld_add_search_dir(argv[4]);
+            mg_gl_tests_set_guest_dir(argv[4]);
         }
         failed = mg_gl_natives_tests_run(NULL, NULL, &checks);
         printf("%d checks, %d failed\n", checks, failed);

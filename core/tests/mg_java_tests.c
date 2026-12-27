@@ -7123,6 +7123,16 @@ static int run_gl(void)
             waited += mg_java_gl_pace(&due, now);
         }
         CHECK(waited == 0 && due == now);
+#ifdef MG_WP81
+        // A quick frame after a stall waits its turn. A one-ms overrun
+        // stays on the original cadence, without drift.
+        now += 217 * a_ms;
+        CHECK(mg_java_gl_pace(&due, now) == 0 && due == now);
+        CHECK(mg_java_gl_pace(&due, now + 5 * a_ms) == period - 5 * a_ms);
+        now = due + period + a_ms;
+        CHECK(mg_java_gl_pace(&due, now) == 0 && due == now - a_ms);
+        CHECK(mg_java_gl_pace(&due, now + 5 * a_ms) == period - 6 * a_ms);
+#else
         now += 60 * a_ms;
         waited += mg_java_gl_pace(&due, now);
         for (k = 0; k < 3; k++) {
@@ -7132,6 +7142,7 @@ static int run_gl(void)
         CHECK(waited == 0);
         now += 5 * a_ms;
         CHECK(mg_java_gl_pace(&due, now) == 5 * period - 80 * a_ms);
+#endif
     }
     /* RENDERMODE_WHEN_DIRTY: nothing drawn while nothing asks, one frame for one requestRender. An event on the GL thread. */
     expect_line("I/GlTest: when-dirty idle frames=0", &at, 60);

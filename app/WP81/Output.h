@@ -35,11 +35,12 @@ struct Output {
     ComPtr<ID3D11Texture2D> gpuFront;
     ComPtr<ID2D1Multithread> deviceLock;
     bool nonblocking = true;
+    unsigned char gpuStreak = 0;
     unsigned retries = 0;
     HRESULT submit();
     void uploadFrame();
     static void waitFrame();
-    static void connect(megler_gfx_host& gfx);
+    static void connect(megler_gfx_host& gfx, bool (*trim)(bool));
     HRESULT createDevice(ICoreWindow*, bool shared);
     static void turnTo(int rotation);
     float height = 600;

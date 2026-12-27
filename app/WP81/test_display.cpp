@@ -20,6 +20,13 @@ static void check(int w, int h, int pad, int turn) {
             int pixel;
             std::memcpy(&pixel, dst.data()+4*(y*pw+x), 4);
             assert(pixel == int(v*h)*w + int(u*w));
+            for (bool bottom : {false, true}) {
+                const auto m = pictureMatrix(turn, float(w), float(h), bottom);
+                float sx = pixel % w + .5f, sy = pixel / w + .5f;
+                if (bottom) sy = h - sy;
+                assert(sx*m.xx + sy*m.yx + m.x == x + .5f);
+                assert(sx*m.xy + sy*m.yy + m.y == y + .5f);
+            }
         }
 }
 static void changesTest() {
@@ -81,6 +88,16 @@ static void retainedFrameTest() {
 }
 
 int main() {
+    const uint64_t mb = 1ull << 20;
+    assert(!trimGraphics(false, 265*mb, 390*mb));
+    assert(trimGraphics(false, 301*mb, 390*mb));
+    assert(trimGraphics(false, 342*mb, 390*mb));
+    assert(trimGraphics(true, 285*mb, 390*mb));
+    assert(!trimGraphics(true, 265*mb, 390*mb));
+    assert(!trimGraphics(false, 342*mb, 0));
+    assert(!trimGraphics(false, 0, 390*mb));
+    assert(!trimGraphics(false, 820*mb, 1024*mb));
+    assert(trimGraphics(false, 970*mb, 1024*mb));
     retainedFrameTest();
     changesTest();
     for (int turn=0;turn<4;++turn) {

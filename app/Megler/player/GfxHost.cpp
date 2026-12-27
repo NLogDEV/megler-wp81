@@ -145,6 +145,9 @@
 #include <wincodec.h>
 
 #include "player/GfxHost.h"
+#ifdef MG_WP81
+#include "../../WP81/PhoneDisplay.h"
+#endif
 #include "player/TextRunCache.h"
 
 #include <algorithm>
@@ -410,7 +413,7 @@ struct State {
     /// Which glyphs on the graphics processor are filled as their outlines (GfxHost::setTextOutlines, drawGlyphs): 0 the
     /// big ones, 1 all (the flag gfx-text-outline), 2 none (gfx-text-glyph-runs).
     std::atomic<int> textOutlines{0};
-    // Addresses short (gpuTrimForAddresses): whether to cut what is kept, and whether it is cut now.
+    // Addresses short (trimGraphicsCaches): whether to cut what is kept, and whether it is cut now.
     std::atomic<bool> addressTrim{true};
     bool trimmed = false;
     std::atomic<DWORD> presentThread{0};
@@ -1176,7 +1179,7 @@ void giveBitmap(Ref<ID2D1Bitmap1>&& bitmap, bool readable, const GpuDevice* d) {
     const uint64_t bytes = uint64_t(size.width) * size.height * 4;
     if (bytes > freeBitmapBytes / 2) return;
     std::lock_guard<std::mutex> lock(s.gpuMutex);
-    // (None kept while the addresses run short: gpuTrimForAddresses.)
+    // (None kept while the addresses run short: trimGraphicsCaches.)
     if (s.freeDev != d || s.trimmed) return;
     (readable ? s.freeReadables : s.freeTargets).push_back(std::move(bitmap));
     s.freeBytes += bytes;
@@ -3865,7 +3868,7 @@ void sayProfile(double seconds) {
 }
 
 /// Addresses short: what the graphics processor keeps cut, or kept again (below, after the kept bitmaps).
-void gpuTrimForAddresses();
+void trimGraphicsCaches();
 
 /// Every 5 s while canvases are flushed: where the drawing's time went since the last line. Direct2D's own drawing
 /// is what remains of the core's "the shell's drawing" after these.
@@ -4027,7 +4030,7 @@ void noteDrawing() {
     s.statsLast = t;
     s.statsAt = now;
     // (And whether what the graphics processor keeps is to be cut for the addresses, or kept again.)
-    gpuTrimForAddresses();
+    trimGraphicsCaches();
 }
 
 void flush(void*, void* canvas) {
@@ -4469,9 +4472,16 @@ ID2D1Bitmap1* translucentFrame(Composition::Layer& layer, const GpuDevice* d) {
     return layer.translucent.get();
 }
 
+#ifdef MG_WP81
+Matrix3x2F phoneTransform(const GfxHost::Window& window, int w, int h, bool bottomFirst) {
+    const auto m = phone::pictureMatrix(window.phoneTurn ? window.phoneTurn() : 0, float(w), float(h), bottomFirst);
+    return Matrix3x2F(m.xx, m.xy, m.yx, m.yy, m.x, m.y);
+}
+#endif
+
 /// With the composition's lock held: `part` of the window (the views'
 /// pixels, rows top first) composed into the window host's texture, whose
-/// rows are bottom first: the views copied in, turned over; and in each
+/// rows are bottom first except on the upright WP8.1 target. In each
 /// rectangle of a layer under the views that has a frame (those without
 /// MEGLER_GL_OVERLAY first), the frame -- bottom row first already, so put
 /// in as it is, scaled to the rectangle, opaque -- with the views over it;
@@ -4479,7 +4489,7 @@ ID2D1Bitmap1* translucentFrame(Composition::Layer& layer, const GpuDevice* d) {
 /// views (MEGLER_GL_ABOVE), opaque or, with MEGLER_GL_TRANSLUCENT, their
 /// premultiplied colours over what is there, as Android's compositor puts a
 /// surface on top of the window. An unchanged frame costs this and nothing else.
-bool composeWindow(ID2D1Bitmap1* onto, Box part) {
+bool composeWindow(ID2D1Bitmap1* onto, Box part, const GfxHost::Window& window) {
     State& s = G();
     Composition& c = composition();
     Box all;
@@ -4498,23 +4508,43 @@ bool composeWindow(ID2D1Bitmap1* onto, Box part) {
     }
     ID2D1DeviceContext* dc = c.dc.get();
     const float h = float(c.height);
+#ifdef MG_WP81
+    const auto turned = phoneTransform(window, c.width, c.height, false);
+    const auto glTransform = phoneTransform(window, c.width, c.height, true);
+#else
+    (void)window;
     const Matrix3x2F turned(1, 0, 0, -1, 0, h);
+    const auto glTransform = Matrix3x2F::Identity();
+#endif
     dc->SetTarget(onto);
     dc->BeginDraw();
     dc->SetTransform(turned);
     dc->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_COPY);
     const D2D1_RECT_F whole = D2D1::RectF(float(part.l), float(part.t), float(part.r), float(part.b));
-    dc->DrawBitmap(c.views.get(), &whole, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &whole, nullptr);
+    // A layer under the views replaces its whole rectangle with
+    // COPY, then draws the views on top. Skip the redundant screen-sized
+    // draw when that rectangle covers the damage, even for a cropped game.
+    bool drawBackground = true;
+#ifdef MG_WP81
+    for (const auto& layer : c.layers) {
+        if (layer.frame && !(layer.flags & MEGLER_GL_ABOVE) && layer.rect.covers(part)) {
+            drawBackground = false;
+            break;
+        }
+    }
+#endif
+    if (drawBackground)
+        dc->DrawBitmap(c.views.get(), &whole, 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &whole, nullptr);
     for (int pass = 0; pass < 2; pass++)
         for (Composition::Layer& layer : c.layers) {
             if (!layer.frame || layer.rect.empty() || (layer.flags & MEGLER_GL_ABOVE) || ((layer.flags & MEGLER_GL_OVERLAY) != 0) != (pass == 1)) continue;
             Box b = layer.rect;
             b.intersect(part);
             if (b.empty()) continue;
-            dc->SetTransform(Matrix3x2F::Identity());
+            dc->SetTransform(glTransform);
             dc->PushAxisAlignedClip(D2D1::RectF(float(b.l), h - float(b.b), float(b.r), h - float(b.t)), D2D1_ANTIALIAS_MODE_ALIASED);
             const D2D1_RECT_F at = D2D1::RectF(float(layer.rect.l), h - float(layer.rect.b), float(layer.rect.r), h - float(layer.rect.t));
-            if (glFramesTopFirst()) dc->SetTransform(Matrix3x2F(1, 0, 0, -1, 0, at.top + at.bottom));
+            if (glFramesTopFirst()) dc->SetTransform(Matrix3x2F(1, 0, 0, -1, 0, at.top + at.bottom) * glTransform);
             D2D1_RECT_F src;
             bool smooth = false;
             const D2D1_RECT_F* from = framePart(layer, layer.frame.get(), src, &smooth);
@@ -4566,11 +4596,11 @@ bool composeWindow(ID2D1Bitmap1* onto, Box part) {
         b.intersect(part);
         if (b.empty()) continue;
         ID2D1Bitmap1* frame = (layer.flags & MEGLER_GL_TRANSLUCENT) ? translucentFrame(layer, c.dev) : nullptr;
-        dc->SetTransform(Matrix3x2F::Identity());
+        dc->SetTransform(glTransform);
         dc->SetPrimitiveBlend(frame ? D2D1_PRIMITIVE_BLEND_SOURCE_OVER : D2D1_PRIMITIVE_BLEND_COPY);
         dc->PushAxisAlignedClip(D2D1::RectF(float(b.l), h - float(b.b), float(b.r), h - float(b.t)), D2D1_ANTIALIAS_MODE_ALIASED);
         const D2D1_RECT_F at = D2D1::RectF(float(layer.rect.l), h - float(layer.rect.b), float(layer.rect.r), h - float(layer.rect.t));
-        if (glFramesTopFirst()) dc->SetTransform(Matrix3x2F(1, 0, 0, -1, 0, at.top + at.bottom));
+        if (glFramesTopFirst()) dc->SetTransform(Matrix3x2F(1, 0, 0, -1, 0, at.top + at.bottom) * glTransform);
         ID2D1Bitmap1* const drawn = frame ? frame : layer.frame.get();
         D2D1_RECT_F src;
         bool smooth = false;
@@ -4827,6 +4857,9 @@ bool showComposed(Box part, bool fresh) {
     if (!onto) return false;
     // (Pictures that went straight into the swap chain's buffers are not in the target: it is composed whole.)
     if (s.windowDirect.exchange(false)) newTexture = true;
+#ifdef MG_WP81
+    if (window.phoneRefresh && window.phoneRefresh()) fresh = true;
+#endif
     if (fresh || newTexture) {
         part.l = part.t = 0;
         part.r = c.width;
@@ -4834,7 +4867,7 @@ bool showComposed(Box part, bool fresh) {
     }
     part.include(c.pending);
     c.pending = Box();
-    if (!composeWindow(onto.get(), part)) return false;
+    if (!composeWindow(onto.get(), part, window)) return false;
 #if MG_MOBILE_GRAPHICS
     window.show(window.user);
 #else
@@ -5282,7 +5315,13 @@ bool glFrame(void*, int layer, void* handle, int width, int height) {
         taken = true;
         if (c.haveViews && !l.rect.empty()) {
             Box part = l.rect;
+#ifdef MG_WP81
+            // A failed draw must fall back on this swap, even if the
+            // shared handle opened successfully.
+            taken = showComposed(part, false);
+#else
             showComposed(part, false);
+#endif
         }
     });
     return taken;
@@ -5816,13 +5855,7 @@ bool present(void*, void* canvas, int x, int y, int width, int height) {
         }
         if (!draw.empty()) {
 #ifdef MG_WP81
-            // The phone blits the texture directly. Rotate on the GPU with
-            // the same edge coordinates as the CPU pixel and touch paths.
-            const int turn = window.phoneTurn ? window.phoneTurn() : 0;
-            const float w = float(cv->memoryW), h = float(cv->memoryH);
-            g.dc->SetTransform(turn == 1 ? Matrix3x2F(0, 1, -1, 0, h, 0) :
-                               turn == 2 ? Matrix3x2F(-1, 0, 0, -1, w, h) :
-                               turn == 3 ? Matrix3x2F(0, -1, 1, 0, 0, w) : Matrix3x2F::Identity());
+            g.dc->SetTransform(phoneTransform(window, cv->memoryW, cv->memoryH, false));
 #else
             // Row y of the picture is row height - 1 - y of the texture; with nearest sampling every pixel lands whole.
             g.dc->SetTransform(Matrix3x2F(1, 0, 0, -1, 0, float(cv->memoryH)));
@@ -6475,7 +6508,7 @@ constexpr int64_t sharedFromPixels = 256 * 256;
 constexpr uint64_t keptBudget = (phone81 ? 16ull : 48ull) << 20;
 constexpr uint64_t trimmedBudget = (phone81 ? 6ull : 16ull) << 20;
 constexpr uint64_t trimmedTextures = (phone81 ? 4ull : 8ull) << 20;
-/// What they may hold now: keptBudget, or less while the addresses run short (gpuTrimForAddresses).
+/// What they may hold now: keptBudget, or less while the addresses run short (trimGraphicsCaches).
 std::atomic<uint64_t> keptBudgetNow{keptBudget};
 
 /// Room for `bytes` more among the kept bitmaps, plain and tinted: the least
@@ -6524,15 +6557,25 @@ uint32_t largestFreeMb() {
  * bitmaps to 16 MB, no spare ones -- so that what the app draws next finds room in the blocks there are rather than in a
  * new one; as before once the stretch is 128 MB again -- not at 64, which the heap's tail given back makes it at once
  * (core/src/artvm/mg_artvm.c), and whose room is for what found none then. Checked every 5 s while canvases are flushed
- * (noteDrawing). The flag no-gpu-trim: never.
+ * (noteDrawing). On WP8.1 the process budget can be tighter than the address
+ * space, so the phone can also request a trim. The flag no-gpu-trim disables both.
  */
-void gpuTrimForAddresses() {
+void trimGraphicsCaches() {
     State& s = G();
     if (sizeof(void*) != 4 || !s.addressTrim.load(std::memory_order_relaxed)) return;
     GpuDevice* d = gpuDev();
     if (!d || gpuGone()) return;
     const uint32_t largest = largestFreeMb();
-    if (!s.trimmed && largest < 32) {
+    bool pressure = largest < (s.trimmed ? 128u : 32u);
+#ifdef MG_WP81
+    bool (*phoneTrim)(bool);
+    {
+        std::lock_guard<std::mutex> lock(s.windowMutex);
+        phoneTrim = s.window.phoneTrim;
+    }
+    if (phoneTrim && phoneTrim(s.trimmed)) pressure = true;
+#endif
+    if (!s.trimmed && pressure) {
         uint64_t keptWas, spare;
         {
             std::lock_guard<std::mutex> lock(s.gpuMutex);
@@ -6552,18 +6595,18 @@ void gpuTrimForAddresses() {
             d->d2dDevice->SetMaximumTextureMemory(trimmedTextures);
             d->d2dDevice->ClearResources(0);
         }
-        say("addresses short (the largest free stretch %u MB): what the graphics processor keeps for use again is cut -- the kept bitmaps "
-            "%.1f MB to %u at most, Direct2D's own textures to %u MB, %.1f MB of spare canvases' bitmaps let go of -- so that the driver "
-            "needs no new block of 32 MB (the flag no-gpu-trim keeps them)", unsigned(largest), double(keptWas) / 1048576.0, unsigned(trimmedBudget >> 20), unsigned(trimmedTextures >> 20),
+        say("memory pressure (the largest free stretch %u MB): what the graphics processor keeps for use again is cut -- the kept bitmaps "
+            "%.1f MB to %u at most, Direct2D's own textures to %u MB, %.1f MB of spare canvases' bitmaps let go of "
+            "(the flag no-gpu-trim keeps them)", unsigned(largest), double(keptWas) / 1048576.0, unsigned(trimmedBudget >> 20), unsigned(trimmedTextures >> 20),
             double(spare) / 1048576.0);
-    } else if (s.trimmed && largest >= 128) {
+    } else if (s.trimmed && !pressure) {
         {
             std::lock_guard<std::mutex> lock(s.gpuMutex);
             s.trimmed = false;
         }
         keptBudgetNow.store(keptBudget, std::memory_order_relaxed);
         if (d->d2dDevice) d->d2dDevice->SetMaximumTextureMemory(keptBudget);
-        say("addresses no longer short (the largest free stretch %u MB): the graphics processor keeps as before", unsigned(largest));
+        say("memory pressure eased (the largest free stretch %u MB): the graphics processor keeps as before", unsigned(largest));
     }
 }
 
@@ -8982,7 +9025,7 @@ const char* levelName(D3D_FEATURE_LEVEL level) {
 /// or WARP, for a test), Direct2D's device on it and a context to make what
 /// canvases share; null, with why in `why`, where there is none.
 /// The process's private memory mapped write-combined or uncached -- what the graphics driver maps of the processor's memory,
-/// Qualcomm's in blocks of 32 MB (gpuTrimForAddresses) -- in MB, and in how many allocations.
+/// Qualcomm's in blocks of 32 MB (trimGraphicsCaches) -- in MB, and in how many allocations.
 uint32_t combinedMb(uint32_t* count) {
     MEMORY_BASIC_INFORMATION info;
     SYSTEM_INFO si;
@@ -9067,7 +9110,7 @@ GpuDevice* makeGpuDevice(std::string* why) {
     // graphics processor's memory is the process's own 2 GB of addresses: Yandex Maps ended in GL_OUT_OF_MEMORY with 357 MB
     // of it in use and no 16 MB stretch of addresses left (package 540). 48 MB is a screen of 1440x2560 three times over.
     const UINT64 kept = d->d2dDevice->GetMaximumTextureMemory();
-    // (A device made again after a loss while the addresses run short keeps as little as the one before: gpuTrimForAddresses.)
+    // (A device made again after a loss while the addresses run short keeps as little as the one before: trimGraphicsCaches.)
     d->d2dDevice->SetMaximumTextureMemory(s.trimmed ? trimmedTextures : keptBudget);
     if (!s.dev.load()) {
         const uint32_t combinedMbAfter = combinedMb(&combinedAfter);

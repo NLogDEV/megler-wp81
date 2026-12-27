@@ -829,7 +829,7 @@ static struct {
     u16 columns[4096];
     bool roots;
     mg_java_gl_stats stats, window;    /* in all, and as they stood at the start of the log's window */
-    u64 first_swap, window_started;
+    u64 first_swap, window_started, window_longest;
     u64 views_looked;                  /* trace-surfaces: when the views' picture was last looked at */
 } C;
 
@@ -1355,7 +1355,8 @@ void mg_java_gl_start(int width, int height, mg_java_show_fn show)
     C.used = C.have_views = C.shown_whole = C.views_empty = false;
     C.shell = 0;
     memset(&C.stats, 0, sizeof(C.stats));
-    C.first_swap = C.window_started = 0;
+    C.window = C.stats;
+    C.first_swap = C.window_started = C.window_longest = 0;
     C.width = width;
     C.height = height;
     C.show = show;
@@ -1515,7 +1516,7 @@ void mg_java_gl_get_stats(mg_java_gl_stats *out)
 
 /*
  * With the lock held: what the frames since `a` (NULL: since the first) have cost, every five seconds while they are shown
- * and once more when a GL thread ends. The longest is the run's.
+ * and once more when a GL thread ends. The longest is for the same interval as the averages.
  */
 static void stats_line(const mg_java_gl_stats *a, u64 since, u64 now)
 {
@@ -1541,8 +1542,29 @@ static void stats_line(const mg_java_gl_stats *a, u64 since, u64 now)
     mg_info("java: OpenGL frames %s%.1f s: %u swaps of window surfaces, %u shown (%.1f a second); a swap's own work %.2f ms on average "
             "(reading back, or finishing where the shell composes, %.2f, composing %.2f, the shell %.2f), the longest %.2f; the window %dx%d, composed %s%s",
             a ? "" : "in all, ", seconds, (unsigned)swaps, (unsigned)shown, seconds > 0 ? shown / seconds : 0.0, (double)(read + composing + shell) / n / 1e6,
-            (double)read / n / 1e6, (double)composing / n / 1e6, (double)shell / n / 1e6, (double)b->longest_ns / 1e6, (int)C.width, (int)C.height,
+            (double)read / n / 1e6, (double)composing / n / 1e6, (double)shell / n / 1e6, (double)(a ? C.window_longest : b->longest_ns) / 1e6, (int)C.width, (int)C.height,
             C.shell > 0 ? "by the shell" : "here", places);
+}
+
+/* Under g_window_lock. Count only swap work, excluding the pacing wait. */
+static void record_swap(u64 start, u64 read, u64 composed, u64 end, bool shown)
+{
+    const u64 work = end - start;
+    C.stats.swaps++;
+    C.stats.read_ns += read - start;
+    C.stats.compose_ns += composed - read;
+    C.stats.show_ns += end - composed;
+    if (shown) C.stats.shown++;
+    if (work > C.stats.longest_ns) C.stats.longest_ns = work;
+    if (work > C.window_longest) C.window_longest = work;
+    if (!C.window_started) {
+        C.first_swap = C.window_started = start;
+    } else if (end - C.window_started >= 5000000000ull) {
+        stats_line(&C.window, C.window_started, end);
+        C.window = C.stats;
+        C.window_started = end;
+        C.window_longest = 0;
+    }
 }
 
 /* A pixel of a frame read back (rows bottom first) as 0xRRGGBBAA. */
@@ -1849,7 +1871,7 @@ static bool read_back(gl_surf *s, gl_ctx *x, bool allow_async, bool force_rgba)
 
 /*
  * How long a swap at `now` waits before it returns, with *due brought on to when it may: no sooner than a sixtieth of a
- * second after the one before was due, as a swap interval of 1 has it. Frames that come late are owed the time, a tenth of
+ * second after the one before was due, as a swap interval of 1 has it. By default late frames are owed the time, a tenth of
  * a second at the most: quick ones after them wait for nothing until it is made up. A surface's first swap waits for
  * nothing, and neither does one later than what is owed: what it is late by is forgotten there, and it is not made a
  * sixtieth later still (Asphalt Nitro's frames of 60 ms on a Lumia 950 XL: every second one of them waited a whole
@@ -1858,7 +1880,15 @@ static bool read_back(gl_surf *s, gl_ctx *x, bool allow_async, bool force_rgba)
 u64 mg_java_gl_pace(u64 *due, u64 now)
 {
     const u64 period = 16666667ull;
-    if (!*due || now > *due + 100000000ull) *due = now;
+#ifdef MG_WP81
+    /* The phone presents the latest picture. Bursts after a long frame
+       only displace pictures before the UI can present them. Keep the
+       phase through small scheduling jitter, reset it after a miss. */
+    const u64 late = period + 2000000ull;
+#else
+    const u64 late = 100000000ull;
+#endif
+    if (!*due || now > *due + late) *due = now;
     else *due += period;
     return *due > now ? *due - now : 0;
 }
@@ -1926,6 +1956,12 @@ static bool ring_make(gl_surf *s)
                 !E.fences ? "no EGL_KHR_fence_sync" : !s->share ? "no shared texture" : "a keyed mutex");
         return false;
     }
+#ifdef MG_WP81
+    /* Under pressure keep sharing the original texture. Extra buffers
+       would compete with the app and video decoder for the same limit. */
+    u64 limit = mg_mem_limit();
+    if (limit && mg_mem_usage() + (80ull << 20) >= limit) return false;
+#endif
     attribs[1] = s->width;
     attribs[3] = s->height;
     s->ring[0] = s->handle;
@@ -2153,7 +2189,7 @@ static bool shell_frame(gl_surf *s, layer *l, bool *shown, u64 *finished)
 static bool swap(gl_surf *s, gl_ctx *x)
 {
     layer *l;
-    u64 t0, t1, t2 = 0, t3, work;
+    u64 t0, t1, t2 = 0, t3;
     bool shown = false;
     void *paused;
     if (!s || !x) return false;
@@ -2208,19 +2244,7 @@ static bool swap(gl_surf *s, gl_ctx *x)
         if (done) {
             t1 = mg_time_monotonic_ns();
             mg_lock_acquire(&g_window_lock);
-            C.stats.swaps++;
-            C.stats.read_ns += finished - t0;
-            C.stats.show_ns += t1 - finished;
-            if (shown) C.stats.shown++;
-            if (t1 - t0 > C.stats.longest_ns) C.stats.longest_ns = t1 - t0;
-            if (!C.window_started) {
-                C.first_swap = C.window_started = t0;
-                C.window = C.stats;
-            } else if (t1 - C.window_started >= 5000000000ull) {
-                stats_line(&C.window, C.window_started, t1);
-                C.window = C.stats;
-                C.window_started = t1;
-            }
+            record_swap(t0, finished, finished, t1, shown);
             mg_lock_release(&g_window_lock);
             if (shown) mg_run_count_frame();
             pace(s);
@@ -2276,21 +2300,7 @@ static bool swap(gl_surf *s, gl_ctx *x)
     }
     if (!shown) t2 = mg_time_monotonic_ns();
     t3 = mg_time_monotonic_ns();
-    work = t3 - t0;
-    C.stats.swaps++;
-    C.stats.read_ns += t1 - t0;
-    C.stats.compose_ns += t2 - t1;
-    C.stats.show_ns += t3 - t2;
-    if (shown) C.stats.shown++;
-    if (work > C.stats.longest_ns) C.stats.longest_ns = work;
-    if (!C.window_started) {
-        C.first_swap = C.window_started = t0;
-        C.window = C.stats;
-    } else if (t3 - C.window_started >= 5000000000ull) {
-        stats_line(&C.window, C.window_started, t3);
-        C.window = C.stats;
-        C.window_started = t3;
-    }
+    record_swap(t0, t1, t2, t3, shown);
     mg_lock_release(&g_window_lock);
     mg_egl_turn_resume(paused);
     if (shown) mg_run_count_frame();
@@ -2384,6 +2394,9 @@ N(EN_resizeSurface)
     if (s->mutex) mg_egl_keyed_mutex(s->mutex, false);
     ring_drop(s);
     E.destroy_surface(E.display, s->handle);
+#ifdef MG_WP81
+    s->due = 0;
+#endif
     s->handle = fresh;
     s->width = attribs[1];
     s->height = attribs[3];
