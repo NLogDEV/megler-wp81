@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include <vector>
 #include <stdint.h>
 namespace phone {
 inline bool packageId(const std::wstring& name) {
@@ -24,6 +25,20 @@ inline bool splitId(const std::wstring& id) {
         if (!(c >= L'A' && c <= L'Z') && !(c >= L'a' && c <= L'z') &&
             !(c >= L'0' && c <= L'9') && c != L'_' && c != L'.' && c != L'-') return false;
     return true;
+}
+// Only APKs with the same manifest identity can form a split set. Keep
+// different versions together so validation rejects mixed releases instead
+// of installing a partial base. Archives have their own internal grouping.
+struct ImportGroup {
+    std::wstring package;
+    std::vector<std::wstring> files;
+};
+inline void groupImport(std::vector<ImportGroup>& groups,const std::wstring& file,const std::wstring& package){
+    if(!package.empty())for(auto& group:groups)if(group.package==package){
+        group.files.push_back(file);
+        return;
+    }
+    groups.push_back({package,{file}});
 }
 inline bool tileKey(const std::wstring& key) {
     return key.size()>3&&key.size()<=23&&key.compare(0,3,L"apk")==0&&key.find_first_not_of(L"0123456789",3)==std::wstring::npos;

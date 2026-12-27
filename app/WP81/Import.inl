@@ -5,7 +5,7 @@
     std::vector<wstring> copied;
     ComPtr<F::IAsyncOperation<S::StorageFolder*>> openingImport;
     ComPtr<S::IStorageFolder> importFolder;
-    wstring importExt;
+    std::vector<wstring> importExtensions;
     bool standalone=false;
 
     HRESULT pick(){
@@ -36,6 +36,7 @@
         if(!n)return S_OK;
         if(n>1+MG_APK_MAX_SPLITS)return E_INVALIDARG;
         std::vector<ComPtr<S::IStorageFile>> next(n);
+        std::vector<wstring> extensions(n);
         for(UINT32 i=0;i<n;++i){
             if(files)CHECK(files->GetAt(i,&next[i]));
             else{
@@ -46,19 +47,21 @@
             HString type;
             CHECK(next[i]->get_FileType(type.GetAddressOf()));
             if(!type.Get())return E_INVALIDARG;
+            auto& importExt=extensions[i];
             importExt=type.GetRawBuffer(nullptr);
             bool apk=!_wcsicmp(importExt.c_str(),L".apk");
-            if(!apk&&(n!=1||!bundleExtension(importExt)))return E_INVALIDARG;
+            if(!apk&&!bundleExtension(importExt))return E_INVALIDARG;
             standalone=apk&&n==1;
         }
         selection.swap(next);
+        importExtensions.swap(extensions);
         state=Copying;
         tracking=details=confirming=false;
         ui.dirty=true;
         return S_OK;
     }
     void clearImport(){
-        selection.clear();copied.clear();
+        selection.clear();copied.clear();importExtensions.clear();
         openingImport.Reset();importFolder.Reset();copy.Reset();
     }
     HRESULT advanceImport(){
@@ -112,6 +115,6 @@
             CHECK(RoGetActivationFactory(HS(L"Windows.Storage.StorageFolder"),IID_PPV_ARGS(&folders)));
             return folders->GetFolderFromPathAsync(HStringReference(dir.c_str()).Get(),&openingImport);
         }
-        auto name=std::to_wstring(copied.size())+importExt;
+        auto name=std::to_wstring(copied.size())+importExtensions[copied.size()];
         return file->CopyOverload(importFolder.Get(),HStringReference(name.c_str()).Get(),S::NameCollisionOption_FailIfExists,&copy);
     }

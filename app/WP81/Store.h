@@ -137,6 +137,15 @@ struct Store {
     string apps,listing,languages="en";
     Report candidate;
     std::vector<wstring> imports;
+    struct Item {
+        Report report;
+        wstring stage,detail;
+        bool bundle=false,update=false,ready=false;
+    };
+    std::vector<Item> batch;
+    size_t readyCount=0,updateCount=0,installedCount=0;
+    wstring singleStage()const{return root+L"\\store\\~stage";}
+    wstring importDir()const{return root+L"\\~import";}
     bool launcher=false,incompatible=false;
     wstring installed;
     bool accepted=false,bundle=false,update=false;
@@ -182,6 +191,7 @@ struct Store {
     }
     bool begin(){
         notice.clear();installed.clear();incompatible=false;
+        batch.clear();readyCount=updateCount=installedCount=0;
         // Stage a private copy first so the approval describes the exact APK
         // that will be installed, even if the sender changes its source file.
         InterlockedExchange(&step,Preparing);
@@ -195,18 +205,66 @@ struct Store {
         auto line=std::to_string(GetTickCount64())+"\t"+reason+"\t"+utf8(notice)+"\n";
         replaceText(root+L"\\phone-apps\\installs\\"+name+L".txt",line);
     }
+    // Picker copies have private numeric filenames. Group loose APKs by
+    // manifest, even if the picker returned their splits before the bases.
+    // Stage each app separately so its approval refers to exactly these bytes.
+    bool prepareSelection(){
+        std::vector<ImportGroup> groups;
+        for(const auto& path:imports){
+            Report id;
+            auto dot=path.rfind(L'.');
+            if(dot==wstring::npos||!bundleExtension(path.substr(dot))){
+                auto data=mg_wp81_apk_report(utf8(path).c_str(),nullptr,true);
+                id.read(data);megler_free(data);
+            }
+            groupImport(groups,path,id.ok?id.package:L"");
+        }
+        if(groups.size()==1)return stageCandidate(singleStage());
+
+        for(auto& group:groups){
+            imports=std::move(group.files);
+            source=name=imports.front();
+            Item item;
+            item.stage=importDir()+L"\\ready"+std::to_wstring(batch.size());
+            candidate=Report{};
+            notice.clear();
+            item.ready=stageCandidate(item.stage);
+            item.bundle=bundle;
+            item.update=update;
+            item.report=candidate;
+            if(item.report.package.empty())item.report.package=group.package;
+            for(const auto& prev:batch){
+                if(item.ready&&prev.ready&&!_wcsicmp(prev.report.package.c_str(),item.report.package.c_str())){
+                    item.ready=false;
+                    notice=L"Already selected in this batch.";
+                }
+            }
+            if(item.ready){
+                ++readyCount;
+                if(update)++updateCount;
+            }else{
+                item.detail=notice.empty()?L"Could not prepare this app. Check free space.":notice;
+                eraseTree(item.stage);
+            }
+            for(const auto& path:imports)DeleteFileW(path.c_str());
+            batch.push_back(std::move(item));
+        }
+        notice.clear();
+        if(!readyCount)notice=L"No apps were ready to install.";
+        return readyCount!=0;
+    }
     static DWORD WINAPI prepare(void* ctx){
         auto& s=*static_cast<Store*>(ctx);
         HRESULT hr=RoInitialize(RO_INIT_MULTITHREADED);
-        bool ok=SUCCEEDED(hr)&&s.stageCandidate();
+        bool ok=SUCCEEDED(hr)&&(s.launcher?s.prepareSelection():s.stageCandidate(s.singleStage()));
         if(s.launcher){
             s.imports.clear();
-            eraseTree(s.root+L"\\~import");
+            if(!ok||s.batch.empty())eraseTree(s.importDir());
         }
         if(!ok){
             if(s.notice.empty())s.notice=L"Could not prepare the APK. Check storage space.";
             s.outcome(s.incompatible?"incompatible":"failed");
-            eraseTree(s.root+L"\\store\\~stage");
+            eraseTree(s.singleStage());
         }
         if(SUCCEEDED(hr))RoUninitialize();
         InterlockedExchange(&s.step,ok?Confirm:Result);
@@ -245,8 +303,8 @@ struct Store {
         if(!unpacked.ok)notice=unpacked.error;
         return unpacked.ok;
     }
-    bool stageCandidate(){
-        auto dir=root+L"\\store",stage=dir+L"\\~stage",old=dir+L"\\~old";
+    bool stageCandidate(const wstring& stage){
+        auto dir=root+L"\\store",old=dir+L"\\~old";
         if(!folder(dir)||directory(old)||!eraseTree(stage)||!folder(stage))return false;
         auto base=stage+L"\\new.apk",parts=base+L".splits";
         auto dot=name.rfind(L'.');
@@ -256,6 +314,9 @@ struct Store {
             if(!looseParts(base,parts))return false;
         }else if(bundle){
             if(!unpack(source,base,parts))return false;
+        }else if(launcher){
+            // Already a private broker copy. Do not duplicate the whole APK.
+            if(!moveFile(source,base))return false;
         }else{
             COPYFILE2_EXTENDED_PARAMETERS options{};
             options.dwSize=sizeof(options);options.dwCopyFlags=COPY_FILE_FAIL_IF_EXISTS;
@@ -280,16 +341,13 @@ struct Store {
         if(!_wcsicmp(pkg.c_str(),current.c_str())){notice=L"Close this app before replacing it.";return false;}
         auto dest=dir+L"\\"+pkg;
         update=directory(dest);
-        return true;
+        // Do not offer a managed update for a manually imported copy.
+        string preview;
+        return !launcher||nextListing(preview);
     }
-    bool install(){
-        auto& r=candidate;
-        auto pkg=r.package;
-        auto dir=root+L"\\store",stage=dir+L"\\~stage",old=dir+L"\\~old",dest=dir+L"\\"+pkg;
-        auto base=stage+L"\\new.apk",parts=base+L".splits";
-        if(update!=directory(dest))return false;
+    bool nextListing(string& next){
+        const auto& pkg=candidate.package;
         bool matched=false;
-        string next;
         for(size_t i=0;i<listing.size();){
             auto j=listing.find('\n',i);
             if(j==string::npos)return false;
@@ -300,7 +358,17 @@ struct Store {
             }else next+=line;
             i=j+1;
         }
-        next+=r.listing();
+        next+=candidate.listing();
+        return true;
+    }
+    bool install(const wstring& stage){
+        auto& r=candidate;
+        auto pkg=r.package;
+        auto dir=root+L"\\store",old=dir+L"\\~old",dest=dir+L"\\"+pkg;
+        auto base=stage+L"\\new.apk",parts=base+L".splits";
+        if(directory(old)||update!=directory(dest))return false;
+        string next;
+        if(!nextListing(next))return false;
         auto staged=stage+L"\\"+pkg+L".apk";
         if(!moveFile(base,staged)||(bundle&&!moveFile(parts,staged+L".splits")))return false;
         auto marker=dir+L"\\~updating";
@@ -325,16 +393,31 @@ struct Store {
         else if(!launcher)notice+=L" Reopen Megler to launch it.";
         return true;
     }
+    void installBatch(){
+        for(auto& item:batch){
+            if(!item.ready)continue;
+            candidate=item.report;
+            bundle=item.bundle;
+            update=item.update;
+            notice.clear();
+            if(install(item.stage))++installedCount;
+            item.detail=notice.empty()?L"Installation failed. Check storage space.":notice;
+        }
+        notice=L"Installed "+std::to_wstring(installedCount)+L" of "+std::to_wstring(batch.size())+L" apps.";
+    }
     static DWORD WINAPI finish(void* ctx){
         auto& s=*static_cast<Store*>(ctx);
         HRESULT hr=RoInitialize(RO_INIT_MULTITHREADED);
         if(!s.accepted){
             s.notice=L"Installation cancelled.";s.outcome("declined");
-        }else if(FAILED(hr)||!s.install()){
+        }else if(SUCCEEDED(hr)&&!s.batch.empty()){
+            s.installBatch();
+        }else if(FAILED(hr)||!s.install(s.singleStage())){
             if(s.notice.empty())s.notice=L"Installation failed. Check the APK and storage space.";
             s.outcome("failed");
         }
-        eraseTree(s.root+L"\\store\\~stage");
+        eraseTree(s.singleStage());
+        if(s.launcher)eraseTree(s.importDir());
         if(SUCCEEDED(hr))RoUninitialize();
         InterlockedExchange(&s.step,Result);
         return 0;
@@ -345,7 +428,8 @@ struct Store {
         HANDLE worker=CreateThread(nullptr,2<<20,finish,this,0,nullptr);
         if(!worker){
             notice=L"Could not start the installer.";outcome("failed");
-            eraseTree(root+L"\\store\\~stage");
+            eraseTree(singleStage());
+            if(launcher)eraseTree(importDir());
             InterlockedExchange(&step,Result);
         }else CloseHandle(worker);
     }

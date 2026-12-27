@@ -478,7 +478,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         ComPtr<A::Activation::IFileActivatedEventArgs> opened;
         if(!picked&&FAILED(args->QueryInterface(IID_PPV_ARGS(&opened))))return S_OK;
         if(FAILED(queueImport(picked.Get(),opened.Get()))){
-            message=L"Select one APK or bundle, or a base with up to "+std::to_wstring(MG_APK_MAX_SPLITS)+L" split APKs.";
+            message=L"Select up to "+std::to_wstring(1+MG_APK_MAX_SPLITS)+L" Android APK or bundle files.";
             noticeUntil=0;ui.dirty=true;
         }
         return S_OK;
@@ -724,7 +724,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         if (state == Ready) drawLibrary();
         else {
             ui.label(L"MEGLER",18,24,15,ui.ink());
-            ui.label(L"0.2.0.0",253,24,14,ui.muted(),90);
+            ui.label(L"0.2.0.1",253,24,14,ui.muted(),90);
             if(modal())drawPrompt();
             else if(active()&&watchdog.seen&&!ui.frames)ui.label(L"Waiting for the app…",18,140,24,ui.ink());
             else if (state == Finished || showingStartup) {

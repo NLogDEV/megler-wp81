@@ -37,7 +37,7 @@ Run compatible Android APKs on an ARM Windows Phone 8.1 device. This experimenta
 - Windows Phone launcher, Start tiles, file picker, hardware Back and paged crash reports
 - System theme, reduced motion, rotation lock and fullscreen video rotation
 - Experimental store installs, including split APKs, with a confirmation prompt
-- [Import Android bundles and loose split APKs](docs/WP81.md#import-from-your-phone) from **+ add app** in builds from source
+- [Install multiple APKs, split sets and bundles](docs/WP81.md#import-from-your-phone) from **+ add app** in 0.2.0.1
 
 ## Limitations
 

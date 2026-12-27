@@ -2,7 +2,8 @@
 
 ## Unreleased
 
-- [Import Android bundles or a base APK with its splits](docs/WP81.md#import-from-your-phone) from **+ add app**. Expansion files stay in staging until approval.
+- [Install multiple apps](docs/WP81.md#import-from-your-phone) from **+ add app**. Mix standalone APKs, split sets and Android bundles. Review all apps before installing and check each result.
+- Restore disabled Android framework animations for all apps, including store installs and safe start.
 - Detect bundles sent as APKs by stores. Show the reason for failed installs, including missing splits and unsupported processors.
 - Reduce screen copying, reuse text layouts and skip unnecessary APK scans. Speed up common Java string operations and socket polling.
 
