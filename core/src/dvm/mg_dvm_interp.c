@@ -14,6 +14,7 @@
  * How registers hold values is in mg_dvm_internal.h (mg_dvm_reg).
  */
 #include "mg_dvm_internal.h"
+#include "mg_dvm_string_ops.h"
 #include "../arm/mg_stubs.h"
 #include "../bionic/mg_bionic.h"
 #include "../ld/mg_ld.h"
@@ -769,6 +770,13 @@ void mg_dvm_intrinsics_start(void)
     mg_dvm_field *hash = s ? mg_dvm_find_field_typed(s, "hash", "I", false) : NULL;
     if (hash && hash->slot < s->nslots) g_string_hash_slot = hash->slot;
     mark_intrinsic("java/lang/String", "charAt", "(I)C", false, INTR_STRING_CHARAT);
+#ifdef MG_WP81
+    mark_intrinsic("java/lang/String", "indexOf", "(I)I", false, INTR_INDEX_OF);
+    mark_intrinsic("java/lang/String", "indexOf", "(II)I", false, INTR_INDEX_OF_FROM);
+    mark_intrinsic("java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false, INTR_STARTS_WITH);
+    mark_intrinsic("java/lang/String", "startsWith", "(Ljava/lang/String;I)Z", false, INTR_STARTS_WITH_AT);
+    mark_intrinsic("java/lang/String", "endsWith", "(Ljava/lang/String;)Z", false, INTR_ENDS_WITH);
+#endif
     mark_intrinsic("java/lang/String", "length", "()I", false, INTR_STRING_LENGTH);
     mark_intrinsic("java/lang/String", "isEmpty", "()Z", false, INTR_STRING_ISEMPTY);
     mark_intrinsic("java/lang/String", "equals", "(Ljava/lang/Object;)Z", false, INTR_STRING_EQUALS);
@@ -889,6 +897,23 @@ static bool intrinsic(mg_dvm_thread *t, u8 id, const mg_dvm_reg *a, mg_jvalue *r
         if ((u32)a[1] >= (u32)s->u.str.len16) return false;
         r->i = s->u.str.u16[(u32)a[1]];
         return true;
+#ifdef MG_WP81
+    case INTR_INDEX_OF:
+    case INTR_INDEX_OF_FROM:
+        r->i = dvm_index_of(s->u.str.u16, s->u.str.len16, (i32)(u32)a[1], id == INTR_INDEX_OF ? 0 : (i32)(u32)a[2]);
+        return true;
+    case INTR_STARTS_WITH:
+    case INTR_STARTS_WITH_AT:
+    case INTR_ENDS_WITH: {
+        mg_jobj *part = (mg_jobj *)a[1];
+        i32 start;
+        if (!part || mg_dvm_class_of(part) != mg_dvm_class_of(s)) return false;
+        start = id == INTR_ENDS_WITH ? s->u.str.len16 - part->u.str.len16 :
+                id == INTR_STARTS_WITH_AT ? (i32)(u32)a[2] : 0;
+        r->i = dvm_matches_at(s->u.str.u16, s->u.str.len16, part->u.str.u16, part->u.str.len16, start);
+        return true;
+    }
+#endif
     case INTR_STRING_LENGTH: r->i = s->u.str.len16; return true;
     case INTR_STRING_ISEMPTY: r->i = s->u.str.len16 == 0; return true;
     case INTR_STRING_EQUALS: {
