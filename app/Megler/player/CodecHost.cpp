@@ -1,6 +1,7 @@
 #ifdef MG_WP81
 #include "../../WP81/PhoneMedia.h"
 #include "../../WP81/PhoneAvc.h"
+#include "../../WP81/PhoneAvcRecovery.h"
 #include "player/CodecHost.h"
 #include "player/GfxHost.h"
 #else
@@ -309,6 +310,9 @@ bool lowLatencyWanted() {
 }
 
 std::string subtypeName(const GUID& g) {
+#ifdef MG_WP81
+    if (g == MFVideoFormat_420O) return "420O";
+#endif
     if (g == MFVideoFormat_NV12) return "NV12";
     if (g == MFVideoFormat_P010) return "P010";
     if (g == MFVideoFormat_YV12) return "YV12";
@@ -465,7 +469,7 @@ struct VideoLimits {
 /// supported_profile_helpers): the largest it takes is its limit.
 const int kProbeSizes[][2] = {{1280, 720}, {1920, 1088}, {2560, 1440}, {3840, 2160}, {4096, 2160}, {4096, 2304}};
 
-/// The graphics processor's DXVA decoder for `profile` on `device`: whether there is one that writes NV12, and the largest
+/// The graphics processor's DXVA decoder for `profile` on `device`: whether there is a supported output format, and the largest
 /// of kProbeSizes it takes (GetVideoDecoderConfigCount answers for a size it can decode; the first it refuses ends it).
 void probeDecoder(ID3D11Device* device, const GUID& profile, VideoLimits& out) {
     winrt::com_ptr<ID3D11VideoDevice> video;
@@ -476,15 +480,24 @@ void probeDecoder(ID3D11Device* device, const GUID& profile, VideoLimits& out) {
         GUID g = {};
         if (SUCCEEDED(video->GetVideoDecoderProfile(i, &g)) && g == profile) there = true;
     }
-    BOOL nv12 = FALSE;
-    if (!there || FAILED(video->CheckVideoDecoderFormat(&profile, DXGI_FORMAT_NV12, &nv12)) || !nv12) return;
+    if (!there) return;
+    BOOL supported = FALSE;
+    DXGI_FORMAT output = DXGI_FORMAT_NV12;
+    if (FAILED(video->CheckVideoDecoderFormat(&profile, output, &supported)) || !supported) {
+#ifdef MG_WP81
+        output = DXGI_FORMAT_420_OPAQUE;
+        if (profile != kDxvaH264 || FAILED(video->CheckVideoDecoderFormat(&profile, output, &supported)) || !supported) return;
+#else
+        return;
+#endif
+    }
     out.profile = true;
     for (const auto& size : kProbeSizes) {
         D3D11_VIDEO_DECODER_DESC desc = {};
         desc.Guid = profile;
         desc.SampleWidth = UINT(size[0]);
         desc.SampleHeight = UINT(size[1]);
-        desc.OutputFormat = DXGI_FORMAT_NV12;
+        desc.OutputFormat = output;
         UINT configs = 0;
         if (FAILED(video->GetVideoDecoderConfigCount(&desc, &configs)) || !configs) break;
         out.probedWidth = size[0];
@@ -604,6 +617,11 @@ struct GpuPool {
             }
         }
         Slot s;
+        // Reusing a matching slot costs no new memory, even at the limit.
+        if (gPictureBytes.load() + bytes(w, h) > pictureBudget(video.level)) {
+            s.made = E_OUTOFMEMORY;
+            return s;
+        }
         s.generation = video.generation;
         D3D11_TEXTURE2D_DESC desc = {};
         desc.Width = UINT(w);
@@ -668,6 +686,7 @@ struct CodecHost::Codec {
     bool decoderSamples = false;     // the decoder brings its own output samples
     bool lowLatency = false;         // MF_LOW_LATENCY was taken
     bool p010 = false;               // the pictures come as P010 (ten bits a sample), and are made NV12's eight here
+    bool opaque = false;             // 420O decoder texture, usable only by a D3D video processor
     bool tenBitsFirst = false;       // P010 is taken where NV12 is offered too (CodecHost::preferTenBits, for the tests)
     DWORD outSize = 0, outAlign = 0; // of ours
     winrt::com_ptr<IMFSample> spare; // an output sample of ours the decoder did not fill
@@ -722,6 +741,7 @@ struct CodecHost::Codec {
     Block handed; // the block the core was given last: its samples stay until its next call
 
 #ifdef MG_WP81
+    PhoneAvcRecovery recovery;
     std::unique_ptr<PhoneAvc> avc;
     bool openAvc() {
         auto decoder = std::make_unique<PhoneAvc>();
@@ -879,13 +899,14 @@ struct CodecHost::Codec {
         step = "CreateVideoProcessor";
         HRESULT hr = g.video->CreateVideoProcessorEnumerator(&desc, vpEnumerator.put());
         UINT in = 0, out = 0;
-        if (SUCCEEDED(hr)) hr = vpEnumerator->CheckVideoProcessorFormat(DXGI_FORMAT_NV12, &in);
+        const DXGI_FORMAT input = opaque ? DXGI_FORMAT_420_OPAQUE : DXGI_FORMAT_NV12;
+        if (SUCCEEDED(hr)) hr = vpEnumerator->CheckVideoProcessorFormat(input, &in);
         if (SUCCEEDED(hr)) hr = vpEnumerator->CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM, &out);
         if (SUCCEEDED(hr) && (!(in & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT) || !(out & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT))) hr = E_NOTIMPL;
         if (SUCCEEDED(hr)) hr = g.video->CreateVideoProcessor(vpEnumerator.get(), 0, vp.put());
         if (FAILED(hr)) {
-            fail(format("no video processor from NV12 %dx%d to B8G8R8A8 %dx%d (0x%08X): its pictures are read back instead", frameWidth, frameHeight, visibleWidth,
-                        visibleHeight, unsigned(hr)));
+            fail(format("no video processor from %s %dx%d to BGRA %dx%d (0x%08X)", opaque ? "420O" : "NV12",
+                        frameWidth, frameHeight, visibleWidth, visibleHeight, unsigned(hr)));
             videoFailed(&g, "CreateVideoProcessor", hr);
             dropProcessor();
             gpuOff = true;
@@ -931,14 +952,21 @@ struct CodecHost::Codec {
 
     /// A picture the decoder made on the graphics processor, turned into colour there, into a texture of the pool's, and
     /// queued as MEGLER_CODEC_GPU; the decoder's sample is let go as this returns. False where the sample is not on the
-    /// graphics processor or that cannot be done: it is then read back as any other.
+    /// graphics processor or that cannot be done. Only linear formats permit CPU fallback.
     bool takeGpuPicture(IMFSample* sample) {
         winrt::com_ptr<IMFMediaBuffer> buffer;
         if (FAILED(sample->GetBufferByIndex(0, buffer.put()))) return false;
         auto dxgi = buffer.try_as<IMFDXGIBuffer>();
         winrt::com_ptr<ID3D11Texture2D> texture;
         UINT slice = 0;
-        if (!dxgi || FAILED(dxgi->GetResource(__uuidof(ID3D11Texture2D), texture.put_void())) || FAILED(dxgi->GetSubresourceIndex(&slice))) return false;
+        if (!dxgi || FAILED(dxgi->GetResource(__uuidof(ID3D11Texture2D), texture.put_void())) ||
+            !texture || FAILED(dxgi->GetSubresourceIndex(&slice))) return false;
+        if (opaque) {
+            D3D11_TEXTURE2D_DESC desc = {};
+            texture->GetDesc(&desc);
+            if (desc.Format != DXGI_FORMAT_420_OPAQUE || desc.MipLevels != 1 || slice >= desc.ArraySize ||
+                desc.Width < UINT(frameWidth) || desc.Height < UINT(frameHeight)) return false;
+        }
         // (The video processor uses the immediate context: under GfxHost's lock, however the decoder's own calls are made.)
         DeviceLock device(true);
         const uint64_t from = nowNs();
@@ -968,7 +996,7 @@ struct CodecHost::Codec {
             // (With Direct3D's answer and what the pictures held there take: YouTube's Shorts on an HP Elite x3 (748) had a
             // 720x1280 texture refused after some minutes, at 24 to 31 MB of pictures, the process's free addresses in pieces of
             // 13 MB at the most; from then on a third of the pictures or more came through the memory, drawn among the views.)
-            fail(format("a picture of %dx%d on the graphics processor has no %s there%s: read back instead", visibleWidth, visibleHeight,
+            fail(format("a picture of %dx%d on the graphics processor has no %s there%s", visibleWidth, visibleHeight,
                         !input ? "input view" : !out.texture ? "texture to be turned into" : "output view",
                         input && !out.texture ? format(" (CreateTexture2D 0x%08X; every decoder's pictures there take %lld MB)", unsigned(out.made),
                                                        (long long)(gPictureBytes.load() >> 20)).c_str()
@@ -981,7 +1009,7 @@ struct CodecHost::Codec {
         step = "VideoProcessorBlt";
         const HRESULT hr = g.videoContext->VideoProcessorBlt(vp.get(), out.view.get(), 0, 1, &stream);
         if (FAILED(hr)) {
-            fail(format("VideoProcessorBlt 0x%08X: its pictures are read back instead", unsigned(hr)));
+            fail(format("VideoProcessorBlt 0x%08X", unsigned(hr)));
             videoFailed(&g, "VideoProcessorBlt", hr);
             gpuOff = true;
             return false;
@@ -1016,8 +1044,14 @@ struct CodecHost::Codec {
         }
     }
 
-    /// The picture's output type: NV12 (or, from a decoder of ten-bit streams that offers nothing else, P010), the size,
-    /// the visible part, the rows.
+    const char* outputName() const { return opaque ? "420O" : p010 ? "P010" : "NV12"; }
+
+    bool fitsGpu() const {
+        return visibleWidth > 0 && visibleHeight > 0 && video &&
+               (video->level >= D3D_FEATURE_LEVEL_10_0 || int64_t(visibleWidth) * visibleHeight <= 1280 * 720);
+    }
+
+    /// Prefer linear formats. Some Phone H.264 decoders only offer opaque DXVA textures.
     bool chooseVideoOutput() {
         // (A new output type is new textures of the decoder's, maybe of a new size: the video processor is made again.)
         dropProcessor();
@@ -1026,11 +1060,18 @@ struct CodecHost::Codec {
         p010 = type != nullptr;
         if (!type) type = offeredOutput(MFVideoFormat_NV12);
         if (!type) p010 = (type = offeredOutput(MFVideoFormat_P010)) != nullptr;
+        opaque = false;
+#ifdef MG_WP81
+        if (!type && gpu && !gpuOff && video && kind == MEGLER_CODEC_H264) {
+            type = offeredOutput(MFVideoFormat_420O);
+            opaque = type != nullptr;
+        }
+#endif
         if (type) {
             step = "SetOutputType";
             const HRESULT hr = transform->SetOutputType(out, type.get(), 0);
             if (FAILED(hr)) {
-                fail(format("%s output refused (0x%08X)", p010 ? "P010" : "NV12", unsigned(hr)));
+                fail(format("%s output refused (0x%08X)", outputName(), unsigned(hr)));
                 return false;
             }
             UINT32 w = 0, h = 0;
@@ -1066,7 +1107,21 @@ struct CodecHost::Codec {
             const UINT32 m = MFGetAttributeUINT32(type.get(), MF_MT_YUV_MATRIX, MFVideoTransferMatrix_Unknown);
             matrix = m == MFVideoTransferMatrix_BT709 ? MEGLER_CODEC_BT709 : m == MFVideoTransferMatrix_BT601 ? MEGLER_CODEC_BT601 : 0;
             fullRange = MFGetAttributeUINT32(type.get(), MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235) == MFNominalRange_0_255;
-            return streamInfo();
+            if (!streamInfo()) return false;
+            if (opaque) {
+                stride = 0; // No CPU-visible plane layout, even on a stream change.
+                if (!decoderSamples) {
+                    fail("420O needs decoder-provided DXGI samples");
+                    return false;
+                }
+                // Some MFTs report 0x0 until their first DXGI sample.
+                if (frameWidth > 0 && frameHeight > 0) {
+                    DeviceLock lock(true);
+                    if (!fitsGpu() || !videoProcessor()) return false;
+                }
+                shellLog::write("codec: H.264 420O selected (DXVA, GPU conversion)");
+            }
+            return true;
         }
         std::string offered;
         for (DWORD i = 0;; i++) {
@@ -1076,7 +1131,7 @@ struct CodecHost::Codec {
             other->GetGUID(MF_MT_SUBTYPE, &subtype);
             offered += (offered.empty() ? "" : " ") + subtypeName(subtype);
         }
-        fail("no NV12 or P010 among the outputs it offers (" + (offered.empty() ? std::string("none") : offered) + ")");
+        fail("no usable video format among the outputs it offers (" + (offered.empty() ? std::string("none") : offered) + ")");
         return false;
     }
 
@@ -1221,7 +1276,7 @@ struct CodecHost::Codec {
                 h = int(desc.Height);
             }
         }
-        if (w <= 0 || h <= 0) {
+        if ((w <= 0 || h <= 0) && !opaque) {
             from = "rows";
             BYTE* base = nullptr;
             LONG pitch = 0;
@@ -1240,7 +1295,7 @@ struct CodecHost::Codec {
         frameHeight = h;
         cropX = cropY = 0;
         shownSize(askedWidth, askedHeight, w, h, &visibleWidth, &visibleHeight);
-        if (stride <= 0) stride = w * (p010 ? 2 : 1);
+        if (!opaque && stride <= 0) stride = w * (p010 ? 2 : 1);
         if (!sizeLearned)
             shellLog::write(format("codec: %s (%s): its output type says no size; the pictures are %dx%d (the first one's %s), %dx%d of them shown",
                                    kindName(kind), name.c_str(), w, h, from, visibleWidth, visibleHeight));
@@ -1279,7 +1334,7 @@ struct CodecHost::Codec {
         if (gpu && !gpuOff && video) {
             // Below feature level 10_0 every picture held is a B8G8R8A8 copy of its own, four bytes a pixel, as on
             // venetium-w10m: up to 1280x720 there (an app holds up to eight, 30 MB); larger ones are read back as NV12.
-            if (video->level < D3D_FEATURE_LEVEL_10_0 && size_t(visibleWidth) * size_t(visibleHeight) > size_t(1280) * 720) {
+            if (!fitsGpu()) {
                 if (!bigSaid)
                     shellLog::write(format("codec: %s pictures of %dx%d are decoded on the graphics processor and read back: at feature level 9_3 a copy "
                                            "of each held there would be %d MB",
@@ -1441,12 +1496,12 @@ struct CodecHost::Codec {
             }
             if (hr == MF_E_TRANSFORM_STREAM_CHANGE || (buffer.dwStatus & MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE)) {
                 const bool chosen = isVideo(kind) ? chooseVideoOutput() : chooseAudioOutput(outChannels);
+                if (!chosen) return false;
                 if (isVideo(kind))
-                    shellLog::write(format("codec: %s pictures are now %dx%d %s, %dx%d of them shown from %d,%d, rows of %d bytes", kindName(kind), frameWidth,
-                                           frameHeight, p010 ? "P010 (made NV12 here)" : "NV12", visibleWidth, visibleHeight, cropX, cropY, stride));
+                    shellLog::write(format("codec: %s pictures are now %dx%d %s, %dx%d of them shown from %d,%d", kindName(kind), frameWidth,
+                                           frameHeight, outputName(), visibleWidth, visibleHeight, cropX, cropY));
                 else
                     shellLog::write(format("codec: %s sound is now %d Hz in %d channels", kindName(kind), rate, channels));
-                if (!chosen) return false;
                 if (hr == MF_E_TRANSFORM_STREAM_CHANGE) continue;
             }
             if (FAILED(hr)) {
@@ -1456,7 +1511,11 @@ struct CodecHost::Codec {
             }
             IMFSample* sample = decoderSamples ? theirs.get() : ours.get();
             if (!sample || (buffer.dwStatus & MFT_OUTPUT_DATA_BUFFER_NO_SAMPLE)) continue;
-            if (isVideo(kind)) takePicture(sample);
+            if (opaque) {
+                // Never Lock2D, flatten or interpret an opaque surface as NV12.
+                if (!gpu || gpuOff || !video || ((frameWidth <= 0 || frameHeight <= 0) && !learnSize(sample)) ||
+                    !fitsGpu() || !takeGpuPicture(sample)) return false;
+            } else if (isVideo(kind)) takePicture(sample);
             else takeSound(sample);
         }
         fail("it would not stop giving output");
@@ -1501,6 +1560,7 @@ struct CodecHost::Codec {
             transform = nullptr;
             return false;
         }
+        opaque = false;
         if (toGpu) useGpu();
         bool ok = configure(initialFormat);
         if (!ok && gpu) {
@@ -1539,12 +1599,43 @@ struct CodecHost::Codec {
 
     bool push(const uint8_t* data, size_t size, int64_t timeUs) {
 #ifdef MG_WP81
-        if (avc) {
+        auto send = [this](const uint8_t* unit, size_t bytes, int64_t pts) {
+            if (!avc) return pushMft(unit, bytes, pts);
             ++pushed;
-            return decodeAvc(data,size,timeUs) >= 0;
-        }
+            return decodeAvc(unit, bytes, pts) >= 0;
+        };
+        if (recovery.waiting) return recovery.resume(data, size, timeUs, send);
+        if (avc) return send(data, size, timeUs);
 #endif
         move();
+#ifdef MG_WP81
+        const bool wasOpaque = opaque;
+        const auto before = pictures;
+        if (gpu && kind == MEGLER_CODEC_H264) recovery.remember(data, size, timeUs);
+        const bool ok = pushMft(data, size, timeUs);
+        if (pictures != before) recovery.finishStartup();
+        if (ok || (!wasOpaque && !opaque)) return ok;
+        // All output samples and the immediate-context lock have been
+        // released by pushMft. Recreate once, off DXVA for this stream.
+        return recoverOpaque();
+#else
+        return pushMft(data, size, timeUs);
+#endif
+    }
+
+#ifdef MG_WP81
+    bool recoverOpaque() {
+        shellLog::write("codec: 420O output failed, restarting H.264 in software");
+        softForLoss = false;
+        gpuWhy = "420O output unavailable";
+        if ((!activation || !remake(false)) && !openAvc()) return false;
+        return recovery.restart([this](const uint8_t* data, size_t size, int64_t pts) {
+            return avc ? decodeAvc(data, size, pts) >= 0 : pushMft(data, size, pts);
+        });
+    }
+#endif
+
+    bool pushMft(const uint8_t* data, size_t size, int64_t timeUs) {
         if (!transform) { fail("no active decoder"); return false; }
         const uint64_t from = nowNs(), picturesBefore = pictures, gpuBefore = gpuPictures;
         struct Said {
@@ -1589,18 +1680,36 @@ struct CodecHost::Codec {
         return takeOutputs();
     }
 
+#ifdef MG_WP81
+    void drainAvc() {
+        for (int i = 0; i < 16 && decodeAvc(nullptr, 0, 0) > 0; ++i) {}
+    }
+#endif
+
     void drain() {
 #ifdef MG_WP81
-        if (avc) {
-            for (int i=0; i<16 && decodeAvc(nullptr,0,0)>0; ++i) {}
-            return;
-        }
+        if (avc) return drainAvc();
 #endif
         if (!transform) return;
+#ifdef MG_WP81
+        const bool wasOpaque = opaque;
+        const auto before = pictures;
+        const bool ok = drainMft();
+        if (pictures != before) recovery.finishStartup();
+        if (!ok && (wasOpaque || opaque) && recoverOpaque()) {
+            if (avc) drainAvc();
+            else drainMft();
+        }
+#else
+        drainMft();
+#endif
+    }
+
+    bool drainMft() {
         DeviceLock lock(gpu && lockDecoderCalls());
         step = "ProcessMessage(COMMAND_DRAIN)";
         transform->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0);
-        takeOutputs();
+        return takeOutputs();
     }
 
     void flush() {
@@ -1611,6 +1720,7 @@ struct CodecHost::Codec {
             sound.clear();
         }
 #ifdef MG_WP81
+        recovery = {};
         if (avc) {
             if (!avc->reset()) fail("OpenH264 reset failed");
             return;
