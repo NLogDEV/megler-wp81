@@ -124,6 +124,11 @@ def parts():
                     data = clamp_overfling(data)
                 elif name == 'android/framework/megler-framework-classes2.dex':
                     data = keyboard_on_focus(data)
+                if name == 'android/framework/megler-stubs.txt':
+                    # The pinned framework predates the precomputed signature index.
+                    from runpy import run_path
+                    index = run_path(str(ROOT / 'tools/list-stubs.py'))['stub_index']
+                    yield 'android/framework/megler-stubs.hash', index(data)
                 yield unquote(name), data
 
 

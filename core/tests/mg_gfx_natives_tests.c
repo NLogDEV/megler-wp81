@@ -1536,6 +1536,44 @@ static void test_paths(void)
             segments = call("pathSegments", 2, L(floats(rect, 6)), I(0)).l;
             CHECK(segments && segments->u.arr.len == 0);
         }
+        /*
+         * A path of a path (Path.addPath with a matrix or an offset: OP_SUB, its length, its own stream), of any length: all its numbers, and nothing written over what
+         * lies beside it in the heap. The room for the path was only doubled once for however many numbers the added one had: a picture of Lottie's with more than some
+         * 64 curves in a group went past its end, and the Play Store ended with a heap that was not whole seconds after its microphone was drawn (0.1.0.953 to 1027).
+         */
+        {
+            static const int lengths[] = { 1, 26, 27, 28, 63, 64, 65, 172, 1000, 5000 };
+            int k, i, j;
+            for (k = 0; k < (int)MG_COUNT(lengths); k++) {
+                const int curves = lengths[k], own = 3 + 7 * curves, whole = 2 * (2 + own);
+                float *stream = (float *)mg_alloc(sizeof(float) * (size_t)whole), *f = stream;
+                mg_jobj *segments;
+                const float *got;
+                bool same = true;
+                for (j = 0; j < 2; j++) {
+                    *f++ = 15;
+                    *f++ = (float)own;
+                    *f++ = 0;
+                    *f++ = (float)j;
+                    *f++ = 0;
+                    for (i = 0; i < curves; i++) {
+                        *f++ = 3;
+                        *f++ = (float)i;
+                        *f++ = 1;
+                        *f++ = (float)i;
+                        *f++ = 2;
+                        *f++ = (float)(i + 1);
+                        *f++ = (float)j;
+                    }
+                }
+                segments = call("pathSegments", 2, L(floats(stream, whole)), I(whole)).l;
+                CHECK(segments && segments->u.arr.len == 2 * (u32)own);
+                got = segments && segments->u.arr.len == 2 * (u32)own ? floats_of(segments) : NULL;
+                for (j = 0; got && j < 2; j++) same = same && memcmp(got + j * own, stream + 2 + j * (2 + own), sizeof(float) * (size_t)own) == 0;
+                CHECK(got && same);
+                free(stream);
+            }
+        }
         /* Inside or not, by the fill rule: two squares the same way round, and the inner one turned the other way. */
         CHECK(call("pathContains", 5, L(floats(two, 12)), I(12), I(0), F(5), F(5)).z);
         CHECK(!call("pathContains", 5, L(floats(two, 12)), I(12), I(1), F(5), F(5)).z);

@@ -779,12 +779,44 @@ static int stub_cmp(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
+/*
+ * The hashes as the build left them beside the list (<path without .txt>.hash: "MGSH", the list's length in bytes, how many,
+ * then they, sorted; tools/list-stubs.py): read as they are, where the list is the one they were made of.
+ */
+static bool stub_hashes_load(const char *path)
+{
+    char *beside = mg_sprintf("%.*shash", (int)(strlen(path) - 3), path);
+    size_t size = 0;
+    u8 *data = mg_file_read_all(beside, &size);
+    u32 head[3];
+    mg_stat st;
+    i64 text = mg_path_stat(path, &st, NULL) ? (i64)st.size : -1;
+    free(beside);
+    if (!data) return false;
+    if (size >= sizeof(head)) memcpy(head, data, sizeof(head));
+    if (size < sizeof(head) || memcmp(data, "MGSH", 4) || (i64)head[1] != text || (size - sizeof(head)) != (u64)head[2] * sizeof(u64)) {
+        free(data);
+        return false;
+    }
+    g_stubs = (u64 *)mg_alloc(sizeof(*g_stubs) * (head[2] + 1));
+    memcpy(g_stubs, data + sizeof(head), sizeof(*g_stubs) * head[2]);
+    g_nstubs = head[2];
+    free(data);
+    return true;
+}
+
 bool mg_dvm_stubs_load(const char *path)
 {
     MG_ART_ROUTE(((void)path, true));
     size_t size = 0, n = 0, cap = 0;
     const char *line, *end, *stop;
-    u8 *text = mg_file_read_all(path, &size);
+    u8 *text;
+    if (strlen(path) > 4 && stub_hashes_load(path)) {
+        mg_info("api: %u of the framework's methods are their signatures alone here; the first call of each is said (\"api: ... is a stub here\")",
+                (unsigned)g_nstubs);
+        return true;
+    }
+    text = mg_file_read_all(path, &size);
     if (!text) return false;
     stop = (const char *)text + size;
     for (line = (const char *)text; line < stop; line++) cap += *line == '\n';

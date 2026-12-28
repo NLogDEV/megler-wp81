@@ -114,6 +114,19 @@ def read_class(data):
     return this_class, source, methods
 
 
+def fnv1a(data):
+    h = 1469598103934665603
+    for b in data:
+        h = ((h ^ b) * 1099511628211) & 0xffffffffffffffff
+    return h
+
+
+def stub_index(text):
+    hashes = sorted(fnv1a(line) for line in text.splitlines() if line)
+    return (struct.pack('<4sII', b'MGSH', len(text), len(hashes)) +
+            struct.pack('<%dQ' % len(hashes), *hashes))
+
+
 def main():
     classes, sources_txt, framework, overlay, out_path = sys.argv[1:6]
     norm = lambda p: os.path.normcase(os.path.normpath(p))
@@ -197,7 +210,13 @@ def main():
                 stubs.append('%s %s %s' % (name, mname, desc))
     stubs = sorted(set(stubs))
     io.open(out_path, 'w', encoding='utf-8', newline='\n').write('\n'.join(stubs) + '\n')
+    # And the lines' hashes, sorted, as the runtime keeps them (mg_dvm_class.c, mg_dvm_stubs_load): 1.3 MB of text hashed and
+    # sorted at each start of an app took 170 ms on a BlackBerry Leap.
+    text = open(out_path, 'rb').read()
+    with open(os.path.splitext(out_path)[0] + '.hash', 'wb') as index:
+        index.write(stub_index(text))
     print('framework: %d methods are signatures alone (%s)' % (len(stubs), os.path.basename(out_path)))
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -390,9 +390,22 @@ static gldouble g_wcstold_l(const gwc *s, gwc **end, void *loc) { (void)loc; ret
  */
 static int g_vswprintf(gwc *out, size_t cap, const gwc *fmt, va_list ap)
 {
-    char *nfmt = narrow(fmt, 4096), *text;
+    char *nfmt, *text;
     int n;
     size_t i;
+    if (!cap || cap > (SIZE_MAX - 16) / 4) {
+        mg_set_errno(GE_INVAL);
+        return -1;
+    }
+    /* Reject malformed wide formats before narrowing, including a UTF-16
+       format passed to Android's 32-bit wchar_t API (Office). */
+    for (i = 0; i < 4096 && fmt[i]; ++i) {
+        if (fmt[i] > 0x10FFFF || (fmt[i] >= 0xD800 && fmt[i] <= 0xDFFF)) {
+            mg_set_errno(GE_ILSEQ);
+            return -1;
+        }
+    }
+    nfmt = narrow(fmt, 4096);
     if (strstr(nfmt, "%ls") || strstr(nfmt, "%lc") || strstr(nfmt, "%S") || strstr(nfmt, "%C")) {
         mg_note_once("swprintf: wide-string conversions are not supported (\"%s\")", nfmt);
         free(nfmt);

@@ -320,7 +320,7 @@ enum {
     AW_DRAW_FN_VERSION = 4,
     WV_FUNCTORS = 32,
     WV_ROUND = 64,                     /* a pbuffer's size, rounded up to this: a part that changes a little keeps its pbuffer */
-    WV_PICTURES = 0x40000000,          /* the shell's ids of functors' pictures: above any a TextureView's texture is given */
+    WV_PICTURES = MG_PAGE_PICTURES,    /* the shell's ids of functors' pictures: above any a TextureView's texture is given */
     WV_WAIT_MS = 4000,                 /* how long the UI thread waits for a functor's draw before it looks why: see wv_ask */
     WV_WAIT_ES2_MS = 15000,            /* the same on a display of OpenGL ES 2 at most (Direct3D 9_3) */
 };
@@ -781,6 +781,7 @@ static i64 wv_draw(wv_functor *f, int l, int t, int w, int h)
         return 0;
     }
     f->draws++;
+    mg_java_gfx_page_drawn();
     finished = mg_time_monotonic_ns();
     f->draw_ns += finished - t0;
     if (finished - t0 >= 100000000ull && (f->draws < 20 || f->draws % 120 == 0))

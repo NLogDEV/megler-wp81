@@ -14,6 +14,11 @@
 extern "C" {
 #endif
 
+/* The shell's numbers of web pages' pictures (mg_java_webview.c: one for each draw functor) from here on; those of a TextureView's textures are below. */
+#define MG_PAGE_PICTURES 0x40000000
+/* One of them was drawn anew (any thread). */
+void mg_java_gfx_page_drawn(void);
+
 /* The table for mg_dvm_register: every native method of the class "megler/Gfx". */
 const mg_jhle *mg_java_gfx_natives(void);
 /* Who draws. The struct is copied; NULL: nobody, and the natives do what they can without. Set it before the app's code runs. */

@@ -1030,8 +1030,11 @@ static void path_free(gpath *p)
 static void path_put(gpath *p, int verb, const float *xy, int count)
 {
     if (p->n + 1 + count > p->cap) {
+        /* (`count` is a whole built path's in path_append, not a verb's few: twice the room may not be enough.) */
         i32 cap = p->cap * 2 + 64;
-        float *v = (float *)mg_alloc(sizeof(float) * (size_t)cap);
+        float *v;
+        if (cap < p->n + 1 + count) cap = p->n + 1 + count + 64;
+        v = (float *)mg_alloc(sizeof(float) * (size_t)cap);
         memcpy(v, p->v, sizeof(float) * (size_t)p->n);
         path_free(p);
         p->v = v;
@@ -1734,6 +1737,7 @@ typedef struct dl_texture {            /* DL_TEXTURE: a picture the shell keeps 
     dl_head h;
     i32 id, alpha;
     float dst[4];
+    i32 version;                       /* a web page's: the pages' pictures drawn till then (g_pages_drawn); 0 for the others */
 } dl_texture;
 
 typedef struct dl_bitmap {             /* DL_BITMAP (src, dst), DL_BITMAP_M (m) */
@@ -3349,6 +3353,15 @@ static void draw_texture(gcanvas *v, int id, const float *dst, int alpha)
 }
 
 /* (long cv, int id, float l, t, r, b, int alpha) */
+/*
+ * A page's picture keeps its number, whatever Chromium drew into it since: how many were drawn is written into the call, or a list
+ * recorded again with a new picture would be the same as the one before, byte by byte (dl_same, diff_pass), and nothing of it drawn. A
+ * WebView has no list of its own and has its box drawn whenever it is invalidated. The view Chromium shows a page's element in full screen
+ * in is one like any other (android.webkit.WebView.meglerDrawElsewhere), and stayed at the first picture drawn in it.
+ */
+static volatile i32 g_pages_drawn;
+void mg_java_gfx_page_drawn(void) { mg_atomic_add(&g_pages_drawn, 1); }
+
 N(G_cvDrawTexture)
 {
     gcanvas *v = cv_of(c->args[0].j);
@@ -3364,6 +3377,7 @@ N(G_cvDrawTexture)
         o->id = c->args[1].i;
         o->alpha = c->args[6].i;
         memcpy(o->dst, dst, sizeof(dst));
+        o->version = o->id >= MG_PAGE_PICTURES ? g_pages_drawn : 0;
         return;
     }
     draw_texture(v, c->args[1].i, dst, c->args[6].i);
