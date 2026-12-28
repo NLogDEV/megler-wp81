@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Test build 0.2.0.11
+
+- Prefer native D3D11 event queries for shared OpenGL frames when ANGLE exposes its device.
+- Compensate for timer oversleep and log GPU synchronization, compositor handoff and UI presentation separately.
+- Add optional [adaptive OpenGL resolution](docs/WP81.md#graphics) for supported games. Existing graphics preferences are preserved.
+
 ### Test build 0.2.0.10
 
 - Implemented character bounds and single-line text drawing paths used by chat views. Rebinding a row now invalidates its recorded content even when the size stays the same.

@@ -20,15 +20,52 @@ static mg_phone_views phone_views;
 static bool phone_adaptive = true, phone_limit_gl;
 void mg_wp81_limit_gl(bool enabled) { phone_limit_gl = enabled; }
 
-/* Only GLSurfaceView has a separate renderer size callback. Keep view
- * placement, Android density, native EGL windows and video unchanged.
- * meglerFrame supplies unsigned 16-bit dimensions. */
-static void phone_render_size(i32 *width, i32 *height)
+static bool phone_adaptive_gl;
+void mg_wp81_adaptive_gl(bool enabled) { phone_adaptive_gl = enabled; }
+
+/* Keep the controller on the renderer thread across pbuffer changes.
+ * Sample work before pacing so a fast frame still shows spare capacity.
+ * Ignore isolated stalls and deliberately low-rate renderers. */
+typedef struct {
+    i32 step;
+    unsigned samples, slow, fast, spare_windows;
+} phone_scale;
+
+static void phone_scale_sample(phone_scale *scale, u64 work, i32 short_side)
+{
+    if (!phone_adaptive_gl || phone_limit_gl || short_side <= 480) return;
+    if (!work || work >= 100000000ull) {
+        scale->samples = scale->slow = scale->fast = scale->spare_windows = 0;
+        return;
+    }
+    /* An occasional long frame should not erase a whole sample window.
+       Keep the common 30 fps limiter out of the overload vote. */
+    scale->slow += work > 18000000ull && (work < 31000000ull || work > 36000000ull);
+    scale->fast += work < 14000000ull;
+    if (++scale->samples < 120) return;
+    /* Three eighth-size reductions at most. Require six seconds of
+       headroom to increase quality so borderline scenes don't oscillate. */
+    if (scale->slow >= 84 && scale->step < 3 && short_side * (8 - scale->step) > 480 * 8)
+        ++scale->step;
+    if (scale->step && scale->fast >= 108) {
+        if (++scale->spare_windows == 3) {
+            --scale->step;
+            scale->spare_windows = 0;
+        }
+    } else scale->spare_windows = 0;
+    scale->samples = scale->slow = scale->fast = 0;
+}
+
+/* Only GLSurfaceView has a separate renderer size callback. Preserve
+ * Android view coordinates, native EGL windows, video and density. */
+static void phone_render_size(i32 *width, i32 *height, i32 step)
 {
     i32 short_side = *width < *height ? *width : *height;
-    if (!phone_limit_gl || short_side <= 480) return;
-    *width = (*width * 480 + short_side / 2) / short_side;
-    *height = (*height * 480 + short_side / 2) / short_side;
+    if (short_side <= 480 || (!phone_limit_gl && !step)) return;
+    i32 target = phone_limit_gl ? 480 : (short_side * (8 - step) + 4) / 8;
+    if (target < 480) target = 480;
+    *width = (i32)(((i64)*width * target + short_side / 2) / short_side);
+    *height = (i32)(((i64)*height * target + short_side / 2) / short_side);
 }
 void mg_wp81_set_adaptive(bool enabled) { phone_adaptive = enabled; }
 void mg_wp81_set_gl_upload(mg_phone_upload upload, mg_phone_views views)
@@ -769,6 +806,7 @@ typedef struct gl_surf {
     bool pbo_disabled;
     int slots, pending;
     u32 fences[3], pbo[3];
+    u64 work_ns, sync_ns, handoff_ns, wake_bias;
     u64 last_return, pace_start, gap_max, sleep_ns, late_ns, map_ns, submit_ns;
     u32 pace_samples, delayed, deferred, reads, stall_reports;
 #else
@@ -2132,10 +2170,20 @@ static void pace(gl_surf *s)
 #ifdef MG_WP81
     /* Win32 Sleep rounds up to a millisecond. Target the nearest tick,
        accounting for the time spent releasing EGL. No busy waiting. */
-    if (wait >= 500000) {
+    s->work_ns = s->last_return ? now - s->last_return : 0;
+    if (wait >= 500000 + s->wake_bias) {
         void *paused = mg_egl_turn_pause();
         u64 released = mg_time_monotonic_ns();
-        if (s->due >= released + 500000) mg_sleep_ns(s->due - released - 499999);
+        if (s->due >= released + 500000 + s->wake_bias) {
+            u64 requested = s->due - released - s->wake_bias;
+            u64 ticks = (requested + 500000) / 1000000;
+            mg_sleep_ns(ticks * 1000000);
+            /* Track Windows timer oversleep separately from rounding.
+               Bound correction to one tick even after a long preemption. */
+            u64 elapsed = mg_time_monotonic_ns() - released;
+            u64 extra = elapsed > ticks * 1000000 ? elapsed - ticks * 1000000 : 0;
+            s->wake_bias = (7 * s->wake_bias + (extra > 1000000 ? 1000000 : extra)) / 8;
+        }
         mg_egl_turn_resume(paused);
     }
     u64 end = mg_time_monotonic_ns();
@@ -2152,10 +2200,11 @@ static void pace(gl_surf *s)
     if (end - s->pace_start >= 5000000000ull) {
         double n = s->pace_samples * 1e6, r = s->reads ? s->reads * 1e6 : 1e6;
         mg_info("java: GL pacing: %u swaps, %u gaps over 25 ms, max %.2f ms, wait %.2f ms, overshoot %.2f ms per swap; "
-                "ES2 submit %.2f ms, map and copy %.2f ms per read, %u deferred",
+                "producer sync %.2f ms, shell handoff %.2f ms, ES2 submit %.2f ms, map and copy %.2f ms per read, %u deferred",
                 s->pace_samples, s->delayed, s->gap_max / 1e6, s->sleep_ns / n, s->late_ns / n,
-                s->submit_ns / r, s->map_ns / r, s->deferred);
+                s->sync_ns / n, s->handoff_ns / n, s->submit_ns / r, s->map_ns / r, s->deferred);
         s->pace_start = end;
+        s->sync_ns = s->handoff_ns = 0;
         s->gap_max = s->sleep_ns = s->late_ns = s->submit_ns = s->map_ns = 0;
         s->pace_samples = s->delayed = s->deferred = s->reads = 0;
     }
@@ -2214,9 +2263,10 @@ static bool ring_make(gl_surf *s)
     s->ring_tried = true;
     bool fenced = E.fences;
 #ifdef MG_WP81
-    if (!fenced && s->share && !s->mutex) {
+    /* E.fences also covers Megler's glFinish-based EGL emulation. */
+    if (s->share && !s->mutex) {
         s->producer = mg_egl_phone_device(E.display);
-        fenced = s->producer != NULL;
+        fenced = s->producer != NULL || E.fences;
     }
 #endif
     if (!fenced || !s->share || s->mutex) {
@@ -2296,6 +2346,7 @@ static bool ring_frame(gl_surf *s, gl_ctx *x, layer *l, bool *shown, u64 *finish
     bool active = true, taken = false;
     void *paused;
 #ifdef MG_WP81
+    u64 sync_start = mg_time_monotonic_ns();
     if (s->producer) {
         if ((prev >= 0 && !s->ring_fence[prev]) ||
             !mg_egl_phone_fence(s->producer, &s->ring_fence[cur], prev < 0 ? NULL : s->ring_fence[prev])) {
@@ -2368,6 +2419,10 @@ static bool ring_frame(gl_surf *s, gl_ctx *x, layer *l, bool *shown, u64 *finish
         E.sync.destroy(E.display, s->ring_fence[prev]);
         s->ring_fence[prev] = NULL;
 #endif
+#ifdef MG_WP81
+        *finished = mg_time_monotonic_ns();
+        s->sync_ns += *finished - sync_start;
+#endif
         mg_lock_acquire(&g_window_lock);
         active = l->active;
         mg_lock_release(&g_window_lock);
@@ -2375,11 +2430,13 @@ static bool ring_frame(gl_surf *s, gl_ctx *x, layer *l, bool *shown, u64 *finish
             paused = mg_egl_turn_pause();
             tell_content(s, l);
 #ifdef MG_WP81
+            u64 handoff = mg_time_monotonic_ns();
             t_ring_frame = s->ring_share[prev];
 #endif
             taken = g_shell->gl_frame(g_shell->user, layer_index(l), s->ring_share[prev], s->width, s->height);
 #ifdef MG_WP81
             t_ring_frame = NULL;
+            s->handoff_ns += mg_time_monotonic_ns() - handoff;
 #endif
             mg_egl_turn_resume(paused);
         }
@@ -3254,6 +3311,9 @@ static MG_HOSTCB void gl_main(void *arg)
 #endif
     /* When a surface that could not be made is asked for again; 0 while there is no such failure. */
     u64 bad_until = 0;
+#ifdef MG_WP81
+    phone_scale scale = {0};
+#endif
     /* The context was let go of for a surface that could not be made beside it: the one made next flushes what it held away. */
     bool lost = false;
     /* The view asked for a frame (meglerFrame said so once) and it has not been drawn yet: its surface could not be made. */
@@ -3315,7 +3375,14 @@ static MG_HOSTCB void gl_main(void *arg)
         sw = (i32)((state >> 32) & 0xFFFF);
         sh = (i32)((state >> 16) & 0xFFFF);
 #ifdef MG_WP81
-        phone_render_size(&sw, &sh);
+        if (s && (state & FRAME_DRAW)) {
+            i32 before = scale.step;
+            phone_scale_sample(&scale, s->work_ns, sw < sh ? sw : sh);
+            s->work_ns = 0;
+            if (before != scale.step)
+                mg_info("java: adaptive GL step %d for %dx%d", scale.step, sw, sh);
+        }
+        phone_render_size(&sw, &sh, scale.step);
 #endif
         /* (A renderer that draws when asked is asked once: the frame is owed until it is drawn, on a surface made later too.) */
         if (state & FRAME_DRAW) owed = true;

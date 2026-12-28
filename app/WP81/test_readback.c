@@ -5,7 +5,7 @@
 #include <assert.h>
 
 static u32 bound, number, frames[4], deleted, deleted_fences;
-static u64 usage, clock_ns;
+static u64 usage, clock_ns, oversleep;
 static bool ready, fail_map;
 u64 mg_mem_limit(void) { return 390ull << 20; }
 u64 mg_mem_usage(void) { return usage; }
@@ -38,7 +38,7 @@ static u8 test_fence(u32 id) { assert(id && id != bound); return ready; }
 bool mg_flag(const char *name) { return false; }
 void *mg_egl_turn_pause(void) { return NULL; }
 void mg_egl_turn_resume(void *turn) {}
-void mg_sleep_ns(u64 ns) { clock_ns += (ns + 999999) / 1000000 * 1000000; }
+void mg_sleep_ns(u64 ns) { clock_ns += (ns + 999999) / 1000000 * 1000000 + oversleep; }
 
 static void test_pacing(void) {
     gl_surf s = {0};
@@ -57,6 +57,15 @@ static void test_pacing(void) {
     clock_ns += 1000000;
     pace(&s);
     assert(clock_ns - late >= 16000000 && clock_ns - late < 18000000);
+    oversleep = 800000;
+    for (int i = 0; i < 60; ++i) {
+        clock_ns += 9000000;
+        pace(&s);
+    }
+    assert(s.wake_bias > 790000 && s.wake_bias <= 801000);
+    assert(clock_ns + 501000 >= s.due && clock_ns <= s.due + 501000);
+    oversleep = 0;
+    puts("Frame phase, missed deadline recovery and timer compensation passed");
 }
 
 static int configs[2], probes, retired;
@@ -137,7 +146,9 @@ static void test_ring(void) {
     E.query_pointer = shared_handle;
     E.make_current = make_shared;
     created = 1;
-    assert(ring_make(&s) && s.ring_n == 3);
+    E.fences = true; /* EGL advertises emulated fences on the phone. */
+    assert(ring_make(&s) && s.ring_n == 3 && s.producer == surfaces);
+    E.fences = false;
     for (int i = 0; i < 8; ++i) {
         assert(ring_frame(&s, &x, C.layers, &shown, &finished));
         assert(shown == (i > 0) && deliveries == i);
@@ -161,20 +172,48 @@ static void test_ring(void) {
     puts("Shared producer rotation, query reuse, timeout, bind rollback and memory fallback passed");
 }
 
+static void test_resolution(void) {
+    phone_scale scale = {0};
+    mg_wp81_limit_gl(false);
+    for (int i = 0; i < 120; ++i) phone_scale_sample(&scale, 19000000, 768);
+    assert(scale.step == 0);
+    mg_wp81_adaptive_gl(true);
+    for (int i = 0; i < 119; ++i) phone_scale_sample(&scale, 19000000, 768);
+    phone_scale_sample(&scale, 350000000, 768);
+    assert(!scale.samples && !scale.step);
+    for (int i = 0; i < 120; ++i) phone_scale_sample(&scale, 33333333, 768);
+    assert(!scale.step);
+    for (int i = 0; i < 480; ++i) phone_scale_sample(&scale, 19000000, 768);
+    assert(scale.step == 3);
+    i32 w = 768, h = 1365;
+    phone_render_size(&w, &h, scale.step);
+    assert(w == 480 && h == 853);
+    for (int i = 0; i < 359; ++i) phone_scale_sample(&scale, 12000000, 768);
+    assert(scale.step == 3);
+    phone_scale_sample(&scale, 12000000, 768);
+    assert(scale.step == 2);
+    w = 1280;
+    h = 768;
+    phone_render_size(&w, &h, scale.step);
+    assert(w == 960 && h == 576);
+    puts("Adaptive resolution, idle reset, quality recovery and aspect ratio passed");
+}
+
 int main(void) {
     i32 w = 768, h = 1280;
-    phone_render_size(&w, &h);
+    phone_render_size(&w, &h, 0);
     assert(w == 768 && h == 1280);
     mg_wp81_limit_gl(true);
-    phone_render_size(&w, &h);
+    phone_render_size(&w, &h, 0);
     assert(w == 480 && h == 800);
     w = 1920;
     h = 1080;
-    phone_render_size(&w, &h);
+    phone_render_size(&w, &h, 0);
     assert(w == 853 && h == 480);
     w = 320;
-    phone_render_size(&w, &h);
+    phone_render_size(&w, &h, 0);
     assert(w == 320 && h == 480);
+    test_resolution();
     test_sharing();
     test_ring();
     test_pacing();

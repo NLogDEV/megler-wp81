@@ -17,11 +17,12 @@ static void settingsTests() {
             saved.segoe = true;
             assert(PhoneSettings::decode(saved.encode()).segoe);
             auto loaded = PhoneSettings::decode(saved.encode());
-            assert(loaded.adaptive && !loaded.nativeResolution && !loaded.limitGL);
-            for (int bits = 0; bits < 8; ++bits) {
+            assert(loaded.adaptive && !loaded.nativeResolution && !loaded.limitGL && !loaded.adaptiveGL);
+            for (int bits = 0; bits < 16; ++bits) {
                 saved.adaptive = bits & 1;
                 saved.nativeResolution = bits & 2;
                 saved.limitGL = bits & 4;
+                saved.adaptiveGL = bits & 8;
                 auto roundTrip = PhoneSettings::decode(saved.encode());
                 assert(roundTrip.encode() == saved.encode());
             }

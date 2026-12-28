@@ -93,11 +93,10 @@
         } else if (page == Page::Graphics) {
             ui.label(L"graphics",15,40,46,ui.ink());
             settingRow(L"Adaptive composition",settings.adaptive ? L"On" : L"Off",112);
-            ui.label(L"Use CPU blending when uploads are slow.",18,195,16,ui.muted(),324,2);
-            settingRow(L"Native resolution",settings.nativeResolution ? L"On" : L"Off",240);
-            ui.label(L"Use phone pixels for Android. This can use more memory.",18,323,16,ui.muted(),324,2);
-            settingRow(L"Limit OpenGL resolution",settings.limitGL ? L"On" : L"Off",368);
-            ui.label(L"Cap the short side of supported game surfaces at 480 px. Android text stays sharp.",18,451,16,ui.muted(),324,3);
+            settingRow(L"Native resolution",settings.nativeResolution ? L"On" : L"Off",200);
+            settingRow(L"Limit OpenGL resolution",settings.limitGL ? L"On" : L"Off",288);
+            settingRow(L"Adaptive OpenGL resolution",settings.adaptiveGL ? L"On" : L"Off",376);
+            ui.label(L"Limit fixes the cap at 480 px. Adaptive adjusts game resolution as load changes.",18,457,15,ui.muted(),324,3);
         } else {
             bool dnsPage = page == Page::Dns;
             bool fontPage = page == Page::Font;
@@ -135,9 +134,14 @@
         } else if (page == Page::Graphics) {
             PhoneSettings next = settings;
             if (y>=142 && y<190) next.adaptive = !next.adaptive;
-            else if (y>=270 && y<318) next.nativeResolution = !next.nativeResolution;
-            else if (y>=398 && y<446) next.limitGL = !next.limitGL;
-            else return;
+            else if (y>=230 && y<278) next.nativeResolution = !next.nativeResolution;
+            else if (y>=318 && y<366) {
+                next.limitGL = !next.limitGL;
+                if (next.limitGL) next.adaptiveGL = false;
+            } else if (y>=406 && y<454) {
+                next.adaptiveGL = !next.adaptiveGL;
+                if (next.adaptiveGL) next.limitGL = false;
+            } else return;
             message = FAILED(saveSettings(next)) ? L"Could not save settings. Try again." : L"";
             ui.dirty = true;
         } else if (y>=117) {

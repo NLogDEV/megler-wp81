@@ -320,6 +320,7 @@ struct Session {
         cfg.density_dpi = s->store.density;
         mg_wp81_set_adaptive(settings.adaptive);
         mg_wp81_limit_gl(settings.limitGL);
+        mg_wp81_adaptive_gl(settings.adaptiveGL);
         cfg.user = s;
         cfg.on_exit = exited;
         cfg.display.user = s;
@@ -765,6 +766,29 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         logLine(MEGLER_LOG_INFO, ui.deviceLock ? "phone: restored shared display" :
                                                "phone: restored separate display", nullptr);
     }
+    // Time UI submissions separately from producer fences and composition.
+    // Include retries, excluding time spent pumping events between attempts.
+    LARGE_INTEGER presentFrequency{};
+    LONGLONG presentTicks = 0;
+    unsigned presentFrames = 0, presentBusy = 0;
+    HRESULT presentGame(bool retry) {
+        if (!presentFrequency.QuadPart) QueryPerformanceFrequency(&presentFrequency);
+        LARGE_INTEGER start, end;
+        QueryPerformanceCounter(&start);
+        HRESULT hr = retry ? ui.submit() : ui.present(session->keyboard.visible);
+        QueryPerformanceCounter(&end);
+        presentTicks += end.QuadPart - start.QuadPart;
+        if (hr == S_FALSE) ++presentBusy;
+        if (hr == S_OK && ++presentFrames == 300) {
+            char line[160];
+            snprintf(line, sizeof(line), "phone: 300 frames, UI present %.2f ms/frame, %u busy retries",
+                     1000.0 * presentTicks / presentFrequency.QuadPart / presentFrames, presentBusy);
+            logLine(MEGLER_LOG_INFO, line, nullptr);
+            presentFrames = presentBusy = 0;
+            presentTicks = 0;
+        }
+        return hr;
+    }
     void paint() {
         if (state == Playing && ui.frames && !modal()) {
             if (session->safeStart) ui.nonblocking = false;
@@ -783,7 +807,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 session->keyboard.draw(ui, session->rotation & 1 ? 360 : ui.height);
                 ui.target->SetTransform(D2D1::Matrix3x2F::Identity());
             }
-            HRESULT hr = ui.present(session->keyboard.visible);
+            HRESULT hr = presentGame(false);
             if (FAILED(hr)) rebuildDisplay(hr);
             return;
         }
@@ -792,7 +816,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         if (state == Ready) drawLibrary();
         else {
             ui.label(L"MEGLER",18,24,15,ui.ink());
-            ui.label(L"0.2.0.10",253,24,14,ui.muted(),90);
+            ui.label(L"0.2.0.11",253,24,14,ui.muted(),90);
             if(modal())drawPrompt();
             else if(active()&&watchdog.seen&&!ui.frames)ui.label(L"Waiting for the app…",18,140,24,ui.ink());
             else if (state == Finished || showingStartup) {
@@ -1040,7 +1064,7 @@ public:
             }
             if (ui.retries) {
                 Sleep(1);
-                HRESULT hr = ui.submit();
+                HRESULT hr = state == Playing ? presentGame(true) : ui.submit();
                 if (FAILED(hr)) rebuildDisplay(hr);
                 continue;
             }
