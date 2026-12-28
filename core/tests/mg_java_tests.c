@@ -2170,7 +2170,7 @@ static bool start(const char *apk, const char *android_root)
     cfg.gfx.gl_frame = gl_frame;
     cfg.gfx.gl_place = gl_place;
 #ifdef MG_WP81
-    mg_wp81_set_gl_upload(getenv("MG_TEST_UPLOAD") ? upload_layer : NULL);
+    mg_wp81_set_gl_upload(getenv("MG_TEST_UPLOAD") ? upload_layer : NULL, NULL);
 #endif
     /* With ANGLE itself (MG_JAVA_ANGLE), pictures kept on the graphics processor, as a phone's shell keeps them. */
     if (AT.on) {

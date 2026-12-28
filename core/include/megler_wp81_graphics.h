@@ -9,7 +9,10 @@ extern "C" {
 /* WP8.1 shell extension. Pixels belong to the core and are bottom row first.
    The consumer must finish copying them before returning. */
 typedef bool (*mg_phone_upload)(int layer, const void *pixels, int w, int h, bool bgra);
-void mg_wp81_set_gl_upload(mg_phone_upload upload);
+/* Snapshot of the retained Android views only, premultiplied BGRA,
+   top row first. Optional on hosts without a readable composition. */
+typedef bool (*mg_phone_views)(void *pixels, int w, int h);
+void mg_wp81_set_gl_upload(mg_phone_upload upload, mg_phone_views views);
 void mg_wp81_redraw(void);
 #ifdef __cplusplus
 }

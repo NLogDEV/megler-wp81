@@ -9659,6 +9659,31 @@ void GfxHost::usePhoneFont(bool enabled) {
     say("Segoe unavailable, keeping the Android font");
 }
 
+// A one-time handoff to CPU composition. Read only the retained Android
+// plane, never the window (which would include the previous game frame).
+bool GfxHost::phoneViews(void* pixels, int w, int h) {
+    bool copied = false;
+    guarded("phone GL overlay", [&] {
+        Composition& c = composition();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        if (!pixels || !c.haveViews || !c.views || !c.dev || !gpuCurrent(c.dev) ||
+            c.width != w || c.height != h || !c.videos.empty() ||
+            c.views->GetPixelFormat().format != DXGI_FORMAT_B8G8R8A8_UNORM) return;
+        auto stage = gpuBitmap(c.dev, w, h, readableOptions);
+        if (!stage || FAILED(stage->CopyFromBitmap(nullptr, c.views.get(), nullptr))) return;
+        D2D1_MAPPED_RECT map = {};
+        if (FAILED(stage->Map(D2D1_MAP_OPTIONS_READ, &map))) return;
+        const size_t stride = size_t(w) * 4;
+        if (map.bits && map.pitch >= stride) {
+            for (int y = 0; y < h; ++y)
+                memcpy(static_cast<uint8_t*>(pixels) + y * stride, map.bits + size_t(y) * map.pitch, stride);
+            copied = true;
+        }
+        stage->Unmap();
+    });
+    return copied;
+}
+
 // Non-sharing ANGLE devices provide a completed readback in GL row
 // order. Reuse the texture and the shared-handle compositor, including
 // its view damage, rotation, clipping and layer order.

@@ -2582,9 +2582,8 @@ static bool present_canvas(void *user, void *canvas, int width, int height)
     u64 started;
     bool shown;
     (void)user;
-    if (!J.config->gfx.present || mg_java_gl_composing()) return false;
+    if (!J.config->gfx.present || !mg_java_gl_views_shown()) return false;
     started = mg_time_monotonic_ns();
-    mg_java_gl_views_shown();
     if (t_part[2] > t_part[0] && t_part[3] > t_part[1])
         shown = J.config->gfx.present(J.config->gfx.user, canvas, t_part[0], t_part[1], t_part[2] - t_part[0], t_part[3] - t_part[1]);
     else

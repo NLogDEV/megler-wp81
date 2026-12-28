@@ -121,7 +121,8 @@ static sb_context *volatile g_renderer;   /* the context made current last, on a
 static u64 g_dwell_ns;
 static bool g_complete, g_complete3;  /* the complete mode, and its OpenGL ES 3.0 (mg_gl_standin_set_complete3) */
 static bool complete_integer(u32 name, i32 *v);
-static bool es2_pack, fail_pack_map;
+static bool es2_pack, fail_pack_map, no_sharing;
+void mg_gl_standin_no_sharing(void) { no_sharing = true; }
 static volatile i32 pack_maps;
 
 void mg_gl_standin_es2_pack(bool fail_map)
@@ -224,7 +225,7 @@ static MG_GLAPI const char *e_QueryString(void *d, int name)
                "EGL_ANGLE_platform_angle_d3d EGL_ANGLE_platform_angle_d3d11on12 EGL_ANGLE_device_creation EGL_ANGLE_device_creation_d3d11 "
                "EGL_ANGLE_platform_angle_null EGL_KHR_client_get_all_proc_addresses EGL_KHR_debug";
 #if MG_MOBILE_GRAPHICS
-    if (name == 0x3055 && getenv("MG_TEST_UPLOAD"))
+    if (name == 0x3055 && (no_sharing || getenv("MG_TEST_UPLOAD")))
         return "EGL_KHR_no_config_context EGL_KHR_surfaceless_context EGL_KHR_create_context EGL_ANGLE_query_surface_pointer "
                "EGL_KHR_image_base EGL_KHR_gl_texture_2D_image EGL_ANDROID_blob_cache";
     return name == 0x3055 ? "EGL_KHR_no_config_context EGL_KHR_surfaceless_context EGL_KHR_create_context EGL_ANGLE_query_surface_pointer "
@@ -1843,7 +1844,7 @@ void mg_gl_standin_refuse_surfaces(int count, int width, int height)
 
 void mg_gl_standin_reset(bool bgra, bool es1)
 {
-    es2_pack = false;
+    es2_pack = no_sharing = false;
     mg_lock_acquire(&g_lock);
     memset(&S.stats, 0, sizeof(S.stats));
     S.bgra = bgra;

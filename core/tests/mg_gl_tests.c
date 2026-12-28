@@ -16,6 +16,9 @@
 
 #include "../src/drivers/mg_java.h"
 #include "../src/drivers/mg_java_gl.h"
+#ifdef MG_WP81
+#include "megler_wp81_graphics.h"
+#endif
 #include "../src/dvm/mg_dvm.h"
 #include "../src/dvm/mg_dvm_internal.h"
 #include "../src/bionic/mg_bionic.h"
@@ -3264,6 +3267,80 @@ static void test_shared_surface(void)
     thrown();
 }
 
+#ifdef MG_WP81
+static int uploaded, snapshots;
+static bool readable_overlay;
+
+static bool slow_upload(int index, const void *pixels, int w, int h, bool bgra)
+{
+    (void)bgra;
+    if (index || !pixels || w != 48 || h != 85) return false;
+    ++uploaded;
+    mg_sleep_ns(6000000);
+    return true;
+}
+
+static bool snapshot_overlay(void *pixels, int w, int h)
+{
+    ++snapshots;
+    if (!readable_overlay || w != 48 || h != 80) return false;
+    memset(pixels, 0, 4 * w * h);
+    memset(pixels, 255, 4 * w);    /* covered row */
+    ((u32 *)pixels)[w] = 0xff0000ff; /* opaque blue in a mixed row */
+    return true;
+}
+
+static void test_adaptive_upload(bool readable)
+{
+    megler_gfx_host host = {0};
+    const megler_gfx_host *was = mg_java_gl_shell();
+    mg_jobj *view = mg_dvm_new("java/lang/Object", "()V", NULL);
+    i64 x, surf;
+    say("OpenGL ES 2: sustained upload cost, retained overlay %s", readable ? "readable" : "unavailable");
+    uploaded = snapshots = 0;
+    readable_overlay = readable;
+    host.gl_frame = dv_gl_frame;
+    host.gl_place = dv_gl_place;
+    host.present = dv_present;
+    mg_gl_standin_reset(true, false);
+    mg_gl_standin_no_sharing();
+    mg_java_gl_reset();
+    mg_java_gl_set_shell(&host);
+    mg_wp81_set_gl_upload(slow_upload, snapshot_overlay);
+    mg_java_gl_start(48, 80, shown);
+    x = EGL("createContext", "(IJ)J", 2, I(2), J(0)).j;
+    surf = EGL("createWindowSurface", "(Ljava/lang/Object;II)J", 3, L(view), I(48), I(85)).j;
+    CHECK(EGL("makeCurrent", "(JJ)Z", 2, J(surf), J(x)).z);
+    EGL("place", "(Ljava/lang/Object;IIIII)V", 6, L(view), I(0), I(-2), I(48), I(85), I(0));
+    CHECK(mg_java_gl_views_shown());
+    for (int i = 0; i < 63; ++i) {
+        GL20("glClearColor", "(FFFF)V", 4, F(0), F(1), F(0), F(1));
+        GL20("glClear", "(I)V", 1, I(0x4000));
+        CHECK(EGL("swap", "(JJIIII)Z", 6, J(surf), J(x), I(0), I(-2), I(48), I(85)).z);
+        if (i == 59) CHECK(!mg_java_gl_composing());
+    }
+    CHECK(snapshots == 1 && uploaded == (readable ? 60 : 63));
+    CHECK(mg_java_gl_composing() == readable);
+    if (readable && W.pixels) {
+        CHECK_HEX(window_pixel(47, 0), 0xffffff);
+        CHECK_HEX(window_pixel(0, 1), 0x0000ff);
+        CHECK_HEX(window_pixel(1, 1), 0x00ff00);
+        CHECK_HEX(window_pixel(47, 79), 0x00ff00);
+    }
+    CHECK(!readable || W.pictures == 3);
+    EGL("makeCurrent", "(JJ)Z", 2, J(0), J(0));
+    EGL("destroySurface", "(J)V", 1, J(surf));
+    EGL("destroyContext", "(J)V", 1, J(x));
+    mg_wp81_set_gl_upload(NULL, NULL);
+    mg_java_gl_set_shell(was);
+    mg_gl_standin_reset(true, false);
+    mg_java_gl_reset();
+    free(W.pixels);
+    memset(&W, 0, sizeof(W));
+    thrown();
+}
+#endif
+
 static void test_dava_window(void)
 {
     say("OpenGL ES on a SurfaceView's window from native code: a render thread that makes its surface current once and swaps on and on (DAVA's, World of Tanks Blitz)");
@@ -4108,6 +4185,10 @@ int mg_gl_natives_tests_run(mg_test_sink sink, void *user, int *checks)
     test_two_threads();
     test_dava_window();
     test_shared_surface();
+#ifdef MG_WP81
+    test_adaptive_upload(true);
+    test_adaptive_upload(false);
+#endif
     test_cost();
     mg_java_gl_start(0, 0, NULL);
     mg_egl_set_provider(NULL);

@@ -84,8 +84,15 @@ static bool uploadLayer(int index, const void* pixels, int w, int h, bool bgra) 
     return taken;
 }
 
+static bool snapshotViews(void* pixels, int w, int h) {
+    AcquireSRWLockExclusive(&lock);
+    bool copied = picture && !refresh && GfxHost::shared().phoneViews(pixels, w, h);
+    ReleaseSRWLockExclusive(&lock);
+    return copied;
+}
+
 void Output::connect(megler_gfx_host& gfx, unsigned (*trim)(unsigned)) {
-    mg_wp81_set_gl_upload(gfx.present && gfx.gl_place && gfx.gl_frame ? uploadLayer : nullptr);
+    mg_wp81_set_gl_upload(gfx.present && gfx.gl_place && gfx.gl_frame ? uploadLayer : nullptr, snapshotViews);
     if (!gfx.present) {
         gfx.gl_frame = nullptr;
         return;

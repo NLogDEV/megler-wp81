@@ -42,7 +42,7 @@ const megler_gfx_host *mg_java_gl_shell(void);
  * The views' picture is about to be shown by the shell from its own (megler_gfx_host.present; the app's main thread): where the
  * shell composes the window, the places the views said for their surfaces are told it first.
  */
-void mg_java_gl_views_shown(void);
+bool mg_java_gl_views_shown(void);
 /* megler.EGLNative, megler.Native's startGL and requestRender, and the GLES natives written by hand. */
 const mg_jhle *mg_java_gl_natives(void);
 

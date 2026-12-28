@@ -16,7 +16,12 @@
 #ifdef MG_WP81
 #include "../../include/megler_wp81_graphics.h"
 static mg_phone_upload phone_upload;
-void mg_wp81_set_gl_upload(mg_phone_upload upload) { phone_upload = upload; }
+static mg_phone_views phone_views;
+void mg_wp81_set_gl_upload(mg_phone_upload upload, mg_phone_views views)
+{
+    phone_upload = upload;
+    phone_views = views;
+}
 #endif
 #include "mg_java_gfx.h"
 
@@ -831,6 +836,13 @@ static struct {
     i32 width, height;
     bool used;                         /* a window surface has been made: the views' picture is kept from then on */
     int shell;                         /* 1: shared texture, 2: uploaded layer, -1: CPU composition */
+#ifdef MG_WP81
+    struct {
+        u64 total_ns, slow_ns;
+        int frames, cooldown;
+        bool forced;
+    } upload;
+#endif
     u8 *views, *out;                   /* the views' last picture and the window as composed: width x height, rows top first */
     bool have_views, shown_whole;
     bool views_empty;                  /* the views' picture is stop_shell's empty one: their next picture is taken whole */
@@ -902,6 +914,7 @@ static void use_window(void)
         /* Keep the views on the GPU even when ANGLE cannot export a
            texture. Only the completed GL layer crosses the CPU. */
         C.shell = 2;
+        C.upload.forced = mg_flag("gl-compose-upload");
         mg_info("java: the app draws with EGL on a view: from now on its window is composed by the shell (uploaded GL layers)");
         return;
     }
@@ -918,7 +931,7 @@ static int layer_index(const struct layer *l);
 static void tell_place(struct layer *l, bool shown);
 
 /* With the lock held: the shell could not take a frame; the window is composed here from now on, from the next picture of the views on. */
-static void stop_shell(void)
+static void stop_shell(bool retained_views)
 {
     int i;
     if (C.shell <= 0) return;
@@ -931,11 +944,11 @@ static void stop_shell(void)
      * Their first picture after is taken whole, whatever part of it they say changed (views_empty).
      */
     C.have_views = true;
-    C.views_empty = true;
+    C.views_empty = !retained_views;
     C.shown_whole = false;
     for (i = 0; i < MAX_LAYERS; i++)
         if (C.layers[i].view) g_shell->gl_place(g_shell->user, i, 0, 0, 0, 0, 0);
-    mg_warn("java: the shell did not take an OpenGL ES frame: from now on the window is composed here, the frames read back");
+    if (!retained_views) mg_warn("java: the shell did not take an OpenGL ES frame: from now on the window is composed here, the frames read back");
 }
 
 static layer *layer_of(mg_jobj *view, bool make)
@@ -1374,6 +1387,9 @@ void mg_java_gl_start(int width, int height, mg_java_show_fn show)
     C.views = C.out = NULL;
     C.used = C.have_views = C.shown_whole = C.views_empty = false;
     C.shell = 0;
+#ifdef MG_WP81
+    memset(&C.upload, 0, sizeof(C.upload));
+#endif
     memset(&C.stats, 0, sizeof(C.stats));
     C.window = C.stats;
     C.first_swap = C.window_started = C.window_longest = 0;
@@ -1406,7 +1422,7 @@ bool mg_java_gl_composing(void)
     return here;
 }
 
-void mg_java_gl_views_shown(void)
+bool mg_java_gl_views_shown(void)
 {
     i32 x0 = 0, y0 = 0, x1 = 0, y1 = 0;
     int i;
@@ -1417,7 +1433,15 @@ void mg_java_gl_views_shown(void)
             if (C.layers[i].view && C.layers[i].pending) take_place(&C.layers[i], &x0, &y0, &x1, &y1);
         C.have_views = true;
     }
+    /* Decide under the same lock that selects the compositor. A new
+       Android drawing also starts a fresh upload timing window. */
+#ifdef MG_WP81
+    C.upload.frames = 0;
+    C.upload.total_ns = C.upload.slow_ns = 0;
+#endif
+    bool use_shell = !C.used || C.shell >= 0;
     mg_lock_release(&g_window_lock);
+    return use_shell;
 }
 
 /*
@@ -1455,7 +1479,7 @@ bool mg_java_gl_views(const void *pixels, int width, int height, int stride, con
     }
     if (width != C.width || height != C.height) window_resized(width, height);
     /* The views come here while the shell composes the window only when it could not show them: it is composed here from now on. */
-    if (C.shell > 0) stop_shell();
+    if (C.shell > 0) stop_shell(false);
     if (C.have_views && !C.views_empty && part && part[2] > part[0] && part[3] > part[1]) {
         x0 = max_i(part[0], 0);
         y0 = max_i(part[1], 0);
@@ -2281,6 +2305,62 @@ static bool shell_frame(gl_surf *s, layer *l, bool *shown, u64 *finished)
     return taken;
 }
 
+#ifdef MG_WP81
+/* Non-sharing ANGLE has already read the frame back. On a slow bus it
+ * can cost more to upload it again than to blend the views locally.
+ * Require two slow windows on a stable surface, clipping outliers so a
+ * GC pause cannot decide the result. Shared textures never enter here. */
+static void time_upload(u64 elapsed)
+{
+    if (C.upload.cooldown) {
+        --C.upload.cooldown;
+        return;
+    }
+    C.upload.total_ns += elapsed > 10000000 ? 10000000 : elapsed;
+    ++C.upload.frames;
+}
+
+static bool try_local_composition(gl_surf *s, gl_ctx *x, layer *l)
+{
+    const size_t size = (size_t)C.width * C.height * 4;
+    const u64 limit = mg_mem_limit();
+    if (!size || size > (4u << 20) || (limit && mg_mem_usage() + (48ull << 20) >= limit)) return false;
+    for (int i = 0; i < MAX_LAYERS; ++i)
+        if (&C.layers[i] != l && C.layers[i].active) return false;
+
+    /* The app may never draw its overlay again. Keep the GPU path unless
+       the exact view plane is available and a trial blend is cheaper. */
+    C.views = (u8 *)malloc(size);
+    C.out = (u8 *)malloc(size);
+    if (C.views && C.out && phone_views(C.views, C.width, C.height)) {
+        memcpy(C.out, C.views, size);
+        classify(l, 0, C.height);
+        layer trial = *l;
+        trial.rows_valid = true;
+        trial.frame = s->pixels;
+        trial.fw = s->width;
+        trial.fh = s->height;
+        trial.bgra = x->bgra == 1;
+        const u64 start = mg_time_monotonic_ns();
+        compose(&trial, 0, 0, C.width, C.height);
+        const u64 blend = mg_time_monotonic_ns() - start;
+        const u64 upload = (C.upload.slow_ns + C.upload.total_ns) / 60;
+        /* Allow for the final copy from the CPU to the display. */
+        if (blend + 1500000 < upload) {
+            l->rows_valid = true;
+            stop_shell(true);
+            mg_info("java: adaptive GL composition: upload %.2f ms, trial blend %.2f ms, using CPU with retained views",
+                    (double)upload / 1e6, (double)blend / 1e6);
+            return true;
+        }
+    }
+    free(C.views);
+    free(C.out);
+    C.views = C.out = NULL;
+    return false;
+}
+#endif
+
 static void show_readback(gl_surf *s, gl_ctx *x, layer *l, u64 t0, u64 t1)
 {
     u64 t2 = 0, t3;
@@ -2291,14 +2371,28 @@ static void show_readback(gl_surf *s, gl_ctx *x, layer *l, u64 t0, u64 t1)
     mg_lock_acquire(&g_window_lock);
 #ifdef MG_WP81
     if (l->active && C.shell == 2) {
+        bool eligible = phone_views && !C.upload.forced && C.have_views && l->placed && !l->pending &&
+                        !l->flags && l->w > 0 && l->h > 0 && l->rows && !C.views;
+        if (eligible && C.upload.slow_ns && C.upload.frames == 30 && C.upload.total_ns >= 30ull * 4500000) {
+            if (try_local_composition(s, x, l)) goto local;
+            C.upload.cooldown = 600;
+        }
+        if (C.upload.frames == 30) {
+            C.upload.slow_ns = C.upload.total_ns >= 30ull * 4500000 ? C.upload.total_ns : 0;
+            C.upload.total_ns = 0;
+            C.upload.frames = 0;
+        }
+        const u64 start = mg_time_monotonic_ns();
         if (phone_upload(layer_index(l), s->pixels, s->width, s->height, x->bgra == 1)) {
             shown = C.have_views && l->placed && l->w > 0 && l->h > 0;
             t2 = mg_time_monotonic_ns();
+            if (eligible) time_upload(t2 - start);
             goto recorded;
         }
         /* Keep the current pixels for the CPU fallback on this very swap. */
-        stop_shell();
+        stop_shell(false);
     }
+local:
 #endif
     if (l->active) {
         /* The frame just read is the layer's now; the layer's last one is where the next is read to. */
@@ -2408,7 +2502,7 @@ static bool swap(gl_surf *s, gl_ctx *x)
         }
 #if MG_MOBILE_GRAPHICS
         mg_lock_acquire(&g_window_lock);
-        stop_shell();
+        stop_shell(false);
         mg_lock_release(&g_window_lock);
     }
     switch (read_back(s, x, READ_SWAP)) {
@@ -2422,7 +2516,7 @@ static bool swap(gl_surf *s, gl_ctx *x)
             return false;
         }
         mg_lock_acquire(&g_window_lock);
-        stop_shell();
+        stop_shell(false);
         mg_lock_release(&g_window_lock);
     }
     if (!read_back(s, x, true, false)) return false;
