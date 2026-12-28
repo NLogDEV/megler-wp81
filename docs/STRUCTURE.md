@@ -21,8 +21,8 @@ Start in [App.cpp](../app/WP81/App.cpp) for the phone UI or [megler.h](../core/i
 ## Follow a frame
 
 - **Canvas and text** pass through [mg_java_gfx.c](../core/src/drivers/mg_java_gfx.c) to [GfxHost.cpp](../app/Megler/player/GfxHost.cpp) for Direct2D and DirectWrite. Recorded glyphs share small immutable bitmap pages.
-- **OpenGL ES** uses [mg_java_gl.c](../core/src/drivers/mg_java_gl.c) and [mg_egl.c](../core/src/ndk/mg_egl.c). TextureView and SurfaceView can share ANGLE textures. For SurfaceView, the shell combines the last GL frame and Android views on the GPU. Without sharing, [the phone upload callback](../core/include/megler_wp81_graphics.h) copies the completed layer into a reusable GPU bitmap. Managed ES2 can alternate two pixel pack buffers. CPU composition remains available if the shell refuses a frame.
-- **Video** uses [MediaHost.cpp](../app/Megler/player/MediaHost.cpp) for MediaPlayer files and [CodecHost.cpp](../app/Megler/player/CodecHost.cpp) for MediaCodec packets. [PhoneAvc.h](../app/WP81/PhoneAvc.h) provides the software H.264 fallback. [PhoneAvcRecovery.h](../app/WP81/PhoneAvcRecovery.h) bounds the compressed data retained for recovery if GPU conversion fails.
+- **OpenGL ES** uses [mg_java_gl.c](../core/src/drivers/mg_java_gl.c) and [mg_egl.c](../core/src/ndk/mg_egl.c). TextureView and SurfaceView can share ANGLE textures. For SurfaceView, the shell combines the last GL frame and Android views on the GPU. Without sharing, [the phone upload callback](../core/include/megler_wp81_graphics.h) copies the completed layer into a reusable GPU bitmap. Managed ES2 can alternate two pixel pack buffers. The core can switch to CPU blending after timing uploads and saving the Android view layer.
+- **Video** uses [MediaHost.cpp](../app/Megler/player/MediaHost.cpp) for MediaPlayer files and [CodecHost.cpp](../app/Megler/player/CodecHost.cpp) for MediaCodec packets. [PhoneVideoBudget.h](../app/WP81/PhoneVideoBudget.h) sets the converted texture limit. [PhoneAvc.h](../app/WP81/PhoneAvc.h) provides the software H.264 fallback. [PhoneAvcRecovery.h](../app/WP81/PhoneAvcRecovery.h) bounds the compressed data retained for recovery if GPU conversion fails.
 - **Display** ends in [Output.cpp](../app/WP81/Output.cpp). Only the view thread presents the swap chain. [PhoneDisplay.h](../app/WP81/PhoneDisplay.h) handles rotation and repairs partial CPU frames. Never assume a newly flipped buffer holds the previous screen.
 
 ## What ships
@@ -31,12 +31,17 @@ Start in [App.cpp](../app/WP81/App.cpp) for the phone UI or [megler.h](../core/i
 
 The fork reuses three hosts from [app/Megler/player](../app/Megler/player). The other platform shells, [ANGLE patches](../angle) and [Mesa drivers](../drivers) are upstream resources. Generated ARM objects and the unsigned APPX go in `build/wp81/`.
 
-## Upstream compatibility
+## Upstream changes
 
-The 0.2.0.4 test build includes selected changes through [Megler 0.1.0.1014](https://github.com/Computershik73/megler-w10m/commit/30dbf05f85b297490da3b594f516e9edd92b004c). Keep the runtime pin in mind when porting more.
+Test build 0.2.0.6 includes selected changes through [Megler 0.1.0.1029](https://github.com/Computershik73/megler-w10m/commit/d077468a). The packaged Android runtime stays at 0.1.0.957. Newer ART, process and video recording features require host APIs or framework changes outside this port.
 
 | Change | WP8.1 status |
 | --- | --- |
+| [Path growth](https://github.com/Computershik73/megler-w10m/commit/7a71418e) and [paint](https://github.com/Computershik73/megler-w10m/commit/bd8a5f73) | Allocate space for the entire appended path. Honor zero-width fills and zero-size text. |
+| [WebView](https://github.com/Computershik73/megler-w10m/commit/d4d5abb2) | Refresh fullscreen content when Chromium redraws into the same texture. |
+| [Signature index](https://github.com/Computershik73/megler-w10m/commit/07340cb4) | Load precomputed hashes at startup, falling back to the text list. |
+| [File copies](https://github.com/Computershik73/megler-w10m/commit/ce9c3635) and [discarded pages](https://github.com/Computershik73/megler-w10m/commit/b75628ae) | Limit file updates to file-backed copies. Skip mapping scans for reads into unaffected memory. |
+| [Wide formats](https://github.com/Computershik73/megler-w10m/commit/ae9bc174) | Reject invalid wide format strings in the existing formatter. |
 | [Thread exit](https://github.com/Computershik73/megler-w10m/commit/46648d30) | Release Android thread state and remove ended Java threads from collector scans. |
 | [DNS server list](https://github.com/Computershik73/megler-w10m/commit/2be71c19) | Cache the Windows server list for one second. The Android framework stays pinned. |
 | [TextureView](https://github.com/Computershik73/megler-w10m/commit/31458352) | The phone EGL overlay shares GPU frames when possible and keeps a CPU fallback. |

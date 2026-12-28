@@ -42,12 +42,14 @@ Run these checks from the repository root after building. The ARM tests use the 
 g++ -std=c++17 -Icore/include app/WP81/test_dns.cpp -o build/wp81/test_dns
 build/wp81/test_dns
 python -m pip install unicorn pefile
-for test in runtime dns_runtime 420o; do
+for test in runtime dns_runtime 420o video_pool; do
   python "app/WP81/test_$test.py" build/wp81/Megler_WP81_ARM.appx build/wp81/Megler.map || exit 1
 done
 ```
 
 ## Framework overlays
+
+The packager generates `megler-stubs.hash` from the pinned framework’s signature list with [list-stubs.py](../tools/list-stubs.py). It also checks the original DEX before applying the scrolling, text size and keyboard fixes.
 
 The framework overlays ship prebuilt. If you edit [build_overlays.py](../app/WP81/build_overlays.py), regenerate them with Java, smali and baksmali 2.5.2 and their dependencies. Update the corresponding hashes in `verify.py` and rebuild the package.
 

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Test build 0.2.0.6
+
+- Facebook Lite and other Fresco apps can reserve large bitmap placeholders without allocating pixels. Near the phone’s memory limit, Megler starts GC sooner and releases more cached images.
+- H.264 playback can reuse the last output texture during a burst and keep hardware decoding active.
+- OpenGL games can switch from slow texture uploads to CPU blending while preserving Android overlays. [Compare rendering modes](docs/WP81.md#compare-rendering-modes).
+- [Upstream fixes](docs/STRUCTURE.md#upstream-changes) cover long vector paths, fullscreen WebView redraws, zero-size text, startup and file I/O.
+
 ### Test build 0.2.0.5
 
 - Deploy one APPX. Opening a different Start tile gives [manual switching instructions](docs/WP81.md#switch-or-close) and keeps the current session open.
