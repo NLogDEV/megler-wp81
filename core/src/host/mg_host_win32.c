@@ -8296,6 +8296,50 @@ bool mg_host_probe_breakpoints(char *out, size_t size)
 
 /* ------------------------------------------------------------------- misc */
 
+#ifdef MG_WP81
+/* The Phone ANGLE build has no EGL_KHR_fence_sync. Native D3D11
+ * event queries order the same immediate context without glFinish.
+ * Reuse one per texture while the ring lives. */
+bool mg_phone_fence_submit(void *device, void **event)
+{
+    ID3D11Device *d = (ID3D11Device *)device;
+    ID3D11DeviceContext *ctx;
+    if (!d) return false;
+    if (!*event) {
+        D3D11_QUERY_DESC desc = { D3D11_QUERY_EVENT, 0 };
+        ID3D11Query *query = NULL;
+        if (FAILED(ID3D11Device_CreateQuery(d, &desc, &query))) return false;
+        *event = query;
+    }
+    ID3D11Device_GetImmediateContext(d, &ctx);
+    ID3D11DeviceContext_End(ctx, (ID3D11Asynchronous *)*event);
+    ID3D11DeviceContext_Flush(ctx);
+    ID3D11DeviceContext_Release(ctx);
+    return true;
+}
+
+bool mg_phone_fence_ready(void *device, void *event)
+{
+    ID3D11DeviceContext *ctx;
+    HRESULT hr;
+    if (!device || !event) return false;
+    ID3D11Device_GetImmediateContext((ID3D11Device *)device, &ctx);
+    const u64 start = mg_time_monotonic_ns();
+    do {
+        hr = ID3D11DeviceContext_GetData(ctx, (ID3D11Asynchronous *)event, NULL, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hr != S_FALSE) break;
+        SwitchToThread();
+    } while (mg_time_monotonic_ns() - start < 100000000ull);
+    ID3D11DeviceContext_Release(ctx);
+    return hr == S_OK;
+}
+
+void mg_phone_fence_free(void *event)
+{
+    if (event) ID3D11Query_Release((ID3D11Query *)event);
+}
+#endif
+
 int mg_host_d3d11_feature_level(void *device)
 {
     return device ? (int)ID3D11Device_GetFeatureLevel((ID3D11Device *)device) : 0;

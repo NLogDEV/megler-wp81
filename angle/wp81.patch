@@ -1,0 +1,28 @@
+--- a/src/libANGLE/renderer/d3d/d3d11/Renderer11.cpp
++++ b/src/libANGLE/renderer/d3d/d3d11/Renderer11.cpp
+@@ -2512,2 +2512,2 @@
+-    // Also disable share handles on Feature Level 9_3, since it doesn't support share handles on RGBA8 textures/swapchains.
+-    if (mRenderer11DeviceCaps.featureLevel <= D3D_FEATURE_LEVEL_9_3)
++    // Feature level 9_3 shares BGRA8. Restrict the actual allocation in SwapChain11.
++    if (mRenderer11DeviceCaps.featureLevel < D3D_FEATURE_LEVEL_9_3)
+--- a/src/libANGLE/renderer/d3d/d3d11/SwapChain11.cpp
++++ b/src/libANGLE/renderer/d3d/d3d11/SwapChain11.cpp
+@@ -167 +167,3 @@
+-            const bool useSharedResource = !mNativeWindow.getNativeWindow() && mRenderer->getShareHandleSupport();
++            bool useSharedResource = !mNativeWindow.getNativeWindow() && mRenderer->getShareHandleSupport() &&
++                (mRenderer->getRenderer11DeviceCaps().featureLevel > D3D_FEATURE_LEVEL_9_3 ||
++                 backbufferFormatInfo.texFormat == DXGI_FORMAT_B8G8R8A8_UNORM);
+@@ -182,0 +185,8 @@
++
++            // Keep the normal pbuffer path on devices that refuse shared allocations.
++            if (FAILED(result) && useSharedResource && !d3d11::isDeviceLostError(result))
++            {
++                useSharedResource = false;
++                offscreenTextureDesc.MiscFlags = 0;
++                result = device->CreateTexture2D(&offscreenTextureDesc, NULL, &mOffscreenTexture);
++            }
+--- a/src/libANGLE/renderer/d3d/BufferD3D.cpp
++++ b/src/libANGLE/renderer/d3d/BufferD3D.cpp
+@@ -13 +13 @@
+-#include "libANGLE/vertexattribute.h"
++#include "libANGLE/VertexAttribute.h"

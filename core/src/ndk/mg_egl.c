@@ -8458,6 +8458,22 @@ static u32 g_removed_set;   /* tests: a device removed for this reason (mg_egl_s
 
 void mg_egl_set_device_removed(u32 reason) { g_removed_set = reason; }
 
+#ifdef MG_WP81
+void *mg_egl_phone_device(void *display)
+{
+    return display == g_display ? g_d3d_device : NULL;
+}
+
+bool mg_egl_phone_fence(void *producer, void **current, void *previous)
+{
+    bool ok;
+    turn_begin();
+    ok = producer == g_d3d_device && mg_phone_fence_submit(producer, current) &&
+         (!previous || mg_phone_fence_ready(producer, previous));
+    turn_end();
+    return ok;
+}
+#endif
 u32 mg_egl_device_removed(void) { return g_removed_set ? g_removed_set : mg_host_d3d11_removed_reason(g_d3d_device); }
 
 /*

@@ -12,7 +12,6 @@ from zlib import adler32
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / 'build/wp81'
 APP = ROOT / 'app/WP81'
-ANGLE = 'https://api.nuget.org/v3-flatcontainer/angle.windowsstore/2.1.1/angle.windowsstore.2.1.1.nupkg'
 RUNTIME = ('https://github.com/Computershik73/megler-w10m/releases/download/'
            'v0.1.0.957/Megler_0.1.0.957_ARM.appx')
 BLOCK = 65536
@@ -110,10 +109,9 @@ def parts():
     yield 'Licenses/OpenH264.txt', (ROOT / 'build/openh264/LICENSE').read_bytes()
     for file in ['COPYING', 'PATENTS']:
         yield 'Licenses/WebP-' + file + '.txt', (ROOT / 'build/webp' / file).read_bytes()
-    with fetch(ANGLE, '4314b4dd265cdd38553d8c2344fdd8eafc196c6120a66bc8101bf0b5b17978f5') as angle:
-        for dll in ['libGLESv2.dll', 'libEGL.dll']:
-            yield dll, angle.read('bin/Phone/ARM/' + dll)
-        yield 'Licenses/ANGLE.txt', angle.read('LICENSE')
+    for dll in ('libGLESv2.dll', 'libEGL.dll'):
+        yield dll, (OUT / 'angle' / dll).read_bytes()
+    yield 'Licenses/ANGLE.txt', (OUT / 'angle/source/LICENSE').read_bytes()
     # Only Android data and guest libraries. Do not reuse the Windows 10 host,
     # ART boot image, packages from the Play Store, or system DLLs from a ROM.
     with fetch(RUNTIME, '47355e05f2e57c661bfb3d198004251f1162610f4f4861bd885863cd938292ec') as src:

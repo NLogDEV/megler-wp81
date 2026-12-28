@@ -28,6 +28,9 @@
 
 #include "../bionic/mg_bionic.h"
 #include "../mg_core.h"
+#ifdef MG_WP81
+#include "mg_wp81_start.h"
+#endif
 
 const char *megler_data_dir(void);
 
@@ -963,6 +966,7 @@ static MG_HOSTCB void thread_main(void *arg)
 
 N(Thread_currentThread) { c->ret.l = current_thread(); }
 
+
 N(Thread_nativeCreate)
 {
     mg_jobj *peer = c->args[0].l;
@@ -994,6 +998,16 @@ N(Thread_nativeCreate)
      */
     {
         size_t least = MG_GUEST_LP64 ? (size_t)1 << 20 : (size_t)160 << 10;
+#ifdef MG_WP81
+        mg_jvalue name;
+        const char *worker = NULL;
+        if (mg_dvm_get_field(peer, "name", &name) && name.l && name.l->kind == MG_J_STRING &&
+            name.l->u.str.len16 >= 10 && name.l->u.str.u16 && name.l->u.str.u16[0] == 'w')
+            worker = mg_dvm_string_utf8(name.l);
+        least = wp_java_stack(least, worker);
+        if (least > (160u << 10))
+            mg_info("dvm: WebAssembly guest worker gets at least %u KB of native stack", (unsigned)(least >> 10));
+#endif
         th = mg_thread_start(thread_main, s, (stack > (i64)least ? (size_t)stack : least) + MG_STACK_FAULT_ROOM, "java");
     }
     /* (An app's thread for the watch of starved threads from its start, not only once it runs: mg_thread_set_app.) */

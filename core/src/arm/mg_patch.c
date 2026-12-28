@@ -42,6 +42,9 @@
 
 /* (32-bit ARM's alone: x86/mg_patch_x86.c is the x86 processors'.) */
 #if MG_ARCH_ARM32
+#ifdef MG_WP81
+#include "mg_wp81_scan.h"
+#endif
 
 /* ---------------------------------------------------------------- encoders */
 
@@ -368,6 +371,14 @@ static void patch_tp_reads(mg_lib *lib, u8 *seg, size_t size)
     size_t i;
     int reg;
     for (i = 0; i + 4 <= size; i += 2) {
+#ifdef MG_WP81
+        /* EE1D is the first Thumb halfword or the second ARM halfword.
+           Include the halfword after the block for an ARM candidate. */
+        if (size - i >= 34 && wp_absent32(seg + i, 0xee1d, 0xee1d) && mg_rd16(seg + i + 32) != 0xee1d) {
+            i += 30;
+            continue;
+        }
+#endif
         u8 *site = seg + i;
         bool thumb = is_t32_tp_read(site, &reg);
         if (!thumb && ((i & 3) || !is_a32_tp_read(site, &reg))) continue;
@@ -464,6 +475,12 @@ static void patch_plt(mg_lib *lib, u8 *seg, size_t size)
         u8 *p = seg + off;
         mg_addr slot;
         u8 *th;
+#ifdef MG_WP81
+        if (size - off >= 32 && wp_absent32(p, 0xe28f, 0xe59f)) {
+            off += 28;
+            continue;
+        }
+#endif
         if (!plt_entry_slot(p, size - off, &slot)) continue;
         /* Only an entry whose slot a JUMP_SLOT relocation fills: three words that merely look like one are left alone. */
         if (slot < (mg_addr)lib->base || !is_jump_slot(slots, count, (u32)(slot - (mg_addr)lib->base))) continue;
@@ -499,6 +516,10 @@ static void patch_plt(mg_lib *lib, u8 *seg, size_t size)
             u8 *p = seg + off, *entry;
             mg_addr th;
             u32 target;
+            if (size - off >= 32 && wp_absent32(p, 0x4778, 0x4778)) {
+                off += 28;
+                continue;
+            }
             if (mg_rd32(p) != 0x46C04778u || mg_rd32(p + 4) != 0xE59FC000u ||
                 mg_rd32(p + 8) != 0xE08CF00Fu) continue;
             /* ARM add pc, ip, pc sees the address of the veneer + 16. */
@@ -733,10 +754,23 @@ static void patch_svc(mg_lib *lib, u8 *seg, size_t size)
     u32 led_out = lib->stats.svc_led_out;
     if (g_trap_svc < 0) g_trap_svc = mg_flag("trap-svc") ? 1 : 0;
     trap = g_trap_svc > 0;
-    for (i = 2; i + 2 <= size; i += 2)
+    for (i = 2; i + 2 <= size; i += 2) {
+#ifdef MG_WP81
+        if (size - i >= 32 && wp_absent32(seg + i, 0xdf00, 0xdf00)) {
+            i += 30;
+            continue;
+        }
+#endif
         if (mg_rd16(seg + i) == 0xDF00 && t_svc_numbered(seg, i) && in_code(lib, seg + i, 2)) patch_svc_site(lib, seg + i, true, trap);
+    }
     for (i = (size_t)(MG_ALIGN_UP((mg_addr)seg, 4) - (mg_addr)seg); i + 4 <= size; i += 4) {
         bool far = false;
+#ifdef MG_WP81
+        if (size - i >= 32 && wp_absent32(seg + i, 0xef00, 0xef00)) {
+            i += 28;
+            continue;
+        }
+#endif
         if (mg_rd32(seg + i) != 0xEF000000u || !in_code(lib, seg + i, 4)) continue;
         if (!trap && lib->go && lead_out_svc(lib, seg + i, &far)) {
             if (far) i += 4;

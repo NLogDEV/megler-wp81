@@ -99,6 +99,8 @@ static inline unsigned wp_div_patch(u8 *seg, size_t size, const u32 target[WP_DI
 {
     unsigned mask=0;
     for (size_t i=(0u-(uintptr_t)seg)&3u; i<size && size-i>=60; i+=4) {
+        /* Every supported helper begins with unconditional ARM code. */
+        if ((seg[i+3] & 0xf0) != 0xe0) continue;
         int kind=wp_div_kind_at(seg+i,size-i);
         if (kind<0 || !(target[kind]&1)) continue;
         if (kind==WP_UIDIV32 || kind==WP_UIDIVMOD32) {

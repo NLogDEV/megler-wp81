@@ -4,7 +4,7 @@
 
 ## Toolchain
 
-- Python 3.10+, Bash, curl, unzip, tar and sha256sum
+- Python 3.10+, Bash, curl, unzip, tar, patch and sha256sum
 - LLVM with ARM support, clang and lld-link
 - Visual Studio 2022 MSVC 14.44 ARM32 headers and libraries
 - Windows SDK 10.0.22621.0 with ARM libraries and the Windows Mobile extension
@@ -32,7 +32,9 @@ python -m pip install pefile
 python app/WP81/verify.py build/wp81/Megler_WP81_ARM.appx
 ```
 
-The [packager](../app/WP81/package.py) checks hashes before extracting the upstream runtime, demos and ANGLE. The unsigned output is `build/wp81/Megler_WP81_ARM.appx`.
+The [ANGLE builder](../tools/build-wp81-angle.py) checks the source hash for Microsoft’s WindowsStore 2.1.1 revision, applies the [Phone patch](../angle/wp81.patch) and builds both ARM DLLs. The first build takes longer. To rebuild just the graphics libraries, run `python tools/build-wp81-angle.py --force` and then `python tools/build-wp81.py --package-only`.
+
+The [packager](../app/WP81/package.py) checks the pinned Android runtime archive and writes `build/wp81/Megler_WP81_ARM.appx` unsigned.
 
 ## Test the ARM build
 
@@ -45,10 +47,12 @@ g++ -std=c++17 -O2 app/WP81/test_import.cpp -o build/wp81/test_import
 build/wp81/test_import
 g++ -std=c++17 -Icore/include app/WP81/test_display.cpp -o build/wp81/test_display
 build/wp81/test_display
+gcc -O2 app/WP81/test_start.c -o build/wp81/test_start
+build/wp81/test_start
 gcc -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections app/WP81/test_readback.c -o build/wp81/test_readback
 build/wp81/test_readback
 python -m pip install unicorn pefile
-for test in runtime dns_runtime 420o video_pool; do
+for test in runtime start_runtime division dns_runtime 420o video_pool; do
   python "app/WP81/test_$test.py" build/wp81/Megler_WP81_ARM.appx build/wp81/Megler.map || exit 1
 done
 ```

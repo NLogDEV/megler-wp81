@@ -93,9 +93,11 @@
         } else if (page == Page::Graphics) {
             ui.label(L"graphics",15,40,46,ui.ink());
             settingRow(L"Adaptive composition",settings.adaptive ? L"On" : L"Off",112);
-            ui.label(L"Switch to CPU blending if uploading OpenGL frames is slower. Shared textures stay on the GPU.",18,204,16,ui.muted(),324,4);
-            settingRow(L"Native resolution",settings.nativeResolution ? L"On" : L"Off",305);
-            ui.label(L"Render Android at the phone’s pixel resolution. This can use more memory and lower frame rates. Applies to Start tiles too.",18,397,16,ui.muted(),324,5);
+            ui.label(L"Use CPU blending when uploads are slow.",18,195,16,ui.muted(),324,2);
+            settingRow(L"Native resolution",settings.nativeResolution ? L"On" : L"Off",240);
+            ui.label(L"Use phone pixels for Android. This can use more memory.",18,323,16,ui.muted(),324,2);
+            settingRow(L"Limit OpenGL resolution",settings.limitGL ? L"On" : L"Off",368);
+            ui.label(L"Cap the short side of supported game surfaces at 480 px. Android text stays sharp.",18,451,16,ui.muted(),324,3);
         } else {
             bool dnsPage = page == Page::Dns;
             bool fontPage = page == Page::Font;
@@ -133,7 +135,8 @@
         } else if (page == Page::Graphics) {
             PhoneSettings next = settings;
             if (y>=142 && y<190) next.adaptive = !next.adaptive;
-            else if (y>=335 && y<383) next.nativeResolution = !next.nativeResolution;
+            else if (y>=270 && y<318) next.nativeResolution = !next.nativeResolution;
+            else if (y>=398 && y<446) next.limitGL = !next.limitGL;
             else return;
             message = FAILED(saveSettings(next)) ? L"Could not save settings. Try again." : L"";
             ui.dirty = true;

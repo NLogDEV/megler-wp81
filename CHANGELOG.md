@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Test build 0.2.0.9
+
+- Discord’s WebAssembly worker gets at least 1 MiB of native stack. A bounded trace follows its first bridge callbacks after drawing.
+- After one failed cold retry, Megler can reuse the framework JIT cache while rebuilding the app cache.
+- The ARM loader skips unnecessary relocation passes and scans code in blocks.
+- Hardware with Direct3D feature level 9_3 can share BGRA textures through the rebuilt ANGLE driver. Readback stays available when sharing fails.
+- [Limit OpenGL resolution](docs/WP81.md#graphics) lets supported games draw fewer pixels while Android keeps its native UI resolution.
+
 ### Test build 0.2.0.8
 
 - The launcher now streams APKs, splits and bundles in 512 KiB blocks and shows progress in MiB. A failed import reports the file number, step and Windows error code.

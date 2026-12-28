@@ -1,7 +1,7 @@
 #ifndef MG_WP81_BARRIER_H
 #define MG_WP81_BARRIER_H
 
-#include "../mg_base.h"
+#include "mg_wp81_scan.h"
 
 /* AndroidX's ARM compiler runtime implements __sync_synchronize by jumping
  * to Linux's __kuser_memory_barrier. WP8.1 returns from the resulting
@@ -16,6 +16,10 @@ static inline bool mg_wp81_barrier(u8 *seg, size_t size)
     bool changed = false;
     for (size_t i = (0u - (uintptr_t)seg) & 3u; i < size && size - i >= 12; i += 4) {
         u8 *p = seg + i;
+        if (size - i >= 32 && wp_absent32(p, 0xe59f, 0xe59f)) {
+            i += 28;
+            continue;
+        }
         if (mg_rd32(p) != 0xe59f3000u || mg_rd32(p + 4) != 0xe12fff13u ||
             mg_rd32(p + 8) != 0xffff0fa0u) continue;
         mg_wr32(p, 0xf57ff05fu);      /* dmb sy */

@@ -2250,6 +2250,17 @@ static void on_more_stack_run(void *arg)
     mg_thread_stack_limits(was_lo, was_hi, NULL, NULL);
 }
 
+#ifdef MG_WP81
+/* One process-wide spare. A nested or concurrent call always needs a
+ * distinct stack. The guard below it remains uncommitted throughout. */
+static void *volatile spare_native_stack;
+static u8 *take_native_stack(void)
+{
+    void *p = mg_atomic_cas_ptr(&spare_native_stack, NULL, NULL);
+    return p && mg_atomic_cas_ptr(&spare_native_stack, p, NULL) == p ? (u8 *)p : NULL;
+}
+#endif
+
 static bool on_more_stack(mg_dvm_thread *t, mg_dvm_method *m, mg_jobj *self, const mg_jvalue *params, mg_jvalue *ret, bool *ok)
 {
     static volatile i32 said;
@@ -2259,11 +2270,17 @@ static bool on_more_stack(mg_dvm_thread *t, mg_dvm_method *m, mg_jobj *self, con
     u8 *base;
     int n = t->nouter;
     if (!stub || n >= DVM_C_STACKS || !t->stack_hi) return false;
-    base = (u8 *)mg_mem_reserve(DVM_C_STACK_BYTES + below);
-    if (!base) return false;
-    if (!mg_mem_commit(base + below, DVM_C_STACK_BYTES, MG_PROT_RW)) {
-        mg_mem_release(base, DVM_C_STACK_BYTES + below);
-        return false;
+    base = NULL;
+#ifdef MG_WP81
+    base = take_native_stack();
+#endif
+    if (!base) {
+        base = (u8 *)mg_mem_reserve(DVM_C_STACK_BYTES + below);
+        if (!base) return false;
+        if (!mg_mem_commit(base + below, DVM_C_STACK_BYTES, MG_PROT_RW)) {
+            mg_mem_release(base, DVM_C_STACK_BYTES + below);
+            return false;
+        }
     }
     s.t = t;
     s.m = m;
@@ -2273,16 +2290,33 @@ static bool on_more_stack(mg_dvm_thread *t, mg_dvm_method *m, mg_jobj *self, con
     s.lo = (mg_addr)(base + below);
     s.hi = s.lo + DVM_C_STACK_BYTES;
     s.ok = false;
+#ifdef MG_WP81
+    bool report = mg_atomic_add(&said, 1) <= 4;
+    size_t left = (mg_addr)&s > t->stack_lo ? (mg_addr)&s - t->stack_lo : 0;
+    if (report)
+        mg_info("dvm: thread %u, %u of %u KB native stack left entering %s.%s, switching to %u KB",
+                (unsigned)t->id, (unsigned)(left >> 10), (unsigned)((t->stack_hi - t->stack_lo) >> 10),
+                m->cls->name, m->name, DVM_C_STACK_BYTES >> 10);
+#else
     if (mg_atomic_add(&said, 1) <= 3)
         mg_info("dvm: Java called from native code %d deep (%s.%s) went on in a stack of its own of %u KB: the thread's ran out",
                 t->c_depth, m->cls->name, m->name, (unsigned)(DVM_C_STACK_BYTES >> 10));
+#endif
     /* What of this stack is in use while the call runs on the other: from a little below here to its top. */
     t->outer_lo[n] = (mg_addr)&s - 512 > t->stack_lo ? (mg_addr)&s - 512 : t->stack_lo;
     t->outer_hi[n] = t->stack_hi;
     t->nouter = n + 1;
     MG_GFN(on_stack_fn, stub)(&s, on_more_stack_run, (void *)s.hi);
     t->nouter = n;
-    mg_mem_release(base, DVM_C_STACK_BYTES + below);
+#ifdef MG_WP81
+    if (report) mg_info("dvm: thread %u returned from spare stack, success %d", (unsigned)t->id, s.ok);
+    /* Publish only after restoring the collector's roots and host limits.
+       Don't retain a spare if close to the phone's commit budget. */
+    u64 limit = mg_mem_limit();
+    if (limit && mg_mem_usage() + (16u << 20) < limit &&
+        !mg_atomic_cas_ptr(&spare_native_stack, NULL, base)) base = NULL;
+#endif
+    if (base) mg_mem_release(base, DVM_C_STACK_BYTES + below);
     *ok = s.ok;
     return true;
 }

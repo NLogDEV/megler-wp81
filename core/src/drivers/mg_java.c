@@ -33,6 +33,9 @@
 #include "../dvm/mg_dvm_internal.h"
 #include "../host/mg_host.h"
 #include "../mg_core.h"
+#ifdef MG_WP81
+#include "../dvm/mg_wp81_start.h"
+#endif
 #include "../ld/mg_ld.h"
 #include "../ndk/mg_audio.h"
 #include "../ndk/mg_egl.h"
@@ -3811,7 +3814,7 @@ static MG_HOSTCB void hot_main(void *arg)
     u64 stuck_said_at = 0;
     u64 since = mg_time_monotonic_ns(), wait_since = 0, wait_last = 0, looked_at = since;
 #ifdef MG_WP81
-    u64 report_at = since + 5000000000ull, last_frame = since, cache_due = 0;
+    u64 report_at = since + 5000000000ull, first_frame = 0, last_frame = since, cache_due = 0;
     u32 seen_frames = 0;
     bool checked_start = false;
     const bool profile = mg_flag("cpu-profile");
@@ -3929,8 +3932,15 @@ static MG_HOSTCB void hot_main(void *arg)
            waiting for a first frame, without printing arguments or text. */
         u32 frames = mg_run_frames();
         if (frames != seen_frames) {
+            if (!first_frame) first_frame = now;
             seen_frames = frames;
             last_frame = now;
+        }
+        /* Clear launch markers on sustained progress without waiting
+           for the ten-second census. A static screen keeps that fallback. */
+        if (!checked_start && first_frame && wp_start_progress(frames, now - first_frame, last_frame - first_frame)) {
+            checked_start = true;
+            mg_dvm_jit_cache_tick();
         }
         /* A cache snapshot copies compiled methods and writes both files.
            Prefer a pause in drawing, with a deadline for games and video.
@@ -3974,8 +3984,7 @@ static MG_HOSTCB void hot_main(void *arg)
             meter_census();
             /* The JIT's caches written when it is time to (dvm/mg_dvm_jit_cache.c). */
 #ifdef MG_WP81
-            /* Keep the initial launch-health check at ten seconds, before
-               the first periodic save is eligible at thirty seconds. */
+            /* Allow a healthy static screen to clear its marker too. */
             if (!checked_start || now - last_frame >= 350000000ull) {
                 checked_start = seen_frames != 0;
                 cache_due = 0;

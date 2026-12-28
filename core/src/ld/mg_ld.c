@@ -652,14 +652,24 @@ static bool resolve(mg_lib *lib, const char *name, bool weak, mg_addr *addr, con
 
 /* ------------------------------------------------------------ relocations */
 
+typedef struct reloc_hit {
+    u32 index;
+    bool want_fn;
+    mg_addr addr;
+    const ElfW(Sym) *sym;
+    mg_lib *def;
+} reloc_hit;
+
 typedef struct reloc_ctx {
     mg_lib *lib;
-    /* The last symbol resolved: a library's relocations come in runs against one symbol. */
-    u32 cached_index;
-    bool cached_ok;
-    mg_addr cached_addr;
-    const ElfW(Sym) *cached_sym;
-    mg_lib *cached_def;
+    /* Only nonzero indices are looked up. Cache within one relocation
+     * phase so IFUNC results and interposition never leak across loads. */
+#ifdef MG_WP81
+    reloc_hit recent[32];
+#else
+    reloc_hit recent[1];
+#endif
+    bool needs_resolvers;
     bool failed;
     /* 1: the relocations that run no guest code; 2: IFUNC and IRELATIVE, whose resolvers run on the now-executable text. */
     int phase;
@@ -726,10 +736,11 @@ static bool reloc_symbol(reloc_ctx *c, u32 index, bool want_fn, mg_addr *addr, c
     mg_lib *lib = c->lib;
     const ElfW(Sym) *own;
     const char *name;
-    if (c->cached_ok && c->cached_index == index) {
-        *addr = c->cached_addr;
-        *sym = c->cached_sym;
-        *def = c->cached_def;
+    reloc_hit *hit = &c->recent[index % MG_COUNT(c->recent)];
+    if (hit->index == index && hit->want_fn == want_fn) {
+        *addr = hit->addr;
+        *sym = hit->sym;
+        *def = hit->def;
         return true;
     }
     if (index >= lib->nsyms && lib->nsyms) {
@@ -761,11 +772,11 @@ static bool reloc_symbol(reloc_ctx *c, u32 index, bool want_fn, mg_addr *addr, c
             if (!*addr && first && g_verbosity < 2) mg_warn("ld: %s: unresolved data symbol %s", lib->name, name);
         }
     }
-    c->cached_ok = true;
-    c->cached_index = index;
-    c->cached_addr = *addr;
-    c->cached_sym = *sym;
-    c->cached_def = *def;
+    hit->index = index;
+    hit->want_fn = want_fn;
+    hit->addr = *addr;
+    hit->sym = *sym;
+    hit->def = *def;
     return true;
 }
 
@@ -830,7 +841,9 @@ static void apply_reloc(reloc_ctx *c, mg_addr r_offset, mg_addr r_info, mg_addr 
      * pass, when the text that holds the resolver is executable; every other relocation on the first. (In the first pass,
      * sym_address returned the resolver's own address, not its result, so sym still tells an IFUNC apart.)
      */
-    if (((type == MG_R_IRELATIVE) || (sym && ELF_ST_TYPE(sym->st_info) == STT_GNU_IFUNC)) != (c->phase == 2)) return;
+    bool resolver = type == MG_R_IRELATIVE || (sym && ELF_ST_TYPE(sym->st_info) == STT_GNU_IFUNC);
+    if (resolver) c->needs_resolvers = true;
+    if (resolver != (c->phase == 2)) return;
     if (type == MG_R_RELATIVE) {
         wr_word(place, (mg_addr)lib->base + addend);
     } else if (type == MG_R_ABS) {
@@ -968,7 +981,7 @@ static void apply_relr(mg_lib *lib, const mg_addr *relr, size_t size)
  * running a resolver before its text is executable faults; qemu, which reads guest pages rather than executing them, does
  * not, so this showed only on the phone.
  */
-static bool relocate(mg_lib *lib, int phase)
+static bool relocate(mg_lib *lib, int phase, bool *needs_resolvers)
 {
     reloc_ctx c;
     size_t i;
@@ -991,6 +1004,7 @@ static bool relocate(mg_lib *lib, int phase)
     for (i = 0; i < lib->pltrelsz / sizeof(mg_reloc); i++) apply_reloc(&c, lib->jmprel[i].r_offset, lib->jmprel[i].r_info, 0, false);
 #endif
     g_defer_ifunc = false;
+    if (needs_resolvers && !c.failed) *needs_resolvers = c.needs_resolvers;
     return !c.failed;
 }
 
@@ -1829,14 +1843,28 @@ static mg_lib *load_lib_as(const char *name, bool runtime, const char *host_path
      * made executable, which a device enforcing W^X needs (see relocate). seal_protect is last, once the resolvers have
      * written the GOT.
      */
-    if (!relocate(lib, 1)) mg_err("ld: %s: relocation failed; the library may not work", lib->name);
+    bool second_pass = true;
+    if (!relocate(lib, 1, &second_pass)) mg_err("ld: %s: relocation failed; the library may not work", lib->name);
+#ifdef MG_WP81
+    const u64 after_reloc = mg_time_monotonic_ns();
+#endif
     if (!seal_text(lib)) {
         if (g_load_root == lib) g_load_root = NULL;
         load_unlock();
         return NULL;
     }
-    if (!relocate(lib, 2)) mg_err("ld: %s: an IFUNC relocation failed; the library may not work", lib->name);
+    /* Most Phone libraries have no deferred resolvers. Avoid walking
+       their packed relocations, imports and PLT for a second time. */
+#ifndef MG_WP81
+    second_pass = true;
+#endif
+    if (second_pass && !relocate(lib, 2, NULL)) mg_err("ld: %s: an IFUNC relocation failed; the library may not work", lib->name);
     steps[5] = mg_time_monotonic_ns();
+#ifdef MG_WP81
+    if (steps[5] - steps[4] >= 100000000ull)
+        mg_info("ld: %s: relocations %u ms, text patching and sealing including resolvers %u ms, resolver pass %d",
+                lib->name, (unsigned)((after_reloc - steps[4]) / 1000000), (unsigned)((steps[5] - after_reloc) / 1000000), second_pass);
+#endif
     if (g_load_root == lib) g_load_root = NULL;
     lib->relocated = true;
     mg_tls_ready(lib);

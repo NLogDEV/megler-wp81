@@ -46,7 +46,7 @@ def build(args):
             mode = ['/TC', '/std:c11', '/Icore/third_party/zlib', '/Icore/third_party/libxaac']
             # Optimize the VM and per-pixel loops for speed. Keep the rest small.
             if src.parent in (webp, Path('core/src/webp')) or src.stem in {
-                    'mg_dvm_interp', 'mg_dvm_object', 'mg_dvm_gc', 'mg_dvm_heap',
+                    'mg_patch', 'mg_ld', 'mg_dvm_interp', 'mg_dvm_object', 'mg_dvm_gc', 'mg_dvm_heap',
                     'mg_java_gfx', 'mg_java_gl', 'mg_java_media'}:
                 mode.append('/O2')
         else:
@@ -84,6 +84,8 @@ if __name__ == '__main__':
     args = parser.parse_args()
     os.chdir(ROOT)
     if not args.package_only:
+        subprocess.run([sys.executable, 'tools/build-wp81-angle.py', '-j', str(args.jobs),
+                        '--clang', args.clang, '--link', args.link], check=True)
         build(args)
     if not args.compile_only:
         subprocess.run([sys.executable, HOST / 'package.py'], check=True)

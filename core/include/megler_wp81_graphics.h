@@ -15,6 +15,7 @@ typedef bool (*mg_phone_views)(void *pixels, int w, int h);
 /* Only true during delivery of a fenced, rotating producer texture. */
 bool mg_wp81_ring_frame(void *handle);
 void mg_wp81_set_adaptive(bool enabled);
+void mg_wp81_limit_gl(bool enabled);
 void mg_wp81_set_gl_upload(mg_phone_upload upload, mg_phone_views views);
 void mg_wp81_redraw(void);
 #ifdef __cplusplus

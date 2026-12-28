@@ -815,8 +815,17 @@ static int g_create(mg_gthread **out, const g_attr *attr, mg_addr start, void *a
         mg_lib *in = mg_ld_lib_of((const void *)start);
         const size_t asked = stack;
         t->ld_scope = in ? mg_ld_lib_scope(in) : mg_ld_scope();
-        stack = stack_capped(stack, in);
-        if (stack != asked) t->stack_asked_kb = (u32)(asked >> 10);
+#ifdef MG_WP81
+        /* Workers started by the Wasm host outside Thread.start also
+           run native guest code. Keep larger explicit requests intact. */
+        if (in && !strcmp(mg_ld_lib_name(in), "liblibdiscord_wasm_host.so")) {
+            if (stack < (1024u << 10)) stack = 1024u << 10;
+        } else
+#endif
+        {
+            stack = stack_capped(stack, in);
+            if (stack != asked) t->stack_asked_kb = (u32)(asked >> 10);
+        }
     }
     mg_trace("pthread_create(start %p, stack %u)", (void *)start, (unsigned)stack);
     t->detached = attr && (attr->flags & 1) ? 1 : 0;

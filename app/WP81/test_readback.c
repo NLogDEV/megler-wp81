@@ -88,8 +88,95 @@ static void test_sharing(void) {
     assert(probes == 4 && retired == probes);
 }
 
+/* A display with DXGI export but no EGL_KHR_fence_sync. */
+static int surfaces[3], events[3], created, submissions, waits, releases, deliveries;
+static bool fail_wait, fail_bind;
+void mg_lock_acquire(mg_lock *lock) {}
+void mg_lock_release(mg_lock *lock) {}
+void *mg_egl_phone_device(void *display) { return surfaces; }
+bool mg_egl_phone_fence(void *device, void **event, void *previous) {
+    assert(device == surfaces);
+    int slot = submissions++ % 3;
+    if (!*event) *event = &events[slot];
+    assert(*event == &events[slot]);
+    if (previous) {
+        assert(previous == &events[(slot + 2) % 3]);
+        ++waits;
+        if (fail_wait) return false;
+    }
+    return true;
+}
+void mg_phone_fence_free(void *event) { if (event) ++releases; }
+static EGLSurface create_shared(EGLDisplay d, EGLConfig config, const EGLint *dims) {
+    assert(created < 3);
+    return &surfaces[created++];
+}
+static u32 shared_handle(EGLDisplay d, EGLSurface surface, EGLint attr, void **handle) {
+    *handle = surface;
+    return 1;
+}
+static u32 make_shared(EGLDisplay d, EGLSurface draw, EGLSurface read, EGLContext ctx) {
+    assert(draw == read && read == &surfaces[submissions % 3]);
+    return !fail_bind;
+}
+static bool receive(void *user, int layer, void *handle, int width, int height) {
+    assert(layer == 0 && mg_wp81_ring_frame(handle));
+    assert(waits == deliveries + 1 && handle == &surfaces[deliveries % 3]);
+    ++deliveries;
+    return true;
+}
+static void test_ring(void) {
+    static const megler_gfx_host shell = {.gl_frame = receive};
+    gl_ctx x = {.version = 2};
+    gl_surf s = {.handle = surfaces, .share = surfaces, .width = 480, .height = 853};
+    bool shown;
+    u64 finished;
+    g_shell = &shell;
+    C.layers[0].active = true;
+    E.create_pbuffer = create_shared;
+    E.query_pointer = shared_handle;
+    E.make_current = make_shared;
+    created = 1;
+    assert(ring_make(&s) && s.ring_n == 3);
+    for (int i = 0; i < 8; ++i) {
+        assert(ring_frame(&s, &x, C.layers, &shown, &finished));
+        assert(shown == (i > 0) && deliveries == i);
+        assert(!mg_wp81_ring_frame(&surfaces[0]));
+    }
+    fail_wait = true;
+    assert(!ring_frame(&s, &x, C.layers, &shown, &finished));
+    assert(!s.ring_n && !s.producer && releases == 3 && deliveries == 7);
+    assert(s.handle == &surfaces[2]);
+    fail_wait = false;
+    fail_bind = true;
+    s.handle = s.share = surfaces;
+    created = 1;
+    submissions = 0;
+    assert(ring_make(&s));
+    assert(!ring_frame(&s, &x, C.layers, &shown, &finished));
+    assert(!s.ring_n && s.handle == surfaces && releases == 4);
+    usage = 330ull << 20;
+    assert(!ring_make(&s) && !s.ring_n && s.handle == surfaces);
+    usage = 0;
+    puts("Shared producer rotation, query reuse, timeout, bind rollback and memory fallback passed");
+}
+
 int main(void) {
+    i32 w = 768, h = 1280;
+    phone_render_size(&w, &h);
+    assert(w == 768 && h == 1280);
+    mg_wp81_limit_gl(true);
+    phone_render_size(&w, &h);
+    assert(w == 480 && h == 800);
+    w = 1920;
+    h = 1080;
+    phone_render_size(&w, &h);
+    assert(w == 853 && h == 480);
+    w = 320;
+    phone_render_size(&w, &h);
+    assert(w == 320 && h == 480);
     test_sharing();
+    test_ring();
     test_pacing();
     g_fn[F_GEN_BUFFERS] = g_fn[F_GEN_FENCES] = generate;
     g_fn[F_DELETE_BUFFERS] = destroy;

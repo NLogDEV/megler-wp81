@@ -44,6 +44,7 @@
 #include "../mg_core.h"
 #ifdef MG_WP81
 #include "../run/mg_run.h"
+#include "mg_wp81_start.h"
 #endif
 
 #include <stdarg.h>
@@ -473,16 +474,19 @@ void mg_dvm_jit_cache_load(void)
     int k;
     mg_lock_acquire(&g_cache_lock);
 #ifdef MG_WP81
-    /* On Phone the user can close the process while the launcher is
-       waiting for the first frame. Use the existing per-app start count
-       to retry without either file, leaving other apps' shared code alone.
-       Keep the app path so this run can write a fresh cache after drawing. */
-    bool retry = false;
+    enum wp_cache_mode mode = WP_NORMAL;
     if (g_dirs[1] && cache_on()) {
         char *path = mg_sprintf("%s/app-%s.jit", g_dirs[1], isa_name());
-        retry = starts_read(path) > 0;
+        mode = wp_cache_mode_for(starts_read(path));
+        if (mode == WP_COLD) {
+            /* The marker used to stay at 1 forever after an interrupted
+             * retry. Advance before running any code from this launch. */
+            starts_write(path, 2);
+            mg_info("jit: previous app startup incomplete, trying one cold launch");
+        } else if (mode == WP_FRAMEWORK_ONLY) {
+            mg_info("jit: cold launch also incomplete, trying the framework cache alone");
+        }
         free(path);
-        if (retry) mg_info("jit: previous app startup incomplete, compiling afresh for this launch");
     }
 #endif
     g_key = build_key();
@@ -496,8 +500,13 @@ void mg_dvm_jit_cache_load(void)
         free(g_paths[k]);
         g_paths[k] = NULL;
 #ifdef MG_WP81
-        if (retry) {
-            if (k) g_paths[k] = mg_sprintf("%s/app-%s.jit", g_dirs[k], isa_name());
+        if (mode == WP_COLD || (mode == WP_FRAMEWORK_ONLY && k)) {
+            if (k) {
+                g_paths[k] = mg_sprintf("%s/app-%s.jit", g_dirs[k], isa_name());
+                /* Clearing the marker after a short successful run must
+                 * never reactivate the suspect app file before a save. */
+                drop_file(g_paths[k]);
+            }
             mg_atomic_cas_ptr((void *volatile *)&g_caches[k], g_caches[k], NULL);
             continue;
         }

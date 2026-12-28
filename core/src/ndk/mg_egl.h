@@ -200,6 +200,11 @@ extern u64 mg_egl_lost_grace_ns;
 /* What ANGLE gives on this device -- display, Direct3D feature level, GL version and limits -- a line at a time. */
 /* Why ANGLE's Direct3D device is gone (an HRESULT), or 0 while it is there or there is none. */
 u32 mg_egl_device_removed(void);
+#ifdef MG_WP81
+/* Producer queries must use the same display serialization as GL calls. */
+void *mg_egl_phone_device(void *display);
+bool mg_egl_phone_fence(void *producer, void **current, void *previous);
+#endif
 /* ANGLE's device removed, as an app's swap tells it: EGL_CONTEXT_LOST (said once); false on Mesa, which mg_egl_lost tells. */
 bool mg_egl_angle_lost(void);
 /* Tests: ANGLE's device taken as removed for `reason` (0: as the device says). */

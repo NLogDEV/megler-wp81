@@ -21,19 +21,19 @@ Start in [App.cpp](../app/WP81/App.cpp) for the phone UI or [megler.h](../core/i
 ## Follow a frame
 
 - **Canvas and text** pass through [mg_java_gfx.c](../core/src/drivers/mg_java_gfx.c) to [GfxHost.cpp](../app/Megler/player/GfxHost.cpp) for Direct2D and DirectWrite. Recorded glyphs share small immutable bitmap pages.
-- **OpenGL ES** uses [mg_java_gl.c](../core/src/drivers/mg_java_gl.c) and [mg_egl.c](../core/src/ndk/mg_egl.c). TextureView and SurfaceView can share ANGLE textures. For SurfaceView, the shell combines the last GL frame and Android views on the GPU. Without sharing, [the phone upload callback](../core/include/megler_wp81_graphics.h) copies the completed layer into a reusable GPU bitmap. Managed ES2 can alternate two pixel pack buffers. The core can switch to CPU blending after timing uploads and saving the Android view layer.
+- **OpenGL ES** uses [mg_java_gl.c](../core/src/drivers/mg_java_gl.c) and [mg_egl.c](../core/src/ndk/mg_egl.c). TextureView and SurfaceView can share ANGLE textures. For SurfaceView, the shell combines the last GL frame and Android views on the GPU. Without sharing, [the phone upload callback](../core/include/megler_wp81_graphics.h) copies the completed layer into a reusable GPU bitmap. Managed ES2 can use up to three readback buffers. The core can switch to CPU blending after timing uploads and saving the Android view layer.
 - **Video** uses [MediaHost.cpp](../app/Megler/player/MediaHost.cpp) for MediaPlayer files and [CodecHost.cpp](../app/Megler/player/CodecHost.cpp) for MediaCodec packets. [PhoneVideoBudget.h](../app/WP81/PhoneVideoBudget.h) sets the converted texture limit. [PhoneAvc.h](../app/WP81/PhoneAvc.h) provides the software H.264 fallback. [PhoneAvcRecovery.h](../app/WP81/PhoneAvcRecovery.h) bounds the compressed data retained for recovery if GPU conversion fails.
 - **Display** ends in [Output.cpp](../app/WP81/Output.cpp). Only the view thread presents the swap chain. [PhoneDisplay.h](../app/WP81/PhoneDisplay.h) handles rotation and repairs partial CPU frames. Never assume a newly flipped buffer holds the previous screen.
 
 ## What ships
 
-[package.py](../app/WP81/package.py) pulls the pinned 0.1.0.957 ARM runtime and ANGLE, then adds the phone binaries and `phone-*.dex` overrides. Editing [framework sources](../core/framework-overlay) alone does not change the installed app. [Rebuild the affected overlay](BUILD.md#framework-overlays) and verify its hash.
+[package.py](../app/WP81/package.py) pulls the pinned 0.1.0.957 ARM runtime, then adds locally built ANGLE libraries, the phone binaries and `phone-*.dex` overrides. Editing [framework sources](../core/framework-overlay) alone does not change the installed app. [Rebuild the affected overlay](BUILD.md#framework-overlays) and verify its hash.
 
-The fork reuses three hosts from [app/Megler/player](../app/Megler/player). The other platform shells, [ANGLE patches](../angle) and [Mesa drivers](../drivers) are upstream resources. Generated ARM objects and the unsigned APPX go in `build/wp81/`.
+The fork reuses three hosts from [app/Megler/player](../app/Megler/player). The [Phone ANGLE build](../tools/build-wp81-angle.py) applies only [wp81.patch](../angle/wp81.patch). Other platform shells, the numbered ANGLE patches and [Mesa drivers](../drivers) are upstream resources. Generated ARM objects and the unsigned APPX go in `build/wp81/`.
 
 ## Upstream changes
 
-Test build 0.2.0.8 includes selected changes through [Megler 0.1.0.1029](https://github.com/Computershik73/megler-w10m/commit/d077468a). The packaged Android runtime stays at 0.1.0.957. Newer ART, process and video recording features require host APIs or framework changes outside this port.
+Test build 0.2.0.9 includes selected changes through [Megler 0.1.0.1029](https://github.com/Computershik73/megler-w10m/commit/d077468a). The packaged Android runtime stays at 0.1.0.957. Newer ART, process and video recording features require host APIs or framework changes outside this port.
 
 | Change | WP8.1 status |
 | --- | --- |

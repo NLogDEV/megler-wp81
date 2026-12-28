@@ -17,7 +17,19 @@
 #include "../../include/megler_wp81_graphics.h"
 static mg_phone_upload phone_upload;
 static mg_phone_views phone_views;
-static bool phone_adaptive = true;
+static bool phone_adaptive = true, phone_limit_gl;
+void mg_wp81_limit_gl(bool enabled) { phone_limit_gl = enabled; }
+
+/* Only GLSurfaceView has a separate renderer size callback. Keep view
+ * placement, Android density, native EGL windows and video unchanged.
+ * meglerFrame supplies unsigned 16-bit dimensions. */
+static void phone_render_size(i32 *width, i32 *height)
+{
+    i32 short_side = *width < *height ? *width : *height;
+    if (!phone_limit_gl || short_side <= 480) return;
+    *width = (*width * 480 + short_side / 2) / short_side;
+    *height = (*height * 480 + short_side / 2) / short_side;
+}
 void mg_wp81_set_adaptive(bool enabled) { phone_adaptive = enabled; }
 void mg_wp81_set_gl_upload(mg_phone_upload upload, mg_phone_views views)
 {
@@ -758,7 +770,7 @@ typedef struct gl_surf {
     int slots, pending;
     u32 fences[3], pbo[3];
     u64 last_return, pace_start, gap_max, sleep_ns, late_ns, map_ns, submit_ns;
-    u32 pace_samples, delayed, deferred, reads;
+    u32 pace_samples, delayed, deferred, reads, stall_reports;
 #else
     u32 pbo[2];
 #endif
@@ -786,6 +798,9 @@ typedef struct gl_surf {
     EGLSurface ring[3];
     void *ring_share[3];
     void *ring_fence[3];
+#ifdef MG_WP81
+    void *producer;
+#endif
 } gl_surf;
 
 static void layer_attach(struct layer *l);
@@ -2171,7 +2186,10 @@ static void ring_drop(gl_surf *s)
     int i;
     if (!s || !s->ring_n) return;
     for (i = 0; i < s->ring_n; i++) {
-#if MG_MOBILE_GRAPHICS
+#if defined(MG_WP81)
+        if (s->producer) mg_phone_fence_free(s->ring_fence[i]);
+        else if (s->ring_fence[i]) E.destroy_sync(E.display, s->ring_fence[i]);
+#elif MG_MOBILE_GRAPHICS
         if (s->ring_fence[i]) E.destroy_sync(E.display, s->ring_fence[i]);
 #else
         if (s->ring_fence[i]) E.sync.destroy(E.display, s->ring_fence[i]);
@@ -2181,6 +2199,9 @@ static void ring_drop(gl_surf *s)
         s->ring_share[i] = s->ring_fence[i] = NULL;
     }
     s->ring_n = 0;
+#ifdef MG_WP81
+    s->producer = NULL;
+#endif
     s->ring_tried = false;
 }
 
@@ -2191,7 +2212,14 @@ static bool ring_make(gl_surf *s)
     int i;
     if (s->ring_tried) return s->ring_n > 0;
     s->ring_tried = true;
-    if (!E.fences || !s->share || s->mutex) {
+    bool fenced = E.fences;
+#ifdef MG_WP81
+    if (!fenced && s->share && !s->mutex) {
+        s->producer = mg_egl_phone_device(E.display);
+        fenced = s->producer != NULL;
+    }
+#endif
+    if (!fenced || !s->share || s->mutex) {
         mg_info("java: a %dx%d window surface's frames are finished at each swap (%s)", s->width, s->height,
                 !E.fences ? "no EGL_KHR_fence_sync" : !s->share ? "no shared texture" : "a keyed mutex");
         return false;
@@ -2225,8 +2253,13 @@ static bool ring_make(gl_surf *s)
     s->ring_cur = 0;
     s->ring_prev = -1;
 #if MG_MOBILE_GRAPHICS
+#ifdef MG_WP81
+    mg_info("java: %dx%d GL window, %d shared textures with %s", s->width, s->height, s->ring_n,
+            s->producer ? "D3D11 event queries" : "EGL fences");
+#else
     mg_info("java: a %dx%d window surface's frames go to the shell in turn from %d shared textures, each once its fence has passed: no swap waits for the GPU",
             s->width, s->height, s->ring_n);
+#endif
 #else
     mg_info("java: a %dx%d window surface's frames go to the shell in turn from %d shared textures, each once its fence has passed",
             s->width, s->height, s->ring_n);
@@ -2262,17 +2295,34 @@ static bool ring_frame(gl_surf *s, gl_ctx *x, layer *l, bool *shown, u64 *finish
     int cur = s->ring_cur, prev = s->ring_prev, next = (cur + 1) % s->ring_n;
     bool active = true, taken = false;
     void *paused;
-    s->ring_fence[cur] = E.create_sync(E.display, 0x30F9 /* EGL_SYNC_FENCE_KHR */, NULL);
-    if (flush) flush();
 #ifdef MG_WP81
-    if (!s->ring_fence[cur]) {
-        ring_drop(s);
-        return false;
-    }
+    if (s->producer) {
+        if ((prev >= 0 && !s->ring_fence[prev]) ||
+            !mg_egl_phone_fence(s->producer, &s->ring_fence[cur], prev < 0 ? NULL : s->ring_fence[prev])) {
+            mg_warn("java: shared frame producer unavailable, switching to readback");
+            ring_drop(s);
+            return false;
+        }
+        *finished = mg_time_monotonic_ns();
+    } else
 #endif
-    *finished = mg_time_monotonic_ns();
+    {
+        s->ring_fence[cur] = E.create_sync(E.display, 0x30F9 /* EGL_SYNC_FENCE_KHR */, NULL);
+        if (flush) flush();
+#ifdef MG_WP81
+        if (!s->ring_fence[cur]) {
+            ring_drop(s);
+            return false;
+        }
+#endif
+        *finished = mg_time_monotonic_ns();
+    }
     if (prev >= 0) {
+#ifdef MG_WP81
+        if (!s->producer && s->ring_fence[prev]) {
+#else
         if (s->ring_fence[prev]) {
+#endif
             /* (A second at the most; EGL_SYNC_FLUSH_COMMANDS_BIT_KHR.) */
 #ifdef MG_WP81
             if (E.client_wait(E.display, s->ring_fence[prev], 1, 1000000000ull) != 0x30F6) {
@@ -2608,6 +2658,14 @@ static bool swap(gl_surf *s, gl_ctx *x)
     l = s->layer;
     if (!l) return true;
     t0 = mg_time_monotonic_ns();
+#ifdef MG_WP81
+    /* Separate time between calls (game, scheduling, initialization)
+       from time spent in readback, composition and the pacing wait. */
+    if (s->last_return && s->stall_reports < 4 && t0 > s->last_return + 100000000ull) {
+        ++s->stall_reports;
+        mg_info("java: GL swap %u arrived %.1f ms after the previous return", s->swaps + 1, (t0 - s->last_return) / 1e6);
+    }
+#endif
     s->swaps++;
     if (trace_surfaces() && t0 - s->traced_at >= TRACE_EVERY) {
         s->traced_at = t0;
@@ -3256,6 +3314,9 @@ static MG_HOSTCB void gl_main(void *arg)
         }
         sw = (i32)((state >> 32) & 0xFFFF);
         sh = (i32)((state >> 16) & 0xFFFF);
+#ifdef MG_WP81
+        phone_render_size(&sw, &sh);
+#endif
         /* (A renderer that draws when asked is asked once: the frame is owed until it is drawn, on a surface made later too.) */
         if (state & FRAME_DRAW) owed = true;
         if (!x) {
@@ -3377,9 +3438,19 @@ static MG_HOSTCB void gl_main(void *arg)
         }
         if (owed) {
 #if MG_MOBILE_GRAPHICS
+#ifdef MG_WP81
+            u64 draw_start = s->swaps < 120 ? mg_time_monotonic_ns() : 0;
+#endif
             owed = false;
             args[0].l = g->gl10;
             if (!mg_dvm_call_virtual(g->renderer, "onDrawFrame", "(Ljavax/microedition/khronos/opengles/GL10;)V", args, NULL)) break;
+#ifdef MG_WP81
+            if (draw_start) {
+                u64 cost = mg_time_monotonic_ns() - draw_start;
+                if (cost > 100000000ull)
+                    mg_info("java: GL startup onDrawFrame %u took %.1f ms", s->swaps + 1, cost / 1e6);
+            }
+#endif
             /* (The renderer may have made another context current: the frame is this one's.) */
             if (!make_current(s, x) && !mg_egl_lost()) break;
             if (!swap(s, x) && mg_egl_lost()) {
