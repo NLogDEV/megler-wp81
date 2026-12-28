@@ -1896,6 +1896,13 @@ static u32 budget_set(u64 live)
 {
     g_live = live;
     g_budget = budget_after(live);
+#ifdef MG_WP81
+    /* Give empty arenas back sooner near the app cap. Leave a small
+       reserve for the allocations that immediately follow a screen change. */
+    const u64 cap = mg_mem_limit();
+    if (cap && cap <= (512ull << 20) && mg_mem_usage() + (48ull << 20) >= cap)
+        return mg_dvm_heap_trim(2ull << 20);
+#endif
     return mg_dvm_heap_trim(2 * g_budget);
 }
 
@@ -3572,6 +3579,17 @@ static bool gc_here(const char *reason, mg_dvm_gc_result *out)
      * as one due to allocation (above): Megler's own Runtime.gc as the memory runs short (AppRunner.memoryShort) stopped
      * Subway Surfers' game threads with the rest.
      */
+#ifdef MG_WP81
+    /* Coalesce with a running cycle instead of blocking the UI for
+       that cycle and then waiting for a second one. */
+    if (!out && !strcmp(reason, "phone trim")) {
+        if (alongside_on() && !mg_dvm_lock_mine() && !t_collecting && cycle_ask()) {
+            hurry();
+            return true;
+        }
+        reason = "System.gc";
+    }
+#endif
     if (!out && !strcmp(reason, "System.gc") && alongside_on() && !mg_dvm_lock_mine() && !t_collecting) {
         u64 seen;
         mg_lock_acquire(&g_cycle_lock);

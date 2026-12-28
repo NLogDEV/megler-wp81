@@ -2345,6 +2345,18 @@ N(Runtime_runFinalization0)
 N(Runtime_gc)
 {
     (void)c;
+#ifdef MG_WP81
+    /* Only the framework's own post-onLowMemory request is advisory.
+       Ordinary calls (including those inside app callbacks) still wait. */
+    mg_dvm_frame *caller = mg_dvm_self()->top;
+    if (caller && caller->m && caller->m->cls && !strcmp(caller->m->cls->name, "java/lang/Runtime"))
+        caller = caller->prev;
+    if (caller && caller->m && caller->m->cls && !strcmp(caller->m->cls->name, "megler/AppRunner") &&
+        !strcmp(caller->m->name, "memoryShort")) {
+        mg_dvm_gc("phone trim", NULL);
+        return;
+    }
+#endif
     mg_dvm_gc("System.gc", NULL);
 }
 /* Native memory a Java object keeps alive (NativeAllocationRegistry registers it so): it counts toward the next collection. */

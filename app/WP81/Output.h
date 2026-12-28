@@ -37,6 +37,8 @@ struct Output {
     bool nonblocking = true;
     unsigned char gpuStreak = 0;
     unsigned retries = 0;
+    unsigned canvasGeneration = 0;
+    bool needsRebuild() const;
     HRESULT submit();
     void uploadFrame();
     static void waitFrame();

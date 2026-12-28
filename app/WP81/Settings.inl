@@ -1,6 +1,6 @@
-    // The launcher is the only writer. Persist both choices together, so
+    // The launcher is the only writer. Persist the choices together, so
     // a tile launch can read them before the runtime or file log starts.
-    enum class Page { Library, Settings, Dns, Log };
+    enum class Page { Library, Settings, Dns, Log, Font };
     Page page = Page::Library;
     using SettingsMap = F::Collections::IMap<HSTRING, IInspectable*>;
     ComPtr<SettingsMap> preferences;
@@ -62,21 +62,18 @@
     void drawSettings() {
         if (page == Page::Settings) {
             ui.label(L"settings",15,40,46,ui.ink());
-            settingRow(L"DNS resolver",providers[settings.provider].label,122);
-            ui.label(settings.provider ? L"Public names use DNS over HTTPS. If the provider fails, the lookup fails."
-                                       : L"Uses the phone’s network settings. Choose a provider to use DNS over HTTPS.",
-                     18,210,16,ui.muted(),324,4);
-            settingRow(L"Log level",logLevels[settings.log],300);
-            ui.label(settings.log > MEGLER_LOG_ERROR ? L"File logging is off. Existing logs stay on the phone."
-                                                  : L"Saved in LocalState\\megler.log. Logs can contain private app details.",
-                     18,388,16,ui.muted(),324,4);
+            settingRow(L"DNS resolver",providers[settings.provider].label,112);
+            settingRow(L"Log level",logLevels[settings.log],219);
+            settingRow(L"App font",settings.segoe ? L"Segoe WP" : L"Android default",326);
+            ui.label(L"These settings also apply to apps opened from Start tiles.",18,419,16,ui.muted(),324,3);
         } else {
             bool dnsPage = page == Page::Dns;
-            ui.label(dnsPage ? L"DNS resolver" : L"log level",15,40,43,ui.ink(),340);
-            unsigned count = dnsPage ? PhoneSettings::providerCount : PhoneSettings::levelCount;
+            bool fontPage = page == Page::Font;
+            ui.label(fontPage ? L"app font" : dnsPage ? L"DNS resolver" : L"log level",15,40,43,ui.ink(),340);
+            unsigned count = fontPage ? 2 : dnsPage ? PhoneSettings::providerCount : PhoneSettings::levelCount;
             for (unsigned i = 0; i < count; ++i) {
                 float y = 117 + 58*i;
-                bool chosen = i == (dnsPage ? settings.provider : settings.log);
+                bool chosen = i == (fontPage ? unsigned(settings.segoe) : dnsPage ? settings.provider : settings.log);
                 auto dot = D2D1::Ellipse(D2D1::Point2F(33,y+25),12,12);
                 ui.brush->SetColor(D2D1::ColorF(ui.ink()));
                 ui.target->DrawEllipse(dot,ui.brush.Get(),2);
@@ -84,9 +81,10 @@
                     ui.brush->SetColor(D2D1::ColorF(ui.highlight()));
                     ui.target->FillEllipse(D2D1::Ellipse(dot.point,7,7),ui.brush.Get());
                 }
-                ui.label(dnsPage ? providers[i].label : logLevels[i],61,y+9,22,chosen ? ui.highlight() : ui.ink(),280);
+                ui.label(fontPage ? (i ? L"Segoe WP" : L"Android default") : dnsPage ? providers[i].label : logLevels[i],61,y+9,22,chosen ? ui.highlight() : ui.ink(),280);
             }
-            ui.label(dnsPage ? L"Providers receive public names over HTTPS. Windows resolves local names and the provider’s hostname."
+            ui.label(fontPage ? L"Use the phone’s Segoe font for standard sans-serif text. Apps can still use their own fonts."
+                     : dnsPage ? L"Providers receive public names over HTTPS. Windows resolves local names and the provider’s hostname."
                              : L"Choose the least detail to save. Info includes performance reports. Debug adds extra detail.",
                      18,119+58*count,16,ui.muted(),324,5);
         }
@@ -98,14 +96,16 @@
         if (x<18 || x>=342) return;
         if (y>=ui.height-77 && y<ui.height-29) { settingsBack(); return; }
         if (page == Page::Settings) {
-            if (y>=152 && y<200) page = Page::Dns;
-            if (y>=330 && y<378) page = Page::Log;
+            if (y>=142 && y<190) page = Page::Dns;
+            if (y>=249 && y<297) page = Page::Log;
+            if (y>=356 && y<404) page = Page::Font;
         } else if (y>=117) {
             unsigned index = unsigned((y-117)/58);
             bool dnsPage = page == Page::Dns;
-            if (index >= (dnsPage ? PhoneSettings::providerCount : PhoneSettings::levelCount)) return;
+            if (index >= (page == Page::Font ? 2 : dnsPage ? PhoneSettings::providerCount : PhoneSettings::levelCount)) return;
             PhoneSettings next = settings;
-            if (dnsPage) next.provider = index;
+            if (page == Page::Font) next.segoe = index != 0;
+            else if (dnsPage) next.provider = index;
             else next.log = index;
             if (FAILED(saveSettings(next))) message = L"Could not save settings. Try again.";
             else settingsBack();

@@ -1,4 +1,29 @@
     Watchdog watchdog;
+    bool tileNotice = false;
+    ComPtr<F::IAsyncOperation<W::UI::Popups::IUICommand*>> tileDialog;
+
+    void showSessionMessage() {
+        // Keep the guest alive. Windows owns the dialog and its dismiss button.
+        if (tileDialog) {
+            ComPtr<IAsyncInfo> info;
+            AsyncStatus status{};
+            if (SUCCEEDED(tileDialog.As(&info)) && SUCCEEDED(info->get_Status(&status)) &&
+                status == AsyncStatus::Started) return;
+            tileDialog.Reset();
+        }
+        promptPress = false;
+        ComPtr<W::UI::Popups::IMessageDialogFactory> factory;
+        ComPtr<W::UI::Popups::IMessageDialog> dialog;
+        HRESULT hr = RoGetActivationFactory(HS(L"Windows.UI.Popups.MessageDialog"), IID_PPV_ARGS(&factory));
+        if (SUCCEEDED(hr)) hr = factory->CreateWithTitle(
+            HS(L"End this session manually. Hold Back, close Megler in the app switcher, then tap the new tile again."),
+            HS(L"One app at a time"), &dialog);
+        if (SUCCEEDED(hr)) hr = dialog->ShowAsync(&tileDialog);
+        // Windows can refuse a second dialog while another prompt is up.
+        tileNotice = FAILED(hr);
+        if (tileNotice) statusBar(false);
+        ui.dirty = true;
+    }
     LONG lastStoreState=Store::Idle;
     bool promptPress=false;
     UINT32 promptPointer=0;
@@ -8,13 +33,13 @@
         return state==Importing&&(lastStoreState==Store::Confirm||lastStoreState==Store::Result)
             &&!session->store.batch.empty();
     }
-    bool modal()const{return (active()||state==Importing)&&(watchdog.alert||lastStoreState>=Store::Preparing);}
+    bool modal()const{return tileNotice || ((active()||state==Importing)&&(watchdog.alert||lastStoreState>=Store::Preparing));}
     void updatePrompt(){
         auto now=GetTickCount64();
         auto st=session->store.state();
         bool prior=watchdog.alert;
         watchdog.check(now,ui.frames,mg_wp81_input_polls(),
-            st>=Store::Preparing||session->guestPicker.current()!=GuestPicker::Idle||showingStartup);
+            tileNotice||st>=Store::Preparing||session->guestPicker.current()!=GuestPicker::Idle||showingStartup);
         if(st!=lastStoreState||prior!=watchdog.alert){
             lastStoreState=st;ui.dirty=true;promptPress=false;reviewIndex=0;
             if(modal()){
@@ -41,6 +66,11 @@
     }
     void promptAction(bool left){
         promptPress=false;
+        if (tileNotice) {
+            tileNotice = false;
+            ui.dirty = true;
+            return;
+        }
         if(lastStoreState==Store::Confirm){
             session->store.answer(left);
             lastStoreState=Store::Working;
@@ -53,6 +83,7 @@
     }
     int promptHit(float x,float y)const{
         if(x<18||x>=342)return -1;
+        if (tileNotice) return y>=ui.height-77 && y<ui.height-29 ? 0 : -1;
         if(reviewing()&&y>=ui.height-137&&y<ui.height-89){
             if(x<174)return 2;
             if(x>=186)return 3;
@@ -102,7 +133,12 @@
     }
     void drawPrompt(){
         auto& s=session->store;
-        if(watchdog.alert){
+        if (tileNotice) {
+            ui.label(L"session open",15,46,38,ui.ink(),334);
+            ui.label(L"Only one app can run at a time. End this session manually by closing Megler in the phone’s app switcher, then tap the new tile again.",
+                     18,148,20,ui.ink(),324,10);
+            command(L"ok",18,ui.height-77,324);
+        } else if(watchdog.alert){
             ui.label(L"not responding",15,46,39,ui.ink(),334);
             ui.label(session->report.title,18,120,23,ui.highlight(),324,2);
             ui.label(watchdog.seen?L"The app stopped responding. Wait a little longer or close Megler. Unsaved changes may be lost.":
@@ -126,40 +162,4 @@
             ui.label(s.notice,18,135,20,ui.ink(),324,10);
             command(L"done",18,ui.height-77,324);
         }
-    }
-    UriLaunch returning;
-    ULONGLONG handoffAt=0;
-    wstring deferredTile;
-    wstring ticket()const{return dataDir+L"\\next-tile.txt";}
-    void switchTo(const wstring& key){
-        if(!tileKey(key)||returning)return;
-        if(active()&&key==session->tile)return;
-        if(session->store.busy()){deferredTile=key;return;}
-        if(!replaceText(ticket(),std::to_string(GetTickCount64())+" "+utf8(key)))return;
-        // Once megler_run owns this process, do not recycle it for a second APK.
-        if(megler_running())megler_stop();
-        if(logFile!=INVALID_HANDLE_VALUE)FlushFileBuffers(logFile);
-        handoffAt=GetTickCount64();
-        if(FAILED(launchUri(L"megler81switch:next",returning)))closed=true;
-    }
-    void takeTicket(){
-        auto data=Entry::read(ticket(),80);
-        if(data.empty())return;
-        DeleteFileW(ticket().c_str());
-        data.push_back(0);
-        auto text=wide((char*)data.data());
-        auto pos=text.find(L' ');
-        if(pos==wstring::npos)return;
-        auto key=text.substr(pos+1);
-        auto stamp=_wcstoui64(text.c_str(),nullptr,10);
-        if(tileKey(key)&&GetTickCount64()-stamp<120000){
-            pendingTile=key;openTile();
-        }
-    }
-    void pollHandoff(){
-        ComPtr<IAsyncInfo> info;
-        AsyncStatus status=Started;
-        if(!visible||suspended||GetTickCount64()-handoffAt>4000||FAILED(returning.As(&info))||
-           FAILED(info->get_Status(&status))||status!=Started)closed=true;
-        else Sleep(10);
     }

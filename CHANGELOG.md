@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Test build 0.2.0.5
+
+- Deploy one APPX. Opening a different Start tile gives [manual switching instructions](docs/WP81.md#switch-or-close) and keeps the current session open.
+- Select [Segoe WP](docs/WP81.md#app-font) for Android sans-serif text, or keep the Android default.
+- Preserve small glyphs during delayed drawing and limit queued swipe positions in Facebook Lite.
+- Rebuild the display after GPU loss. Reuse small textures and compose OpenGL layers on the GPU even on supported phones without texture sharing.
+- Let the collector handle low-memory notifications in the background and return empty heap arenas sooner near the phone’s memory cap.
+
+### Earlier test builds
+
 - Choose [DNS over HTTPS and log detail](docs/WP81.md#dns-and-logs) in the launcher. Settings also apply to Start tiles.
 - Overlap ES2 frame readback with rendering on supported GPUs, smooth late frames and support GPU conversion of H.264 420O video.
 - Clean up runtime state when threads exit and cache the phone’s DNS server list for one second.
@@ -22,9 +32,9 @@
 
 - **Store installs** — Approve APK or split APK requests inside Megler. Check the package ID before updating.
 - **Unresponsive apps** — Choose **wait** or **close** if startup stalls or an app stops responding to touch.
-- **Start tiles** — Install Megler Switch alongside Megler to open another pinned app in a fresh session.
+- **Start tiles** — Added an optional companion for switching apps. Removed in test build 0.2.0.5.
 - **Delete app** — Removing the last copy now clears private data and caches. The original APK and shared downloads stay.
-- **Packaging** — Both ARM packages ship unsigned. See [signing instructions](docs/BUILD.md#signing).
+- **Packaging** — ARM builds ship unsigned. See [signing instructions](docs/BUILD.md#signing).
 
 ## 0.1.957.30
 

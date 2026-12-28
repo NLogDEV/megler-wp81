@@ -10,18 +10,18 @@ Start in [App.cpp](../app/WP81/App.cpp) for the phone UI or [megler.h](../core/i
 | --- | --- |
 | Launcher, installs and updates | [Launcher.inl](../app/WP81/Launcher.inl) draws the library. [Import.inl](../app/WP81/Import.inl) handles the file picker. [Store.h](../app/WP81/Store.h) stages and installs packages. |
 | APKs, splits and bundles | [core/src/apk](../core/src/apk) reads manifests, resources, icons and archives. |
-| Session and Start tiles | [PhoneSession.h](../app/WP81/PhoneSession.h) holds session rules. [Handoff.cpp](../app/WP81/Handoff.cpp) runs in the optional Megler Switch package. |
+| Session and Start tiles | [PhoneSession.h](../app/WP81/PhoneSession.h) holds session rules. [SessionUI.inl](../app/WP81/SessionUI.inl) shows the manual close prompt when another app is already running. |
 | Android startup | [mg_run.c](../core/src/run/mg_run.c) selects the driver. [mg_java.c](../core/src/drivers/mg_java.c) loads the phone overrides and starts Java apps. |
 | Java speed and memory | [core/src/dvm](../core/src/dvm) contains the interpreter, JIT, heap and garbage collector. |
 | Native libraries | [elf](../core/src/elf) and [ld](../core/src/ld) load libraries. [arm](../core/src/arm) handles ARM code. [bionic](../core/src/bionic) and [ndk](../core/src/ndk) implement Android interfaces. |
-| Settings | [Settings.inl](../app/WP81/Settings.inl) saves [PhoneSettings.h](../app/WP81/PhoneSettings.h) values in LocalSettings. [DnsOverHttps.inl](../app/WP81/DnsOverHttps.inl) sends HTTPS requests. [PhoneDns.h](../app/WP81/PhoneDns.h) checks DNS replies. |
+| Settings | [Settings.inl](../app/WP81/Settings.inl) saves [PhoneSettings.h](../app/WP81/PhoneSettings.h) values in LocalSettings, including the Segoe WP preference. [DnsOverHttps.inl](../app/WP81/DnsOverHttps.inl) sends HTTPS requests. [PhoneDns.h](../app/WP81/PhoneDns.h) checks DNS replies. |
 | Device state | [DeviceState.inl](../app/WP81/DeviceState.inl) reads the calendar and battery. [PhoneBattery.h](../app/WP81/PhoneBattery.h) maps discharge estimates to Android status values. |
 | Windows services | [mg_host_win32.c](../core/src/host/mg_host_win32.c) implements memory, threads and files. [mg_host_win32_sockets.inc](../core/src/host/mg_host_win32_sockets.inc) handles sockets. |
 
 ## Follow a frame
 
-- **Canvas and text** pass through [mg_java_gfx.c](../core/src/drivers/mg_java_gfx.c) to [GfxHost.cpp](../app/Megler/player/GfxHost.cpp) for Direct2D and DirectWrite.
-- **OpenGL ES** uses [mg_java_gl.c](../core/src/drivers/mg_java_gl.c) and [mg_egl.c](../core/src/ndk/mg_egl.c). TextureView and SurfaceView can share ANGLE textures. For SurfaceView, the shell combines the last GL frame and Android views on the GPU. If sharing fails, managed ES2 can alternate two pixel pack buffers for CPU composition. Other paths read synchronously.
+- **Canvas and text** pass through [mg_java_gfx.c](../core/src/drivers/mg_java_gfx.c) to [GfxHost.cpp](../app/Megler/player/GfxHost.cpp) for Direct2D and DirectWrite. Recorded glyphs share small immutable bitmap pages.
+- **OpenGL ES** uses [mg_java_gl.c](../core/src/drivers/mg_java_gl.c) and [mg_egl.c](../core/src/ndk/mg_egl.c). TextureView and SurfaceView can share ANGLE textures. For SurfaceView, the shell combines the last GL frame and Android views on the GPU. Without sharing, [the phone upload callback](../core/include/megler_wp81_graphics.h) copies the completed layer into a reusable GPU bitmap. Managed ES2 can alternate two pixel pack buffers. CPU composition remains available if the shell refuses a frame.
 - **Video** uses [MediaHost.cpp](../app/Megler/player/MediaHost.cpp) for MediaPlayer files and [CodecHost.cpp](../app/Megler/player/CodecHost.cpp) for MediaCodec packets. [PhoneAvc.h](../app/WP81/PhoneAvc.h) provides the software H.264 fallback. [PhoneAvcRecovery.h](../app/WP81/PhoneAvcRecovery.h) bounds the compressed data retained for recovery if GPU conversion fails.
 - **Display** ends in [Output.cpp](../app/WP81/Output.cpp). Only the view thread presents the swap chain. [PhoneDisplay.h](../app/WP81/PhoneDisplay.h) handles rotation and repairs partial CPU frames. Never assume a newly flipped buffer holds the previous screen.
 
@@ -29,7 +29,7 @@ Start in [App.cpp](../app/WP81/App.cpp) for the phone UI or [megler.h](../core/i
 
 [package.py](../app/WP81/package.py) pulls the pinned 0.1.0.957 ARM runtime and ANGLE, then adds the phone binaries and `phone-*.dex` overrides. Editing [framework sources](../core/framework-overlay) alone does not change the installed app. [Rebuild the affected overlay](BUILD.md#framework-overlays) and verify its hash.
 
-The fork reuses three hosts from [app/Megler/player](../app/Megler/player). The other platform shells, [ANGLE patches](../angle) and [Mesa drivers](../drivers) are upstream resources. Generated ARM objects and both unsigned packages go in `build/wp81/`.
+The fork reuses three hosts from [app/Megler/player](../app/Megler/player). The other platform shells, [ANGLE patches](../angle) and [Mesa drivers](../drivers) are upstream resources. Generated ARM objects and the unsigned APPX go in `build/wp81/`.
 
 ## Upstream compatibility
 

@@ -5099,6 +5099,25 @@ static bool java_start(const megler_run_config *config, const mg_apk_info *info)
 static void push_event(int phase, int id, i32 x, i32 y)
 {
     mg_lock_acquire(&J.lock);
+#ifdef MG_WP81
+    /* Facebook Lite can spend an entire frame handling a backlog of
+       intermediate pointer positions. Preserve the first sample and
+       the two most recent for fling velocity. Never cross another
+       finger, a gesture boundary or a non-motion event. */
+    if (phase == EV_MOVE && J.nevents >= 3 && mg_java_facebook_lite()) {
+        i32 *tail = J.events + 4 * (J.nevents - 3);
+        if (tail[0] == EV_MOVE && tail[4] == EV_MOVE && tail[8] == EV_MOVE &&
+            tail[1] == id && tail[5] == id && tail[9] == id) {
+            memcpy(tail + 4, tail + 8, 4 * sizeof(i32));
+            J.event_ms[J.nevents - 2] = J.event_ms[J.nevents - 1];
+            tail[10] = x;
+            tail[11] = y;
+            J.event_ms[J.nevents - 1] = mg_time_monotonic_ns() / 1000000u;
+            mg_lock_release(&J.lock);
+            return;
+        }
+    }
+#endif
     if (J.nevents == MAX_EVENTS && (phase == EV_MOVE || (phase == EV_MOUSE && id == MEGLER_MOUSE_HOVER))) {
         /* A full queue means the main thread is busy: a move can be lost, what ends a gesture cannot. */
         mg_lock_release(&J.lock);
@@ -5484,5 +5503,6 @@ const mg_driver mg_driver_java = { "java", java_start, java_touch, java_key, jav
 
 #ifdef MG_WP81
 /* The shell probes this after a touch. An idle screen alone is not a hang. */
+bool mg_java_facebook_lite(void) { return !strcmp(J.package, "com.facebook.lite"); }
 unsigned mg_wp81_input_polls(void) { return (unsigned)mg_atomic_add(&J.stats.polls, 0); }
 #endif

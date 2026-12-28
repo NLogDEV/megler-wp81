@@ -58,18 +58,11 @@ def build(args):
         subprocess.run(flags + mode + ['/Fo' + str(obj), str(src)], check=True)
         return f'"{obj}"\n'
 
-    # The return app is a separate process and package, with no Android runtime.
-    helper=compile_one(HOST/'Handoff.cpp').strip().strip('"')
     print(f'Compiling {len(sources)} files for Windows Phone 8.1 ARM', flush=True)
     with ThreadPoolExecutor(args.jobs) as pool:
         rsp = OUT / 'link.rsp'
         rsp.write_text(''.join(pool.map(compile_one, sources)), encoding='utf-8')
     ignore = 'kernel32 user32 advapi32 ole32 oleaut32 shell32 gdi32 uuid runtimeobject'
-    subprocess.run([args.link,helper,'/out:'+str(OUT/'Handoff.exe'),
-                    '/appcontainer','/subsystem:windows,6.03','/machine:arm',
-                    '/dynamicbase','/nxcompat','/manifest:no','/opt:ref','/opt:icf',
-                    *('/nodefaultlib:'+n+'.lib' for n in ignore.split()),
-                    'windowsapp.lib','onecoreuap.lib'],check=True)
     # The SDK umbrella libraries also provide XAudio2Create, from 2.9.
     subprocess.run([args.link, '@' + str(rsp), '/out:' + str(OUT / 'Megler.exe'),
                     '/map:' + str(OUT / 'Megler.map'),

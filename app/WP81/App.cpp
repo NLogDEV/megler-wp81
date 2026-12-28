@@ -3,6 +3,7 @@
 #include "Keyboard.h"
 #include "PhoneSession.h"
 extern "C" unsigned mg_wp81_input_polls(void);
+#include "../../core/include/megler_wp81_graphics.h"
 extern "C" {
 #include "../../core/src/apk/mg_apk.h"
 }
@@ -25,6 +26,7 @@ extern "C" {
 #include <windows.applicationmodel.activation.h>
 #include <windows.phone.ui.input.h>
 #include <windows.ui.input.h>
+#include <windows.ui.popups.h>
 #include <windows.storage.pickers.h>
 #include <windows.data.json.h>
 #include <windows.system.h>
@@ -253,7 +255,6 @@ struct Report {
 #include "Library.h"
 #include "GuestPicker.h"
 #include "Store.h"
-#include "LaunchUri.h"
 
 // megler_run owns its threads until process exit. Give callbacks process
 // lifetime too, and never recycle the runtime for a second APK.
@@ -330,6 +331,7 @@ struct Session {
         auto& gfx = megler::app::GfxHost::shared();
         gfx.setDrawing(megler::app::GfxHost::Drawing::graphicsProcessor);
         gfx.setLog([](const char* line, void*) { logLine(1, line, nullptr); }, nullptr);
+        gfx.usePhoneFont(settings.segoe);
         cfg.gfx = gfx.callbacks();
         // Video stays inside its view. A standalone native window does
         // not participate in SurfaceView composition.
@@ -479,22 +481,22 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             message = L"Windows closed the Android session. Reopen the app to pick again.";
             return S_OK;
         }
-        ComPtr<A::Activation::IProtocolActivatedEventArgs> protocol;
-        if(SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&protocol)))){
-            if(state==Ready||state==Scanning)takeTicket();
-            return S_OK;
-        }
         ComPtr<A::Activation::ILaunchActivatedEventArgs> launched;
         if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&launched)))) {
             HString id;
             CHECK(launched->get_TileId(id.GetAddressOf()));
             wstring key = id.Get() ? id.GetRawBuffer(nullptr) : L"";
             if(tileKey(key)){
-                if(active()||state==Finished){switchTo(key);return S_OK;}
-                DeleteFileW(ticket().c_str());
+                if (active() || state == Finished) {
+                    if (state == Finished || key != session->tile) {
+                        if (state == Playing) cancelTouches();
+                        showSessionMessage();
+                    }
+                    return S_OK;
+                }
                 pendingTile = key;
                 openTile();
-            }else if(state==Ready||state==Scanning)takeTicket();
+            }
             return S_OK;
         }
         if(tileOp||(state!=Ready&&state!=Scanning))return S_OK;
@@ -511,9 +513,6 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         if (active() && device.battery && GetTickCount64() >= device.nextSample) device.sample();
         if(state==Importing){updatePrompt();return;}
         if(active()){
-            if(!deferredTile.empty()&&!session->store.busy()){
-                wstring next;next.swap(deferredTile);switchTo(next);return;
-            }
             updatePrompt();
         }
         if (active() && !ui.frames&&!watchdog.seen) {
@@ -721,6 +720,27 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             ui.dirty=true;
         }
     }
+    // Only the view thread releases the CoreWindow chain. The producer
+    // detaches its target under the frame lock inside Output::create.
+    ULONGLONG rebuildAt = 0;
+    unsigned rebuildFailures = 0;
+    void rebuildDisplay(HRESULT failure) {
+        if (FAILED(failure) && ui.deviceLock)
+            megler::app::GfxHost::shared().deviceFailed("phone present", failure, ui.device.Get());
+        if (state == Ready) for (auto& e : catalog.items) e.icon.Reset();
+        HRESULT hr = ui.create(window.Get());
+        if (FAILED(hr)) {
+            // A CoreWindow may still be releasing the retired chain.
+            logLine(MEGLER_LOG_WARN, "phone: retrying display creation", nullptr);
+            if (++rebuildFailures >= 5) closed = true;
+            rebuildAt = GetTickCount64() + 50 * rebuildFailures;
+            return;
+        }
+        rebuildAt = rebuildFailures = 0;
+        mg_wp81_redraw();
+        logLine(MEGLER_LOG_INFO, ui.deviceLock ? "phone: restored shared display" :
+                                               "phone: restored separate display", nullptr);
+    }
     void paint() {
         if (state == Playing && ui.frames && !modal()) {
             if (session->safeStart) ui.nonblocking = false;
@@ -739,9 +759,8 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 session->keyboard.draw(ui, session->rotation & 1 ? 360 : ui.height);
                 ui.target->SetTransform(D2D1::Matrix3x2F::Identity());
             }
-            if (SUCCEEDED(ui.present(session->keyboard.visible))) return;
-            ui = Output{};
-            if (FAILED(ui.create(window.Get()))) closed = true;
+            HRESULT hr = ui.present(session->keyboard.visible);
+            if (FAILED(hr)) rebuildDisplay(hr);
             return;
         }
         ui.target->BeginDraw();
@@ -749,7 +768,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         if (state == Ready) drawLibrary();
         else {
             ui.label(L"MEGLER",18,24,15,ui.ink());
-            ui.label(L"0.2.0.4",253,24,14,ui.muted(),90);
+            ui.label(L"0.2.0.5",253,24,14,ui.muted(),90);
             if(modal())drawPrompt();
             else if(active()&&watchdog.seen&&!ui.frames)ui.label(L"Waiting for the app…",18,140,24,ui.ink());
             else if (state == Finished || showingStartup) {
@@ -771,11 +790,8 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                          L"Starting app…", 20, 160, 20, ui.ink());
             }
         }
-        if (FAILED(ui.present())) {
-            if (state == Ready) for (auto& e : catalog.items) e.icon.Reset();
-            ui = Output{};
-            if (FAILED(ui.create(window.Get()))) closed = true;
-        }
+        HRESULT hr = ui.present();
+        if (FAILED(hr)) rebuildDisplay(hr);
     }
     struct Sample { UINT64 time; F::Point pt; };
     std::vector<Sample> history;
@@ -892,7 +908,6 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 boolean shown = false;
                 e->get_Visible(&shown);
                 visible = shown;
-                if(returning)return S_OK;
                 watchdog.reset(GetTickCount64());
                 if (shown && canRun) ui.readTheme();
                 if (!shown) { tracking = false; ui.retries = 0; }
@@ -953,7 +968,6 @@ public:
         CHECK(app->add_Suspending(Callback<F::IEventHandler<A::SuspendingEventArgs*>>(
             [this](IInspectable*, A::ISuspendingEventArgs*) -> HRESULT {
                 suspended = true;
-                if(returning)return S_OK;
                 if (state == Playing) {
                     cancelTouches();
                     megler_set_paused(true);
@@ -968,7 +982,6 @@ public:
         return app->add_Resuming(Callback<F::IEventHandler<IInspectable*>>(
             [this](IInspectable*, IInspectable*) -> HRESULT {
                 suspended = false;
-                if(returning)return S_OK;
                 watchdog.reset(GetTickCount64());
                 if (canRun) ui.readTheme();
                 if (active()) device.sample();
@@ -993,17 +1006,18 @@ public:
         ComPtr<U::ICoreDispatcher> dispatcher;
         CHECK(window->get_Dispatcher(&dispatcher));
         while (!closed) {
-            CHECK(dispatcher->ProcessEvents(returning||(visible && !suspended) ? U::CoreProcessEventsOption_ProcessAllIfPresent :
+            CHECK(dispatcher->ProcessEvents(visible && !suspended ? U::CoreProcessEventsOption_ProcessAllIfPresent :
                                                       U::CoreProcessEventsOption_ProcessOneAndAllPending));
-            if(returning){pollHandoff();continue;}
             if (!visible || suspended || closed) continue;
+            if (rebuildAt || ui.needsRebuild()) {
+                if (GetTickCount64() < rebuildAt) Sleep(10);
+                else rebuildDisplay(S_OK);
+                continue;
+            }
             if (ui.retries) {
                 Sleep(1);
-                if (FAILED(ui.submit())) {
-                    if (state == Ready) for (auto& e : catalog.items) e.icon.Reset();
-                    ui = Output{};
-                    if (FAILED(ui.create(window.Get()))) closed = true;
-                }
+                HRESULT hr = ui.submit();
+                if (FAILED(hr)) rebuildDisplay(hr);
                 continue;
             }
             tick();

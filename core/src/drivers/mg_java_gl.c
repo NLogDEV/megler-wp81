@@ -13,6 +13,11 @@
  */
 #include "../artvm/mg_artvm.h"
 #include "mg_java_gl.h"
+#ifdef MG_WP81
+#include "../../include/megler_wp81_graphics.h"
+static mg_phone_upload phone_upload;
+void mg_wp81_set_gl_upload(mg_phone_upload upload) { phone_upload = upload; }
+#endif
 #include "mg_java_gfx.h"
 
 #include <stdio.h>
@@ -825,7 +830,7 @@ static struct {
     mg_java_show_fn show;
     i32 width, height;
     bool used;                         /* a window surface has been made: the views' picture is kept from then on */
-    int shell;                         /* 1: the shell composes the window (megler_gfx_host.gl_frame); -1: it is composed here */
+    int shell;                         /* 1: shared texture, 2: uploaded layer, -1: CPU composition */
     u8 *views, *out;                   /* the views' last picture and the window as composed: width x height, rows top first */
     bool have_views, shown_whole;
     bool views_empty;                  /* the views' picture is stop_shell's empty one: their next picture is taken whole */
@@ -892,6 +897,15 @@ static void use_window(void)
                 "on the graphics processor (the surfaces' textures shared, nothing read back)");
         return;
     }
+#ifdef MG_WP81
+    else if (phone_upload && g_shell && g_shell->gl_place && g_shell->present && !E.share) {
+        /* Keep the views on the GPU even when ANGLE cannot export a
+           texture. Only the completed GL layer crosses the CPU. */
+        C.shell = 2;
+        mg_info("java: the app draws with EGL on a view: from now on its window is composed by the shell (uploaded GL layers)");
+        return;
+    }
+#endif
     C.shell = -1;
     compose_here();
     mg_info("java: the app draws with EGL on a view: from now on its window is composed here, the views over OpenGL's frames%s",
@@ -2275,6 +2289,17 @@ static void show_readback(gl_surf *s, gl_ctx *x, layer *l, u64 t0, u64 t1)
     /* (Composing and showing make no call of OpenGL ES: not in the display's turn.) */
     paused = mg_egl_turn_pause();
     mg_lock_acquire(&g_window_lock);
+#ifdef MG_WP81
+    if (l->active && C.shell == 2) {
+        if (phone_upload(layer_index(l), s->pixels, s->width, s->height, x->bgra == 1)) {
+            shown = C.have_views && l->placed && l->w > 0 && l->h > 0;
+            t2 = mg_time_monotonic_ns();
+            goto recorded;
+        }
+        /* Keep the current pixels for the CPU fallback on this very swap. */
+        stop_shell();
+    }
+#endif
     if (l->active) {
         /* The frame just read is the layer's now; the layer's last one is where the next is read to. */
         u8 *spare = l->frame;
@@ -2302,6 +2327,9 @@ static void show_readback(gl_surf *s, gl_ctx *x, layer *l, u64 t0, u64 t1)
             shown = true;
         }
     }
+#ifdef MG_WP81
+recorded:
+#endif
     if (!shown) t2 = mg_time_monotonic_ns();
     t3 = mg_time_monotonic_ns();
     record_swap(t0, t1, t2, t3, shown);
@@ -2356,7 +2384,7 @@ static bool swap(gl_surf *s, gl_ctx *x)
 #if MG_MOBILE_GRAPHICS
         t0 = mg_time_monotonic_ns();
     }
-    if (C.shell > 0) {
+    if (C.shell == 1) {
         u64 finished;
         /* (The first swap asks for the shared texture, the way the ring is made: from the second on, the ring where there is one.) */
         bool done = s->ring_n || (s->share_asked && ring_make(s)) ? ring_frame(s, x, l, &shown, &finished) : shell_frame(s, l, &shown, &finished);
@@ -2364,7 +2392,7 @@ static bool swap(gl_surf *s, gl_ctx *x)
         if (mg_egl_lost()) return false;
         t0 = mg_time_monotonic_ns();
     }
-    if (C.shell > 0) {
+    if (C.shell == 1) {
         u64 finished;
         query_surface_share(s);
         bool done = s->ring_n || ring_make(s) ? ring_frame(s, x, l, &shown, &finished) : shell_frame(s, l, &shown, &finished);

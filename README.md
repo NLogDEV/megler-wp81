@@ -26,8 +26,10 @@ Run compatible Android APKs on an ARM Windows Phone 8.1 device. This experimenta
 ## Get started
 
 1. Use an ARM phone with Windows Phone 8.1 and [VCLibs 12](docs/WP81.md#first-run) with developer & bootloader unlocked.
-2. Deploy the app using CMDInjector or Windows Phone Application Deployment app. Install **Megler Switch** for automatic switching between Start tiles.
+2. Deploy the Megler APPX using CMDInjector or Windows Phone Application Deployment.
 3. Open Megler and select **+ add app** to import an APK.
+
+To change apps, hold Back, close Megler in the app switcher and tap the other tile. Tapping a different tile during a session leaves your app running.
 
 > [!IMPORTANT]
 > Only use trusted APKs. Apps share Megler’s storage and permissions. Deleting the last copy of an app now erases its private data.
@@ -35,7 +37,7 @@ Run compatible Android APKs on an ARM Windows Phone 8.1 device. This experimenta
 ## What works
 
 - Windows Phone launcher, Start tiles, file picker, hardware Back and paged crash reports
-- System theme, reduced motion, rotation lock and fullscreen video rotation
+- System theme, optional [Segoe WP app font](docs/WP81.md#app-font), reduced motion and fullscreen video rotation
 - Experimental store installs, including split APKs, with a confirmation prompt
 - [Install multiple APKs, split sets and bundles](docs/WP81.md#import-from-your-phone) from **+ add app** since 0.2.0.1
 

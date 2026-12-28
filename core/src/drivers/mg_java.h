@@ -112,6 +112,9 @@ int mg_mcodec_gpu_decodes(int kind);
  * properties, the user's props.txt to go over them.
  */
 void mg_java_compat_decide(const char *package, int min_sdk);
+#ifdef MG_WP81
+bool mg_java_facebook_lite(void);
+#endif
 const char *mg_java_compat_name(void);
 int mg_java_compat_sdk(void);
 void mg_java_compat_props_each(void (*fn)(const char *name, const char *value, void *user), void *user);

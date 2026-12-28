@@ -136,6 +136,9 @@
 #include "mg_nfc_standin.h"
 #include "mg_codec_standin.h"
 #include "mg_gfx_standin.h"
+#ifdef MG_WP81
+#include "../include/megler_wp81_graphics.h"
+#endif
 #include "mg_gfx_record.h"
 #include "mg_gl_standin.h"
 #include "mg_tests.h"
@@ -472,6 +475,40 @@ static void gl_compose(void)
 static bool g_angle_on;                /* MG_JAVA_ANGLE: AT.on, below */
 static bool angle_gl_frame(int layer, void *share_handle, int width, int height);
 
+static bool copy_layer(int layer, const void *rgba, int w, int h, bool bgra, void *share_handle)
+{
+    mg_lock_acquire(&GL.lock);
+    GL.used = true;
+    if (GL.layers[layer].fw != w || GL.layers[layer].fh != h) {
+        free(GL.layers[layer].frame);
+        GL.layers[layer].frame = (u8 *)mg_alloc((size_t)w * (size_t)h * 4);
+        GL.layers[layer].fw = w;
+        GL.layers[layer].fh = h;
+    }
+    memcpy(GL.layers[layer].frame, rgba, (size_t)w * (size_t)h * 4);
+    if (share_handle) mg_gl_standin_keyed(share_handle, false);
+    if (bgra) {
+        u8 *dst = GL.layers[layer].frame;
+        for (int i = 0; i < w * h; ++i, dst += 4) {
+            u8 b = dst[0];
+            dst[0] = dst[2];
+            dst[2] = b;
+        }
+    }
+    if (GL.layers[layer].w > 0) gl_compose();
+    mg_lock_release(&GL.lock);
+    mg_atomic_add(&GL.frames, 1);
+    return true;
+}
+
+#ifdef MG_WP81
+static bool upload_layer(int layer, const void *pixels, int w, int h, bool bgra)
+{
+    if (GL.refuse || layer < 0 || layer >= GL_LAYERS) return false;
+    return copy_layer(layer, pixels, w, h, bgra, NULL);
+}
+#endif
+
 static MEGLER_CB bool gl_frame(void *user, int layer, void *share_handle, int width, int height)
 {
     const u8 *rgba;
@@ -491,20 +528,7 @@ static MEGLER_CB bool gl_frame(void *user, int layer, void *share_handle, int wi
         mg_atomic_add(&GL.unlocked, 1);
         return false;
     }
-    mg_lock_acquire(&GL.lock);
-    GL.used = true;
-    if (GL.layers[layer].fw != w || GL.layers[layer].fh != h) {
-        free(GL.layers[layer].frame);
-        GL.layers[layer].frame = (u8 *)mg_alloc((size_t)w * (size_t)h * 4);
-        GL.layers[layer].fw = w;
-        GL.layers[layer].fh = h;
-    }
-    memcpy(GL.layers[layer].frame, rgba, (size_t)w * (size_t)h * 4);
-    mg_gl_standin_keyed(share_handle, false);
-    if (GL.layers[layer].w > 0) gl_compose();
-    mg_lock_release(&GL.lock);
-    mg_atomic_add(&GL.frames, 1);
-    return true;
+    return copy_layer(layer, rgba, w, h, false, share_handle);
 }
 
 static MEGLER_CB void gl_place(void *user, int layer, int x, int y, int width, int height, int flags)
@@ -2145,6 +2169,9 @@ static bool start(const char *apk, const char *android_root)
     cfg.gfx.present = present_canvas;
     cfg.gfx.gl_frame = gl_frame;
     cfg.gfx.gl_place = gl_place;
+#ifdef MG_WP81
+    mg_wp81_set_gl_upload(getenv("MG_TEST_UPLOAD") ? upload_layer : NULL);
+#endif
     /* With ANGLE itself (MG_JAVA_ANGLE), pictures kept on the graphics processor, as a phone's shell keeps them. */
     if (AT.on) {
         cfg.gfx.texture_frame = angle_texture_frame;
@@ -7196,6 +7223,9 @@ static int run_gl(void)
      */
     say("  the window composed by %s: %d frames handed to the shell, %d places told, %d pictures composed there", GL.refuse ? "the core" : "the shell",
         (int)GL.frames, (int)GL.places, (int)GL.composed);
+#ifdef MG_WP81
+    if (getenv("MG_TEST_UPLOAD")) CHECK(find_line("by the shell (uploaded GL layers)", 0) >= 0);
+#endif
     if (GL.refuse) CHECK(find_line("java: the shell did not take an OpenGL ES frame", 0) >= 0 && GL.composed == 0);
     else CHECK(find_line("java: the app draws with EGL on a view: from now on its window is composed by the shell", 0) >= 0 && GL.frames > 0 && GL.places > 0 && GL.composed > 0);
 #ifdef MG_WP81

@@ -103,22 +103,16 @@ def verify(package, directories):
         manifest = ET.fromstring(z.read('AppxManifest.xml'))
         require(manifest.findtext('.//{*}OSMinVersion') == '6.3.1', 'Wrong target OS')
         require(manifest.find('{*}Identity').get('ProcessorArchitecture') == 'arm', 'Wrong target architecture')
-        helper=manifest.find('{*}Identity').get('Name')=='Megler.Handoff81'
-        exe='Handoff.exe' if helper else 'Megler.exe'
-        require(manifest.find('.//{*}Application').get('Executable')==exe,'Wrong host')
-        require(manifest.find('.//{*}Protocol').get('Name')==('megler81switch' if helper else 'megler81return'),'Wrong protocol')
+        exe = 'Megler.exe'
+        require(manifest.find('{*}Identity').get('Name') == 'Megler.Phone81', 'Wrong identity')
+        apps = manifest.findall('.//{*}Application')
+        require(len(apps) == 1 and apps[0].get('Executable') == exe, 'Expected a single Megler host')
+        require(manifest.find('.//{*}Protocol') is None, 'Unexpected protocol registration')
         for element in manifest.iter():
             for key, value in element.attrib.items():
                 if key.endswith('Logo') or key == 'Image':
                     require(value in names, 'Missing asset ' + value)
         require(manifest.findtext('.//{*}Logo') in names, 'Missing store logo')
-        if helper:
-            require(not manifest.findall('.//{*}Capability'), 'Helper should not need capabilities')
-            image=pefile.PE(data=z.read(exe),fast_load=True)
-            require(image.FILE_HEADER.Machine==0x1c4 and image.OPTIONAL_HEADER.DllCharacteristics&0x1000,'Wrong helper architecture')
-            if directories:check_imports({exe.lower():image},directories)
-            print('Helper package checks passed')
-            return
         extensions = {e.text for e in manifest.findall('.//{*}FileType')}
         require({'.apk', '.apks', '.xapk', '.apkm'} <= extensions, 'Missing Android file associations')
         framework = b''.join(z.read(n) for n in names.values()

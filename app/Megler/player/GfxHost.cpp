@@ -432,6 +432,9 @@ struct State {
     Ref<IDWriteFontCollection> systemFonts;
     std::wstring locale;
     Typeface* defaultFace = nullptr;
+#ifdef MG_WP81
+    Typeface* phoneFace = nullptr;
+#endif
     /// A render target of one pixel: brushes and bitmaps that several
     /// canvases use (a shader's) are made by it. Software render targets of
     /// one factory share what they make.
@@ -6516,14 +6519,21 @@ std::atomic<uint64_t> keptBudgetNow{keptBudget};
 void makeRoomForKept(uint64_t bytes) {
     State& s = G();
     const uint64_t budget = keptBudgetNow.load(std::memory_order_relaxed);
-    while (s.keptBytes + bytes > budget && (!s.kept.empty() || !s.tinted.empty())) {
+    // Small icons cost driver resources too. Bound their count, and
+    // spare recently used small textures when a large photo arrives.
+    auto age = [&](const Kept& item) {
+        const uint64_t n = s.keptClock - item.used;
+        return phone81 && item.bytes <= 65536 ? n / 2 : n;
+    };
+    while ((s.keptBytes + bytes > budget || (phone81 && s.kept.size() + s.tinted.size() >= 512)) &&
+           (!s.kept.empty() || !s.tinted.empty())) {
         auto oldest = s.kept.begin();
         for (auto it = s.kept.begin(); it != s.kept.end(); ++it)
-            if (it->second.used < oldest->second.used) oldest = it;
+            if (age(it->second) > age(oldest->second)) oldest = it;
         auto oldestTint = s.tinted.begin();
         for (auto it = s.tinted.begin(); it != s.tinted.end(); ++it)
-            if (it->second.used < oldestTint->second.used) oldestTint = it;
-        if (oldest != s.kept.end() && (oldestTint == s.tinted.end() || oldest->second.used <= oldestTint->second.used)) {
+            if (age(it->second) > age(oldestTint->second)) oldestTint = it;
+        if (oldest != s.kept.end() && (oldestTint == s.tinted.end() || age(oldest->second) >= age(oldestTint->second))) {
             s.keptBytes -= oldest->second.bytes;
             s.kept.erase(oldest);
         } else {
@@ -6620,7 +6630,7 @@ Ref<ID2D1Bitmap1> keptTinted(const GpuDevice* d, const megler_gfx_image& image, 
     State& s = G();
     Ref<ID2D1Bitmap1> out;
     const uint64_t bytes = uint64_t(image.width) * uint64_t(image.height) * 4;
-    if (!d || !d->resource || !image.id || !image.pixels || bytes > keptBudget / 8 || UINT32(image.width) > d->maxSize ||
+    if (!d || !d->resource || !image.id || !image.pixels || bytes > (phone81 ? keptBudgetNow.load() : keptBudget) / 8 || UINT32(image.width) > d->maxSize ||
         UINT32(image.height) > d->maxSize)
         return out;
     State::TintKey key = {image.id, paint.filter_color, paint.filter_mode, paint.color >> 24};
@@ -6637,6 +6647,7 @@ Ref<ID2D1Bitmap1> keptTinted(const GpuDevice* d, const megler_gfx_image& image, 
         s.keptBytes -= found->second.bytes;
         s.tinted.erase(found);
     }
+    if (phone81) makeRoomForKept(bytes);
     const uint64_t from = ticksNow();
     std::vector<uint32_t> pixels(size_t(image.width) * size_t(image.height));
     const uint32_t alpha = paint.color >> 24, filter = premultiplied(paint.filter_color);
@@ -6655,7 +6666,9 @@ Ref<ID2D1Bitmap1> keptTinted(const GpuDevice* d, const megler_gfx_image& image, 
         return out;
     }
     ++s.keptMade;
-    makeRoomForKept(bytes);
+    ++s.uploads;
+    s.uploadPixels += bytes / 4;
+    if (!phone81) makeRoomForKept(bytes);
     Kept& entry = s.tinted[key];
     entry.version = image.version;
     entry.bitmap = out;
@@ -6674,7 +6687,7 @@ Ref<ID2D1Bitmap1> keptBitmap(const GpuDevice* d, const megler_gfx_image& image) 
     State& s = G();
     Ref<ID2D1Bitmap1> out;
     const uint64_t bytes = uint64_t(image.width) * uint64_t(image.height) * 4;
-    if (!d || !d->resource || !image.id || !image.pixels || bytes > keptBudget / 2 || UINT32(image.width) > d->maxSize ||
+    if (!d || !d->resource || !image.id || !image.pixels || bytes > (phone81 ? keptBudgetNow.load() : keptBudget) / 2 || UINT32(image.width) > d->maxSize ||
         UINT32(image.height) > d->maxSize)
         return out;
     std::lock_guard<std::mutex> lock(s.keptMutex);
@@ -6690,6 +6703,7 @@ Ref<ID2D1Bitmap1> keptBitmap(const GpuDevice* d, const megler_gfx_image& image) 
         s.keptBytes -= found->second.bytes;
         s.kept.erase(found);
     }
+    if (phone81) makeRoomForKept(bytes);
     const uint64_t from = ticksNow();
     const HRESULT hr = d->resource->CreateBitmap(
         D2D1::SizeU(UINT32(image.width), UINT32(image.height)), image.pixels, UINT32(image.stride),
@@ -6701,7 +6715,9 @@ Ref<ID2D1Bitmap1> keptBitmap(const GpuDevice* d, const megler_gfx_image& image) 
         return out;
     }
     ++s.keptMade;
-    makeRoomForKept(bytes);
+    ++s.uploads;
+    s.uploadPixels += bytes / 4;
+    if (!phone81) makeRoomForKept(bytes);
     Kept& entry = s.kept[image.id];
     entry.version = image.version;
     entry.bitmap = out;
@@ -6837,6 +6853,14 @@ bool gpuBitmapOn(Surface& s, Canvas& cv, const megler_gfx_image& image, const Bo
     s.setMatrix(cv.matrix);
     s.rt->SetAntialiasMode((paint.flags & MEGLER_GFX_ANTI_ALIAS) ? D2D1_ANTIALIAS_MODE_PER_PRIMITIVE : D2D1_ANTIALIAS_MODE_ALIASED);
     const bool whole = part.l == 0 && part.t == 0 && part.r == image.width && part.b == image.height;
+    // Use explicit texture coordinates for unscaled atlas cells. The
+    // WP8.1 image brush can sample a different cell at a nonzero origin.
+    if (phone81 && kept && !whole && src[2] - src[0] == dst[2] - dst[0] && src[3] - src[1] == dst[3] - dst[1] &&
+        src[0] == part.l && src[1] == part.t && src[2] == part.r && src[3] == part.b) {
+        const auto cell = D2D1::RectF(src[0], src[1], src[2], src[3]);
+        s.rt->DrawBitmap(kept.get(), &onto, opacity, sampling, &cell);
+        return true;
+    }
     if (kept && whole) {
         s.rt->DrawBitmap(kept.get(), &onto, opacity, sampling, &from);
         return true;
@@ -7004,8 +7028,12 @@ bool drawCanvas(void*, void* canvas, void* source, const float* src, const float
     guarded("draw_canvas", [&] {
         if (!cv->gc || !from->gc || cv->gc->dev != from->gc->dev || !gpuCurrent(cv->gc->dev) || !from->base.gpu) return;
         for (const Level& level : from->levels) if (level.isLayer) return;
-        // Subrectangles retain draw_bitmap's exact edge sampling fallback.
-        if (src[0] != 0 || src[1] != 0 || src[2] != float(from->memoryW) || src[3] != float(from->memoryH)) return;
+        const bool crop = src[0] != 0 || src[1] != 0 || src[2] != float(from->memoryW) || src[3] != float(from->memoryH);
+        // Only a simple unscaled blit can sample this subrectangle directly.
+        if (crop && (!phone81 || given->blend != MEGLER_GFX_BLEND_SRC_OVER || given->filter_mode >= 0 ||
+                     !sane(src[0], src[1], src[2], src[3]) || src[0] < 0 || src[1] < 0 ||
+                     src[2] > from->memoryW || src[3] > from->memoryH ||
+                     src[2] - src[0] != dst[2] - dst[0] || src[3] - src[1] != dst[3] - dst[1])) return;
         if (!sane(dst[0], dst[1], dst[2], dst[3]) || !(dst[2] > dst[0]) || !(dst[3] > dst[1])) return;
         const megler_gfx_paint paint = checked(*given);
         if (paint.shadow_radius > 0 && (paint.shadow_color >> 24)) return;
@@ -7027,6 +7055,20 @@ bool drawCanvas(void*, void* canvas, void* source, const float* src, const float
         }
         from->base.unbind();
         GpuContext& g = *cv->gc;
+        if (crop) {
+            const auto area = D2D1::RectF(src[0], src[1], src[2], src[3]);
+            const auto mode = paint.flags & MEGLER_GFX_FILTER_BITMAP ?
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR : D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+            if (!target->begin()) return;
+            target->useClip(cv->clip());
+            target->setMatrix(cv->matrix);
+            target->rt->DrawBitmap(from->base.gpu.get(), &ink.box, float(paint.color >> 24) / 255.0f, mode, &area);
+            target->drew(box);
+            g.finish(State::endOther);
+            ++G().direct;
+            drawn = true;
+            return;
+        }
         Ref<ID2D1Image> image(from->base.gpu);
         const unsigned alpha = paint.color >> 24;
         if (alpha < 255) {
@@ -7211,7 +7253,11 @@ struct Typeface {
 
 Typeface* faceOf(void* handle) {
     Typeface* f = static_cast<Typeface*>(handle);
-    return f && f->magic == faceMagic ? f : G().defaultFace;
+    if (f && f->magic == faceMagic) return f;
+#ifdef MG_WP81
+    if (G().phoneFace) return G().phoneFace;
+#endif
+    return G().defaultFace;
 }
 
 bool familyExists(IDWriteFontCollection* collection, const wchar_t* name) {
@@ -8558,7 +8604,13 @@ void textWidths(void*, const uint16_t* text, int count, const megler_gfx_paint* 
 /// Android's fonts has it, else the system's nearest.
 Typeface* faceByName(const char* family, int generic, int weight, bool italic) {
     const std::string name = family ? family : "";
-    if (const State::AndroidFamily* own = androidFamily(androidFamilyIndex(name, generic))) {
+    const int index = androidFamilyIndex(name, generic);
+#ifdef MG_WP81
+    if (index == 0 && G().phoneFace) {
+        if (Typeface* made = makeFace(nullptr, G().phoneFace->family, weight, italic, DWRITE_FONT_STRETCH_NORMAL)) return made;
+    }
+#endif
+    if (const State::AndroidFamily* own = androidFamily(index)) {
         if (Typeface* made = makeFace(own->collection.get(), own->family, weight, italic, own->stretch)) return made;
     }
     const DWRITE_FONT_STRETCH stretch = name.find("condensed") != std::string::npos ? DWRITE_FONT_STRETCH_CONDENSED : DWRITE_FONT_STRETCH_NORMAL;
@@ -9590,6 +9642,57 @@ void GfxHost::setProfiling(bool on) {
 }
 
 #ifdef MG_WP81
+// Called once, before any guest typefaces or shaped runs exist.
+void GfxHost::usePhoneFont(bool enabled) {
+    if (!enabled || !started() || G().phoneFace) return;
+    for (const wchar_t* family : {L"Segoe WP", L"Segoe UI"}) {
+        if (!familyExists(G().systemFonts.get(), family)) continue;
+        G().phoneFace = makeFace(nullptr, family, 400, false, DWRITE_FONT_STRETCH_NORMAL);
+        if (G().phoneFace) {
+            say("phone sans-serif: %s", family[6] == L'W' ? "Segoe WP" : "Segoe UI");
+            return;
+        }
+    }
+    say("Segoe unavailable, keeping the Android font");
+}
+
+// Non-sharing ANGLE devices provide a completed readback in GL row
+// order. Reuse the texture and the shared-handle compositor, including
+// its view damage, rotation, clipping and layer order.
+bool GfxHost::phoneLayer(int index, const void* pixels, int w, int h, bool bgra) {
+    if (index < 0 || index >= 8 || !pixels || w <= 0 || h <= 0 || !device() || glFramesTopFirst()) return false;
+    bool taken = false;
+    guarded("phone GL layer", [&] {
+        Composition& c = composition();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        const auto* d = gpuDev();
+        if (!d || !d->resource || UINT32(w) > d->maxSize || UINT32(h) > d->maxSize || !compositionOn(c, d)) return;
+        auto& l = c.layers[index];
+        const auto format = bgra ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM;
+        const auto alpha = l.flags & MEGLER_GL_TRANSLUCENT ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE;
+        HRESULT hr;
+        if (l.frame && l.width == w && l.height == h && l.frame->GetPixelFormat().format == format &&
+            l.frame->GetPixelFormat().alphaMode == alpha) {
+            hr = l.frame->CopyFromMemory(nullptr, pixels, UINT32(w) * 4);
+        } else {
+            Composition::reset(l);
+            hr = d->resource->CreateBitmap(D2D1::SizeU(UINT32(w), UINT32(h)), pixels, UINT32(w) * 4,
+                 D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(format, alpha), 96, 96), l.frame.put());
+        }
+        if (FAILED(hr)) {
+            gpuFailed("uploading an OpenGL layer", hr, d);
+            return;
+        }
+        l.width = w;
+        l.height = h;
+        if (alpha == D2D1_ALPHA_MODE_PREMULTIPLIED) l.translucent = l.frame;
+        c.layered = true;
+        ++G().glFrames;
+        taken = !c.haveViews || l.rect.empty() || showComposed(l.rect, false);
+    });
+    return taken;
+}
+
 ID3D11Device* GfxHost::phoneDevice(ID2D1Factory** factory) {
     if (!started() || !device() || !G().d2d.as<ID2D1Multithread>()) return nullptr;
     *factory = G().d2d.get();

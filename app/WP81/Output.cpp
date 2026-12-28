@@ -1,4 +1,5 @@
 #include "Output.h"
+#include "../../core/include/megler_wp81_graphics.h"
 #include "player/GfxHost.h"
 #include "PhoneDisplay.h"
 #include <cstring>
@@ -75,7 +76,16 @@ static bool layer(void* user, int index, void* handle, int w, int h) {
     return taken;
 }
 
+static bool uploadLayer(int index, const void* pixels, int w, int h, bool bgra) {
+    AcquireSRWLockExclusive(&lock);
+    bool taken = picture && GfxHost::shared().phoneLayer(index, pixels, w, h, bgra);
+    if (!taken) refresh = true;
+    ReleaseSRWLockExclusive(&lock);
+    return taken;
+}
+
 void Output::connect(megler_gfx_host& gfx, bool (*trim)(bool)) {
+    mg_wp81_set_gl_upload(gfx.present && gfx.gl_place && gfx.gl_frame ? uploadLayer : nullptr);
     if (!gfx.present) {
         gfx.gl_frame = nullptr;
         return;
@@ -136,8 +146,18 @@ HRESULT Output::create(ICoreWindow* window) {
     picture.Reset();
     resetFrames();
     ReleaseSRWLockExclusive(&lock);
+    // A driver may have recovered on the render thread before Present
+    // reported a loss. Never bind a new picture to the previous chain.
     HRESULT result = createDevice(window, true);
     return SUCCEEDED(result) ? result : createDevice(window, false);
+}
+
+bool Output::needsRebuild() const {
+    auto& gfx = GfxHost::shared();
+    if (deviceLock) return gfx.device() != device.Get();
+    // A separate presentation device can stay alive during GPU recovery.
+    // Retry sharing only once for each new canvas device.
+    return gfx.device() && canvasGeneration != gfx.deviceGeneration();
 }
 
 HRESULT Output::createDevice(ICoreWindow* window, bool shared) {
@@ -151,14 +171,20 @@ HRESULT Output::createDevice(ICoreWindow* window, bool shared) {
     if (bounds.Width <= 0 || bounds.Height <= 0) return E_FAIL;
     height = 360 * bounds.Height / bounds.Width;
     heightPx = int(widthPx * height / 360 + 0.5f);
+    auto& gfx = GfxHost::shared();
+    canvasGeneration = gfx.deviceGeneration();
     if (shared) {
-        auto& gfx = GfxHost::shared();
         gfx.setDrawing(GfxHost::Drawing::graphicsProcessor);
         device = gfx.phoneDevice(&factory);
         if (!device) return E_FAIL;
         CHECK(factory.As(&deviceLock));
-    } else CHECK(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                            nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr));
+    } else {
+        auto make = [&](D3D_DRIVER_TYPE type) {
+            return D3D11CreateDevice(nullptr, type, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                                     nullptr, 0, D3D11_SDK_VERSION, device.ReleaseAndGetAddressOf(), nullptr, nullptr);
+        };
+        if (FAILED(make(D3D_DRIVER_TYPE_HARDWARE))) CHECK(make(D3D_DRIVER_TYPE_WARP));
+    }
     ComPtr<IDXGIDevice> dxgi;
     ComPtr<IDXGIAdapter> adapter;
     ComPtr<IDXGIFactory2> dx;
@@ -191,6 +217,7 @@ HRESULT Output::createDevice(ICoreWindow* window, bool shared) {
     CHECK(factory->CreateDxgiSurfaceRenderTarget(surface.Get(), &props, &target));
     CHECK(target->CreateSolidColorBrush(D2D1::ColorF(0xffffff), &brush));
     if (shared) {
+        if (device.Get() != gfx.device()) return DXGI_ERROR_DEVICE_REMOVED;
         D3D11_TEXTURE2D_DESC image{};
         image.Width = widthPx;
         image.Height = heightPx;
@@ -198,7 +225,9 @@ HRESULT Output::createDevice(ICoreWindow* window, bool shared) {
         image.Format = desc.Format;
         image.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
         ComPtr<ID3D11Texture2D> texture;
-        if (SUCCEEDED(device->CreateTexture2D(&image, nullptr, &texture))) {
+        HRESULT made = device->CreateTexture2D(&image, nullptr, &texture);
+        if (FAILED(made)) gfx.deviceFailed("phone picture", made, device.Get());
+        else {
             AcquireSRWLockExclusive(&lock);
             screenW = widthPx;
             screenH = heightPx;

@@ -120,7 +120,7 @@ words(teb + 0x2c, teb + 0x100)
 words(teb + 0x100, teb + 0x200)
 words(symbols['front'], pixels)
 words(ctx, table)
-words(obj + 0x48, 1, 128)  # widthPx, heightPx
+words(obj + 0x4c, 1, 128)  # widthPx, heightPx after canvasGeneration and height
 noop, copy, update = stop + 0x200, stop + 0x204, stop + 0x208
 for address in (noop, copy, update):
     u.mem_write(address, b'\x70\x47')  # bx lr
@@ -157,3 +157,61 @@ for buffers in (2, 3):
         call('upload', obj)
         assert u.mem_read(dest, 512) == expected, (buffers, n)
 print('Packaged GPU and CPU uploads passed with two and three simulated buffers')
+
+# Rebuild only on a device change. A separate display should survive the
+# loss and try to rejoin once per new graphics generation.
+for line in Path(sys.argv[2]).read_text(errors='replace').splitlines():
+    fields = line.split()
+    if len(fields) < 3:
+        continue
+    name = fields[1]
+    if name.startswith(('?needsRebuild@Output@phone@@', '?shared@GfxHost@', '?device@GfxHost@', '?deviceGeneration@GfxHost@')):
+        symbols[name[1:].split('@')[0]] = int(fields[2], 16)
+    elif name in ('mg_lock_acquire', 'mg_lock_release', 'mg_time_monotonic_ns') or (
+            name in ('J', 'push_event') and fields[-1].endswith('drivers_mg_java.c.obj')):
+        symbols[name] = int(fields[2], 16)
+
+def stub_result(name, result):
+    def enter(cpu, address, size, data):
+        value = result()
+        cpu.reg_write(UC_ARM_REG_R0, value & 0xffffffff)
+        cpu.reg_write(UC_ARM_REG_R1, value >> 32)
+        cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
+    pc = symbols[name] & ~1
+    u.hook_add(UC_HOOK_CODE, enter, begin=pc, end=pc)
+
+stub_result('shared', lambda: ctx)
+stub_result('device', lambda: active)
+stub_result('deviceGeneration', lambda: generation)
+words(obj, ctx)
+words(obj + 0x44, 7)  # canvasGeneration
+for lock, active, generation, expected in [
+        (ctx, ctx, 7, False), (ctx, 0, 7, True), (ctx, ctx + 4, 8, True),
+        (0, 0, 7, False), (0, ctx, 7, False), (0, ctx + 4, 8, True)]:
+    words(obj + 0x38, lock)
+    assert call('needsRebuild', obj) == expected
+print('Packaged shared device loss, replacement and separate display retry passed')
+
+# Same ARM32 build, Java input queue. Leave the UI stalled while moves
+# accumulate. Other pointers, up and cancel must retain their ordering.
+stub_result('mg_lock_acquire', lambda: 0)
+stub_result('mg_lock_release', lambda: 0)
+stub_result('mg_time_monotonic_ns', lambda: tick * 1000000)
+java = symbols['J']
+events, count = java + 0x41cc, java + 0x59d0
+for package, moves in [(b'com.facebook.lite', [1, 99, 100]), (b'other.app', list(range(1, 101)))]:
+    u.mem_write(java + 0x198, package + b'\0')
+    words(count, 0)
+    tick = 0
+    call('push_event', 0, 0, 0, 0)
+    for tick in range(1, 101):
+        call('push_event', 1, 0, tick, tick)
+    rest = [(1, 1, 6, 7), (1, 0, 8, 9), (2, 0, 8, 9), (3, 1, 6, 7)]
+    for event in rest:
+        call('push_event', *event)
+    want = [(0, 0, 0, 0)] + [(1, 0, t, t) for t in moves] + rest
+    assert int.from_bytes(u.mem_read(count, 4), 'little') == len(want)
+    assert list(struct.iter_unpack('<4i', u.mem_read(events, len(want) * 16))) == want
+    times = u.mem_read(events + 256 * 16 + 4, (len(moves) + 1) * 8)
+    assert [t for t, in struct.iter_unpack('<Q', times)] == [0] + moves
+print('Packaged Facebook Lite input queue, timestamps, finger boundaries and ordinary app input passed')

@@ -239,6 +239,8 @@ public:
     /// the memory and present_pixels.
 #ifdef MG_WP81
     // Use the canvas device and its multithreaded factory for the Phone swap chain.
+    void usePhoneFont(bool enabled);
+    bool phoneLayer(int index, const void* pixels, int w, int h, bool bgra);
     ID3D11Device* phoneDevice(ID2D1Factory** factory);
 #endif
     struct Window {

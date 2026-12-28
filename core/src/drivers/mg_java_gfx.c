@@ -119,6 +119,10 @@
 #include "../apk/mg_icon.h"
 #include "mg_agsl.h"
 #include "mg_java_gfx.h"
+#ifdef MG_WP81
+#include "mg_java.h"
+#include "../../include/megler_wp81_graphics.h"
+#endif
 
 /* NEON where the compiler has it, as in mg_java_camera.c. */
 #if (MG_ARCH_ARM32 && defined(_MSC_VER)) || (defined(__GNUC__) && (defined(__ARM_NEON) || defined(__ARM_NEON__)))
@@ -150,6 +154,9 @@ typedef struct gbitmap {
     i32 refs;                          /* display lists that draw it: it outlives the Java's bmFree until the last goes */
     bool released;                     /* the Java has freed it (bmFree), and only lists keep it */
     i32 presenting;                    /* its canvas is being shown, outside g_lock (present_bitmap): g_presented */
+#ifdef MG_WP81
+    bool cell_page;
+#endif
     u32 opaque_version;                /* the version whose every alpha is known to be 255 (G_bmRaw); 0: none */
 } gbitmap;
 
@@ -648,8 +655,15 @@ static void bm_changed(gbitmap *b)
 }
 
 /* The memory itself goes: nothing refers to the bitmap any more, neither the Java nor a display list. */
+#ifdef MG_WP81
+static volatile i32 g_cell_pages;
+#endif
+
 static void bm_destroy(gbitmap *b)
 {
+#ifdef MG_WP81
+    if (b->cell_page) mg_atomic_add(&g_cell_pages, -1);
+#endif
     if (G.bitmap_gone) GFX(G.bitmap_gone(G.user, b->id));
     b->magic = 0;
     mg_big_free(b->px);
@@ -1608,6 +1622,11 @@ static bool path_of(mg_jobj *array, i32 n, gpath *p)
  * Picture or the node it was recorded for, and the lists that draw it.
  */
 struct gdlist {
+#ifdef MG_WP81
+    /* Non-owning. The bitmap commands retain each page until playback ends. */
+    gbitmap *page;
+    i32 cell_x, cell_y, row_height;
+#endif
     u32 magic;
     i32 refs;
     u8 *ops;
@@ -3208,6 +3227,56 @@ static dl_bitmap *rec_bitmap(gdlist *l, int kind, gbitmap *b, const gpaint *p)
     return o;
 }
 
+#ifdef MG_WP81
+/* A text renderer may reuse cells in its mutable glyph sheet before the
+ * render thread replays a list. Keep just those cells, packed together so
+ * even tinted text needs only one upload per page and colour. Ordinary
+ * photos and scaled sprites keep Android's live bitmap semantics. */
+static gbitmap *record_cell(gdlist *l, gbitmap *b, float *src, const float *dst, bool mask)
+{
+    enum { width = 256, height = 64, max_pages = 64 }; /* 4 MiB total */
+    if (b->w < 128 || b->h < 128 || b->rgba_locks) return b;
+    /* Lite also paints unscaled cells from a colour sheet. Other apps
+       can intentionally update live sprites after recording. */
+    if (!mask && (b->version < 2 || !mg_java_facebook_lite())) return b;
+    if (!(src[0] >= 0 && src[1] >= 0 && src[2] <= b->w && src[3] <= b->h &&
+          src[2] > src[0] && src[3] > src[1])) return b;
+    for (int i = 0; i < 4; ++i) if ((float)(int)src[i] != src[i]) return b;
+    int w = (int)(src[2] - src[0]), h = (int)(src[3] - src[1]);
+    if (w > 64 || h > height || (!mask && (dst[2] - dst[0] != w || dst[3] - dst[1] != h))) return b;
+    if (l->cell_x + w > width) {
+        l->cell_y += l->row_height;
+        l->cell_x = l->row_height = 0;
+    }
+    if (!l->page || l->cell_y + h > height) {
+        if (mg_atomic_add(&g_cell_pages, 1) > max_pages) {
+            mg_atomic_add(&g_cell_pages, -1);
+            return b;
+        }
+        gbitmap *page = bm_make(width, height, false);
+        if (!page) {
+            mg_atomic_add(&g_cell_pages, -1);
+            return b;
+        }
+        page->cell_page = true;
+        page->released = true; /* no Java owner, rec_bitmap takes the first reference */
+        l->page = page;
+        l->cell_x = l->cell_y = l->row_height = 0;
+    }
+    bm_settle(b);
+    for (int y = 0; y < h; ++y)
+        memcpy(bm_row(l->page, l->cell_y + y) + l->cell_x,
+               bm_row(b, (int)src[1] + y) + (int)src[0], (size_t)w * 4);
+    src[0] = (float)l->cell_x;
+    src[1] = (float)l->cell_y;
+    src[2] = src[0] + w;
+    src[3] = src[1] + h;
+    l->cell_x += w;
+    if (h > l->row_height) l->row_height = h;
+    return l->page;
+}
+#endif
+
 /* (long cv, long bm, sl, st, sr, sb, dl, dt, dr, db, int[] paint or null) */
 N(G_cvDrawBitmap)
 {
@@ -3222,6 +3291,9 @@ N(G_cvDrawBitmap)
     }
     if (!v || !b || !bitmap_paint(c->args[10].l, &p)) return;
     if (v->rec) {
+#ifdef MG_WP81
+        b = record_cell(v->rec, b, src, dst, p.alpha_mask);
+#endif
         dl_bitmap *o = rec_bitmap(v->rec, DL_BITMAP, b, &p);
         memcpy(o->src, src, sizeof(src));
         memcpy(o->dst, dst, sizeof(dst));
@@ -4729,7 +4801,37 @@ N(G_rnFree)
 /* Whether two lists are the same calls with the same arguments: the nodes, bitmaps (at the same version) and faces they name the same ones. */
 static bool dl_same(const gdlist *a, const gdlist *b)
 {
-    return a->n == b->n && a->width == b->width && a->height == b->height && (a->n == 0 || memcmp(a->ops, b->ops, a->n) == 0);
+    if (a->n != b->n || a->width != b->width || a->height != b->height) return false;
+#ifdef MG_WP81
+    /* Pages have new addresses on re-record. Compare each immutable
+       page once so an unchanged text run keeps its old GPU texture. */
+    if (a->page && b->page) {
+        const gbitmap *left = NULL, *right = NULL;
+        for (size_t at = 0; at < a->n;) {
+            const dl_head *x = (const dl_head *)(const void *)(a->ops + at);
+            const dl_head *y = (const dl_head *)(const void *)(b->ops + at);
+            if (x->kind != y->kind || x->size != y->size) return false;
+            if (x->kind == DL_BITMAP) {
+                const dl_bitmap *u = (const dl_bitmap *)x, *v = (const dl_bitmap *)y;
+                if (u->b != v->b && u->b->cell_page && v->b->cell_page) {
+                    const size_t offset = offsetof(dl_bitmap, version);
+                    if (memcmp(a->ops + at + offset, b->ops + at + offset, x->size - offset)) return false;
+                    if (left != u->b || right != v->b) {
+                        left = u->b;
+                        right = v->b;
+                        if (memcmp(left->px, right->px, (size_t)left->stride * left->h)) return false;
+                    }
+                    at += x->size;
+                    continue;
+                }
+            }
+            if (memcmp(x, y, x->size)) return false;
+            at += x->size;
+        }
+        return true;
+    }
+#endif
+    return !a->n || memcmp(a->ops, b->ops, a->n) == 0;
 }
 
 /*
@@ -5690,6 +5792,13 @@ static void present_bitmap(gbitmap *b)
     g_present.fn(g_present.user, b->px, b->w, b->h, b->stride);
 }
 
+#ifdef MG_WP81
+/* The phone's old render target and its damage history are gone. A
+ * walked frame contains the complete window, even on partial updates. */
+static volatile i32 g_redraw;
+void mg_wp81_redraw(void) { mg_atomic_xchg(&g_redraw, 1); }
+#endif
+
 /* The frame drawn: what frame_show does before it shows the screen. The time it took. */
 static u64 frame_draw(gcanvas *v, gdlist *l, const i32 part[4], u32 cull)
 {
@@ -5869,6 +5978,14 @@ N(G_frame)
         dl_unref(l);
         return;
     }
+#ifdef MG_WP81
+    if (part[2] != -1 && (cull || !part[2]) && mg_atomic_xchg(&g_redraw, 0) && part[2] > 0) {
+        part[0] = part[1] = 0;
+        part[2] = b->w;
+        part[3] = b->h;
+        cull = 0;
+    }
+#endif
     if (!rt_on()) {
         frame_show(v, b, l, part, cull);
         return;

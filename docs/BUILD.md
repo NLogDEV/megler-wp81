@@ -1,4 +1,4 @@
-# Build the ARM packages
+# Build the ARM package
 
 [Home](../README.md) · [Deploy](WP81.md#first-run)
 
@@ -29,29 +29,27 @@ bash tools/webp-fetch.sh
 bash tools/openh264-fetch.sh
 python tools/build-wp81.py --mobile "$MOBILE" -j 6
 python -m pip install pefile
-for file in build/wp81/*_WP81_ARM.appx; do
-  python app/WP81/verify.py "$file" || exit 1
-done
+python app/WP81/verify.py build/wp81/Megler_WP81_ARM.appx
 ```
 
-The [packager](../app/WP81/package.py) checks hashes before extracting the upstream runtime, demos and ANGLE. The unsigned outputs are `Megler_WP81_ARM.appx` and `MeglerSwitch_WP81_ARM.appx` under `build/wp81`.
+The [packager](../app/WP81/package.py) checks hashes before extracting the upstream runtime, demos and ANGLE. The unsigned output is `build/wp81/Megler_WP81_ARM.appx`.
 
-## Test DNS and video
+## Test the ARM build
 
-Run these checks from the repository root after building. The ARM tests use the matching linker map and mock Windows responses. Check actual provider connectivity, video output and frame timing on the phone.
+Run these checks from the repository root after building. The ARM tests use the matching linker map and mock Windows responses. The runtime test simulates GPU loss and checks touch ordering in the packaged executable. Check actual provider connectivity, video output and frame timing on the phone.
 
 ```bash
 g++ -std=c++17 -Icore/include app/WP81/test_dns.cpp -o build/wp81/test_dns
 build/wp81/test_dns
 python -m pip install unicorn pefile
-for test in dns_runtime 420o; do
+for test in runtime dns_runtime 420o; do
   python "app/WP81/test_$test.py" build/wp81/Megler_WP81_ARM.appx build/wp81/Megler.map || exit 1
 done
 ```
 
 ## Framework overlays
 
-The framework overlays ship prebuilt. If you edit [build_overlays.py](../app/WP81/build_overlays.py), regenerate them with Java, smali and baksmali 2.5.2 and their dependencies. Update the corresponding hashes in `verify.py` and rebuild the packages.
+The framework overlays ship prebuilt. If you edit [build_overlays.py](../app/WP81/build_overlays.py), regenerate them with Java, smali and baksmali 2.5.2 and their dependencies. Update the corresponding hashes in `verify.py` and rebuild the package.
 
 ```bash
 python app/WP81/build_overlays.py build/wp81/Megler_0.1.0.957_ARM.appx '/path/to/smali-jars/*'
@@ -66,11 +64,10 @@ Use a trusted development certificate matching the [manifest](../app/WP81/AppxMa
 Example with osslsigncode 2.16 and a self-signed development certificate. Set `CERT` and `KEY` to the PEM file paths.
 
 ```bash
-for file in build/wp81/*_WP81_ARM.appx; do
-  out="${file%.appx}-signed.appx"
-  osslsigncode sign -certs "$CERT" -key "$KEY" -in "$file" -out "$out" || exit 1
-  osslsigncode verify -CAfile "$CERT" -in "$out" || exit 1
-done
+file=build/wp81/Megler_WP81_ARM.appx
+out="${file%.appx}-signed.appx"
+osslsigncode sign -certs "$CERT" -key "$KEY" -in "$file" -out "$out" || exit 1
+osslsigncode verify -CAfile "$CERT" -in "$out"
 ```
 
 [Deploy to a phone](WP81.md#first-run) and try **demos → Hello**.

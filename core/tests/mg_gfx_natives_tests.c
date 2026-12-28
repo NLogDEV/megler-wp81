@@ -2311,6 +2311,40 @@ static void test_lists(void)
         call("dlFree", 1, J(list));
     }
 
+#ifdef MG_WP81
+    /* Simulate a feed reusing an ALPHA_8 glyph cell before the render
+       thread draws it. Two different shapes must survive the final clear. */
+    {
+        mg_java_gfx_stats(&bytes0, &count0);
+        i64 sheet = call("bmNew", 2, I(768), I(384)).j;
+        mg_jobj *mask = paint(0xFFFFFFFFu);
+        ints_of(mask)[P_FLAGS] = 64;
+        rc = call("cvRecord", 2, I(16), I(8)).j;
+        for (int x = 0; x < 2; ++x) {
+            call("bmErase", 2, J(sheet), I(0));
+            call("bmSetPixel", 4, J(sheet), I(153 + x), I(94), I(-1));
+            call("cvDrawBitmap", 11, J(rc), J(sheet), F(152), F(93), F(160), F(101),
+                 F(x * 8), F(0), F(x * 8 + 8), F(8), L(mask));
+        }
+        list = call("cvEndRecord", 1, J(rc)).j;
+        call("cvFree", 1, J(rc));
+        call("bmErase", 2, J(sheet), I(0));
+        call("bmFree", 1, J(sheet));
+        mg_java_gfx_stats(&bytes1, &count1);
+        CHECK_INT(count1, count0 + 1);
+        CHECK_INT(bytes1, bytes0 + 65536);
+        erase(a);
+        call("cvDrawList", 2, J(ca), J(list));
+        CHECK_HEX(word(a, 1, 1), 0xFFFFFFFFu);
+        CHECK_HEX(word(a, 10, 1), 0xFFFFFFFFu);
+        CHECK_INT(covered(a), 2);
+        call("dlFree", 1, J(list));
+        mg_java_gfx_stats(&bytes1, &count1);
+        CHECK_INT(count1, count0);
+        CHECK_INT(bytes1, bytes0);
+    }
+#endif
+
     /* A bitmap is drawn as it is when the list is drawn, as Android draws it; it stays while a list draws it, whatever the Java does. */
     {
         i64 src = call("bmNew", 2, I(2), I(2)).j;

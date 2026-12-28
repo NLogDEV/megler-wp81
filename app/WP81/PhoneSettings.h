@@ -20,12 +20,13 @@ inline constexpr const wchar_t* logLevels[] = {
 struct PhoneSettings {
     unsigned provider = 0;
     unsigned log = MEGLER_LOG_INFO;
+    bool segoe = false;
     static constexpr unsigned providerCount = sizeof(providers)/sizeof(providers[0]);
     static constexpr unsigned levelCount = sizeof(logLevels)/sizeof(logLevels[0]);
     bool writes(int level) const { return log <= MEGLER_LOG_ERROR && level >= int(log); }
-    unsigned encode() const { return 0x01000000u | (provider << 8) | log; }
+    unsigned encode() const { return 0x01000000u | (unsigned(segoe) << 16) | (provider << 8) | log; }
     static PhoneSettings decode(unsigned value) {
-        PhoneSettings s{(value >> 8) & 255, value & 255};
+        PhoneSettings s{(value >> 8) & 255, value & 255, (value & 0x10000u) != 0};
         if (s.encode() != value || s.provider >= providerCount || s.log >= levelCount) return {};
         return s;
     }
