@@ -1,5 +1,6 @@
 #ifdef MG_WP81
 #include "../../WP81/PhoneMedia.h"
+#include "../../WP81/PhoneVideoBudget.h"
 #include "../../WP81/PhoneAvc.h"
 #include "../../WP81/PhoneAvcRecovery.h"
 #include "player/CodecHost.h"
@@ -570,7 +571,7 @@ std::atomic<int64_t> gPictureBytes{0};
 int64_t pictureBudget(D3D_FEATURE_LEVEL level) {
 #ifdef MG_WP81
     // Fall back to compact NV12 frames sooner on a 390 MiB process budget.
-    return 16ll << 20;
+    return phonePictureBudget;
 #else
     return int64_t(level < D3D_FEATURE_LEVEL_10_0 ? 64 : 256) << 20;
 #endif
@@ -617,11 +618,16 @@ struct GpuPool {
             }
         }
         Slot s;
-        // Reusing a matching slot costs no new memory, even at the limit.
-        if (gPictureBytes.load() + bytes(w, h) > pictureBudget(video.level)) {
-            s.made = E_OUTOFMEMORY;
-            return s;
-        }
+        // Reserve across decoders before making the texture. S_FALSE is
+        // pool pressure, distinct from an actual D3D allocation failure.
+        const auto cost = bytes(w, h);
+        auto used = gPictureBytes.load();
+        do {
+            if (used + cost > pictureBudget(video.level)) {
+                s.made = S_FALSE;
+                return s;
+            }
+        } while (!gPictureBytes.compare_exchange_weak(used, used + cost));
         s.generation = video.generation;
         D3D11_TEXTURE2D_DESC desc = {};
         desc.Width = UINT(w);
@@ -633,10 +639,19 @@ struct GpuPool {
         desc.Usage = D3D11_USAGE_DEFAULT;
         desc.BindFlags = D3D11_BIND_RENDER_TARGET;
         s.made = device->CreateTexture2D(&desc, nullptr, s.texture.put());
-        if (FAILED(s.made)) s.texture = nullptr;
-        else gPictureBytes += bytes(w, h);
+        if (FAILED(s.made) || !s.texture) {
+            gPictureBytes -= cost;
+            s.texture = nullptr;
+        }
         return s;
     }
+
+#ifdef MG_WP81
+    bool lastSlot() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return reserveConversionSlot(gPictureBytes.load(), bytes(width, height), !free.empty());
+    }
+#endif
 
     void give(Slot&& s) {
         if (!s.texture) return;
@@ -666,12 +681,59 @@ struct CodecHost::Picture {
     std::shared_ptr<GpuVideo> video; // the device its texture is on
     megler_codec_picture read = {}; // a picture on the graphics processor as read into `copy`
 
+    // Caller holds the immediate-context lock.
+    bool readLocked();
+
     ~Picture() {
         if (planar) planar->Unlock2D();
         else if (buffer) buffer->Unlock();
         if (pool) pool->give(std::move(slot));
     }
 };
+
+bool CodecHost::Picture::readLocked() {
+    if (!slot.texture || !pool || !video || !video->ok) return false;
+    GpuVideo& g = *video;
+    const int w = info.width, h = info.height;
+    bool ok = false;
+    {
+        // One staging texture of the pool's, the picture copied into it and mapped (which waits for the copy).
+        std::lock_guard<std::mutex> staging(pool->mutex);
+        winrt::com_ptr<ID3D11Texture2D>& s = pool->staging;
+        D3D11_TEXTURE2D_DESC desc = {};
+        if (s) s->GetDesc(&desc);
+        if (!s || int(desc.Width) != w || int(desc.Height) != h) {
+            s = nullptr;
+            desc = {};
+            desc.Width = UINT(w);
+            desc.Height = UINT(h);
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_STAGING;
+            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(g.device->CreateTexture2D(&desc, nullptr, s.put()))) s = nullptr;
+        }
+        D3D11_MAPPED_SUBRESOURCE mapped = {};
+        if (s) {
+            g.immediate->CopyResource(s.get(), slot.texture.get());
+            if (SUCCEEDED(g.immediate->Map(s.get(), 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
+                copy.resize(size_t(w) * size_t(h) * 4);
+                for (int y = 0; y < h; y++)
+                    memcpy(copy.data() + size_t(y) * size_t(w) * 4, static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch, size_t(w) * 4);
+                g.immediate->Unmap(s.get(), 0);
+                ok = true;
+            }
+        }
+    }
+    if (!ok) return false;
+    read = info;
+    read.format = MEGLER_CODEC_BGRA;
+    read.data = copy.data();
+    read.stride = w * 4;
+    return true;
+}
 
 /// One decoder. `transform` and everything about it are the worker's alone; `mutex` guards what is waiting to be pulled.
 struct CodecHost::Codec {
@@ -982,8 +1044,18 @@ struct CodecHost::Codec {
         // output view or blit. Leaked slots exhaust the GPU budget.
         auto picture = std::make_unique<Picture>();
         picture->pool = pool;
+        if (!input) {
+            fail("no video processor input view");
+            return false;
+        }
         picture->slot = pool->take(g, visibleWidth, visibleHeight);
         auto& out = picture->slot;
+        if (!out.texture && out.made == S_FALSE) {
+            if (!overBudget++)
+                shellLog::write(format("codec: %s: no reusable output within the %lld MB texture budget",
+                                       kindName(kind), (long long)(pictureBudget(g.level) >> 20)));
+            return false;
+        }
         if (out.texture && (!out.view || out.madeFor != vpGeneration)) {
             D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC desc = {};
             desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
@@ -991,14 +1063,14 @@ struct CodecHost::Codec {
             if (FAILED(g.video->CreateVideoProcessorOutputView(out.texture.get(), vpEnumerator.get(), &desc, out.view.put()))) out.view = nullptr;
             out.madeFor = vpGeneration;
         }
-        if (!input || !out.texture || !out.view) {
+        if (!out.texture || !out.view) {
             if (!out.texture) videoFailed(&g, "CreateTexture2D", out.made);
             // (With Direct3D's answer and what the pictures held there take: YouTube's Shorts on an HP Elite x3 (748) had a
             // 720x1280 texture refused after some minutes, at 24 to 31 MB of pictures, the process's free addresses in pieces of
             // 13 MB at the most; from then on a third of the pictures or more came through the memory, drawn among the views.)
             fail(format("a picture of %dx%d on the graphics processor has no %s there%s", visibleWidth, visibleHeight,
-                        !input ? "input view" : !out.texture ? "texture to be turned into" : "output view",
-                        input && !out.texture ? format(" (CreateTexture2D 0x%08X; every decoder's pictures there take %lld MB)", unsigned(out.made),
+                        !out.texture ? "texture to be turned into" : "output view",
+                        !out.texture ? format(" (CreateTexture2D 0x%08X; every decoder's pictures there take %lld MB)", unsigned(out.made),
                                                        (long long)(gPictureBytes.load() >> 20)).c_str()
                                               : ""));
             return false;
@@ -1024,6 +1096,21 @@ struct CodecHost::Codec {
         p.matrix = matrix;
         p.full_range = fullRange;
         p.time_us = time / 10;
+#ifdef MG_WP81
+        // Convert opaque surfaces on the GPU even during output bursts.
+        // Only the last slot is copied out, after the blit, before the
+        // frame is published. Never recycle a texture held by the app.
+        if (opaque && pool->lastSlot()) {
+            if (!picture->readLocked()) {
+                fail("cannot read the converted 420O picture");
+                return false;
+            }
+            p = picture->read;
+            pool->give(std::move(picture->slot));
+            if (!overBudget++)
+                shellLog::write("codec: reusing the last 420O output slot via BGRA readback, keeping hardware decode");
+        }
+#endif
         if (!pictures++)
             shellLog::write(format("codec: the first %s picture from %s, %dx%d on the graphics processor (decoded %dx%d, slice %u of the decoder's texture), at %lld ms",
                                    kindName(kind), name.c_str(), visibleWidth, visibleHeight, frameWidth, frameHeight, slice, (long long)(time / 10000)));
@@ -1340,12 +1427,6 @@ struct CodecHost::Codec {
                                            "of each held there would be %d MB",
                                            kindName(kind), visibleWidth, visibleHeight, visibleWidth * visibleHeight * 4 >> 20));
                 bigSaid = true;
-            } else if (gPictureBytes.load() + GpuPool::bytes(visibleWidth, visibleHeight) > pictureBudget(video->level)) {
-                // (The pictures held on the graphics processor, every decoder's, are as many as they may be: this one is read
-                // back, and the next goes there again once the app has let some go.)
-                if (!overBudget++)
-                    shellLog::write(format("codec: %s (%s): pictures held on the graphics processor reached %lld MB: one is read back instead (said once)",
-                                           kindName(kind), name.c_str(), (long long)(gPictureBytes.load() >> 20)));
             } else if (takeGpuPicture(sample)) {
                 return;
             }
@@ -2099,47 +2180,8 @@ bool CodecHost::readPictureThunk(void*, void* picture, megler_codec_picture* out
         *out = p->read;
         return true;
     }
-    if (!p->slot.texture || !p->pool || !p->video || !p->video->ok) return false;
-    GpuVideo& g = *p->video;
-    const int w = p->info.width, h = p->info.height;
-    bool ok = false;
-    {
-        // One staging texture of the pool's, the picture copied into it and mapped (which waits for the copy).
-        DeviceLock lock(true);
-        std::lock_guard<std::mutex> staging(p->pool->mutex);
-        winrt::com_ptr<ID3D11Texture2D>& s = p->pool->staging;
-        D3D11_TEXTURE2D_DESC desc = {};
-        if (s) s->GetDesc(&desc);
-        if (!s || int(desc.Width) != w || int(desc.Height) != h) {
-            s = nullptr;
-            desc = {};
-            desc.Width = UINT(w);
-            desc.Height = UINT(h);
-            desc.MipLevels = 1;
-            desc.ArraySize = 1;
-            desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            desc.SampleDesc.Count = 1;
-            desc.Usage = D3D11_USAGE_STAGING;
-            desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-            if (FAILED(g.device->CreateTexture2D(&desc, nullptr, s.put()))) s = nullptr;
-        }
-        D3D11_MAPPED_SUBRESOURCE mapped = {};
-        if (s) {
-            g.immediate->CopyResource(s.get(), p->slot.texture.get());
-            if (SUCCEEDED(g.immediate->Map(s.get(), 0, D3D11_MAP_READ, 0, &mapped)) && mapped.pData) {
-                p->copy.resize(size_t(w) * size_t(h) * 4);
-                for (int y = 0; y < h; y++)
-                    memcpy(p->copy.data() + size_t(y) * size_t(w) * 4, static_cast<const uint8_t*>(mapped.pData) + size_t(y) * mapped.RowPitch, size_t(w) * 4);
-                g.immediate->Unmap(s.get(), 0);
-                ok = true;
-            }
-        }
-    }
-    if (!ok) return false;
-    p->read = p->info;
-    p->read.format = MEGLER_CODEC_BGRA;
-    p->read.data = p->copy.data();
-    p->read.stride = w * 4;
+    DeviceLock lock(true);
+    if (!p->readLocked()) return false;
     *out = p->read;
     return true;
 }

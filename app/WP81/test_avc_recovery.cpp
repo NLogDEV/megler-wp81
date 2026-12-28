@@ -1,12 +1,34 @@
 // c++ -std=c++17 app/WP81/test_avc_recovery.cpp -o /tmp/test-recovery && /tmp/test-recovery
 #include "PhoneAvcRecovery.h"
+#include "PhoneVideoBudget.h"
 #include <cassert>
 #include <cstdio>
 
 using namespace megler::app;
 using Bytes = std::vector<uint8_t>;
 
+static void testTextureBudget() {
+    // A burst of 16 unreleased pictures, followed by steady playback.
+    const int64_t frame = 854 * 480 * 4;
+    int allocated = 0, idle = 0, copied = 0;
+    for (int i = 0; i < 16; ++i) {
+        if (idle) --idle;
+        else ++allocated;
+        assert(allocated * frame <= phonePictureBudget);
+        if (reserveConversionSlot(allocated * frame, frame, idle > 0)) {
+            ++idle;
+            ++copied;
+        }
+    }
+    assert(allocated == 10 && idle == 1 && copied == 7);
+    // A second returned slot allows the next frame to stay on the GPU.
+    assert(!reserveConversionSlot(allocated * frame, frame, true));
+    assert(!reserveConversionSlot(phonePictureBudget - frame, frame, false));
+    assert(reserveConversionSlot(phonePictureBudget, frame, false));
+}
+
 int main() {
+    testTextureBudget();
     const Bytes key = {0,0,0,1,0x67,6, 0,0,0,1,0x68,7, 0,0,0,1,0x65,8};
     const Bytes delta = {0,0,0,1,0x41,1};
     const Bytes idr = {0,0,0,1,0x65,8};
