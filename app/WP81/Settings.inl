@@ -1,9 +1,31 @@
     // The launcher is the only writer. Persist the choices together, so
     // a tile launch can read them before the runtime or file log starts.
-    enum class Page { Library, Settings, Dns, Log, Font };
+    enum class Page { Library, Settings, Dns, Log, Font, Graphics };
     Page page = Page::Library;
     using SettingsMap = F::Collections::IMap<HSTRING, IInspectable*>;
     ComPtr<SettingsMap> preferences;
+
+    int renderWidth = 480;
+    int phoneWidth() {
+        using namespace ABI::Windows::Graphics::Display;
+        ComPtr<IDisplayInformationStatics> factory;
+        ComPtr<IDisplayInformation> display;
+        ComPtr<IDisplayInformation2> raw;
+        F::Rect bounds{};
+        double scale = 0;
+        if (SUCCEEDED(window->get_Bounds(&bounds)) &&
+            SUCCEEDED(RoGetActivationFactory(HS(L"Windows.Graphics.Display.DisplayInformation"), IID_PPV_ARGS(&factory))) &&
+            SUCCEEDED(factory->GetForCurrentView(&display)) && display) {
+            if (FAILED(display.As(&raw)) || FAILED(raw->get_RawPixelsPerViewPixel(&scale)) || scale <= 0) {
+                float dpi = 0;
+                if (SUCCEEDED(display->get_LogicalDpi(&dpi))) scale = dpi / 96.0;
+            }
+            if (scale * bounds.Width >= 479 && scale * bounds.Height <= 4096 && bounds.Height >= bounds.Width)
+                return int(bounds.Width * scale + 0.5);
+        }
+        logLine(MEGLER_LOG_WARN, "phone: native display scale unavailable, using 480 pixels", nullptr);
+        return 480;
+    }
 
     void applySettings(PhoneSettings next) {
         AcquireSRWLockExclusive(&logLock);
@@ -19,6 +41,8 @@
         // Info lines drive the startup and crash reports even with file logging off.
         mg_log_set_level(next.log == MEGLER_LOG_DEBUG ? MEGLER_LOG_DEBUG : MEGLER_LOG_INFO);
         dns::reset(next.provider);
+        renderWidth = next.nativeResolution ? phoneWidth() : 480;
+        session->store.density = androidDensity(renderWidth);
     }
 
     void loadSettings(S::IApplicationData* data) {
@@ -65,7 +89,13 @@
             settingRow(L"DNS resolver",providers[settings.provider].label,112);
             settingRow(L"Log level",logLevels[settings.log],219);
             settingRow(L"App font",settings.segoe ? L"Segoe WP" : L"Android default",326);
-            ui.label(L"These settings also apply to apps opened from Start tiles.",18,419,16,ui.muted(),324,3);
+            settingRow(L"Graphics", settings.nativeResolution ? L"Native resolution" : L"Standard resolution",433);
+        } else if (page == Page::Graphics) {
+            ui.label(L"graphics",15,40,46,ui.ink());
+            settingRow(L"Adaptive composition",settings.adaptive ? L"On" : L"Off",112);
+            ui.label(L"Switch to CPU blending if uploading OpenGL frames is slower. Shared textures stay on the GPU.",18,204,16,ui.muted(),324,4);
+            settingRow(L"Native resolution",settings.nativeResolution ? L"On" : L"Off",305);
+            ui.label(L"Render Android at the phone’s pixel resolution. This can use more memory and lower frame rates. Applies to Start tiles too.",18,397,16,ui.muted(),324,5);
         } else {
             bool dnsPage = page == Page::Dns;
             bool fontPage = page == Page::Font;
@@ -99,6 +129,14 @@
             if (y>=142 && y<190) page = Page::Dns;
             if (y>=249 && y<297) page = Page::Log;
             if (y>=356 && y<404) page = Page::Font;
+            if (y>=463 && y<511) page = Page::Graphics;
+        } else if (page == Page::Graphics) {
+            PhoneSettings next = settings;
+            if (y>=142 && y<190) next.adaptive = !next.adaptive;
+            else if (y>=335 && y<383) next.nativeResolution = !next.nativeResolution;
+            else return;
+            message = FAILED(saveSettings(next)) ? L"Could not save settings. Try again." : L"";
+            ui.dirty = true;
         } else if (y>=117) {
             unsigned index = unsigned((y-117)/58);
             bool dnsPage = page == Page::Dns;

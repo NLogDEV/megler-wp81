@@ -88,6 +88,8 @@ static void retainedFrameTest() {
 }
 
 int main() {
+    assert(androidDensity(480)==213 && androidDensity(720)==320);
+    assert(androidDensity(768)==341 && androidDensity(1080)==480);
     const uint64_t mb = 1ull << 20;
     assert(!trimGraphics(false, 265*mb, 390*mb));
     assert(trimGraphics(false, 301*mb, 390*mb));

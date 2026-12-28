@@ -17,6 +17,13 @@ static void settingsTests() {
             saved.segoe = true;
             assert(PhoneSettings::decode(saved.encode()).segoe);
             auto loaded = PhoneSettings::decode(saved.encode());
+            assert(loaded.adaptive && !loaded.nativeResolution);
+            for (int bits = 0; bits < 4; ++bits) {
+                saved.adaptive = bits & 1;
+                saved.nativeResolution = bits & 2;
+                auto roundTrip = PhoneSettings::decode(saved.encode());
+                assert(roundTrip.encode() == saved.encode());
+            }
             assert(loaded.log == level && loaded.provider == p);
             for (int i = MEGLER_LOG_DEBUG; i <= MEGLER_LOG_ERROR; ++i)
                 assert(loaded.writes(i) == (i >= int(level)));

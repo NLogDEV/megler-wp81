@@ -3,6 +3,9 @@
 #include "megler.h"
 
 namespace phone {
+// Preserve the 360 dp viewport as the number of physical pixels changes.
+inline int androidDensity(int width) { return (width * 160 + 180) / 360; }
+
 // A phone can have contiguous address space left but very little of its
 // process allowance. Leave room for a decoder and avoid cycling the caches
 // every time the working set fluctuates across the high watermark.

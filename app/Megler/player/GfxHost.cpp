@@ -146,6 +146,7 @@
 
 #include "player/GfxHost.h"
 #ifdef MG_WP81
+#include "megler_wp81_graphics.h"
 #include "../../WP81/PhoneDisplay.h"
 #endif
 #include "player/TextRunCache.h"
@@ -4210,6 +4211,9 @@ struct Composition {
         std::vector<std::pair<void*, Ref<ID2D1Bitmap1>>> direct;
         std::vector<void*> seen;     // handles that have come before (the last eight)
         void* last = nullptr;        // the handle of the frame before
+#ifdef MG_WP81
+        bool sampling = false;
+#endif
         bool noDirect = false;       // a texture could not be drawn from as it is: copied from then on
     };
     /// A layer started again for another texture: its place and flags kept, all else let go.
@@ -4933,7 +4937,11 @@ bool directFrame(const GpuDevice* d, Composition::Layer& l, void* handle) {
     HRESULT hr = d->d3d->OpenSharedResource(handle, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(texture.put()));
     D3D11_TEXTURE2D_DESC desc = {};
     if (SUCCEEDED(hr)) texture->GetDesc(&desc);
-    const bool usable = SUCCEEDED(hr) && !(desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) && (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) &&
+    const bool usable = SUCCEEDED(hr) &&
+#ifdef MG_WP81
+                        desc.Width == UINT(l.width) && desc.Height == UINT(l.height) && desc.SampleDesc.Count == 1 &&
+#endif
+                        !(desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) && (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) &&
                         (desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM || desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM);
     Ref<ID2D1Bitmap1> bitmap;
     Ref<IDXGISurface> surface;
@@ -4943,7 +4951,7 @@ bool directFrame(const GpuDevice* d, Composition::Layer& l, void* handle) {
             surface.get(), D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(desc.Format, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f),
             bitmap.put());
     if (!usable || FAILED(hr) || !bitmap) {
-        note("gl-direct", "an OpenGL ES frame cannot be drawn from Mesa's texture as it is (format %u, bind 0x%X, misc 0x%X, 0x%08lX): copied, as before",
+        note("gl-direct", "an OpenGL ES frame cannot be drawn from the shared texture (format %u, bind 0x%X, misc 0x%X, 0x%08lX): copied, as before",
              unsigned(desc.Format), unsigned(desc.BindFlags), unsigned(desc.MiscFlags), static_cast<unsigned long>(hr));
         l.noDirect = true;
         return false;
@@ -4953,7 +4961,7 @@ bool directFrame(const GpuDevice* d, Composition::Layer& l, void* handle) {
     l.direct.emplace_back(handle, bitmap);
     l.frame = bitmap;
     l.handle = handle;
-    note("gl-direct-on", "OpenGL ES frames are drawn from Mesa's shared textures as they are (format %u, %ux%u): nothing copied", unsigned(desc.Format),
+    note("gl-direct-on", "OpenGL ES frames are drawn from shared textures directly (format %u, %ux%u): nothing copied", unsigned(desc.Format),
          unsigned(desc.Width), unsigned(desc.Height));
     ++s.glFrames;
     return true;
@@ -4984,11 +4992,44 @@ bool takeFrame(const GpuDevice* d, Composition::Layer& l, void* handle, int widt
     }
     l.last = handle;
 #if MG_MOBILE_GRAPHICS
-    if (turned && glFramesTopFirst() && !glCopyFrames() && !l.noDirect && !(l.flags & MEGLER_GL_TRANSLUCENT) && l.width == width &&
+#ifdef MG_WP81
+    // A retained view may have redrawn since the last swap. Finish all
+    // reads of the outgoing texture before ANGLE reuses it. The frame
+    // lock excludes another composition until its replacement is bound.
+    if (l.sampling) {
+        Ref<ID3D11DeviceContext> context;
+        d->d3d->GetImmediateContext(context.put());
+        GfxHost& host = GfxHost::shared();
+        host.lockDevice();
+        context->End(copied.get());
+        context->Flush();
+        host.unlockDevice();
+        const auto start = ticksNow();
+        for (;;) {
+            host.lockDevice();
+            HRESULT status = context->GetData(copied.get(), nullptr, 0, 0);
+            host.unlockDevice();
+            if (status == S_OK) break;
+            if (status != S_FALSE || ticksToMs(ticksNow() - start) > 100) return false;
+            SwitchToThread();
+        }
+        l.sampling = false;
+        // The last direct handle need not match the cached copy source.
+        // Force selection of a fresh source if we go back to copying.
+        l.handle = nullptr;
+    }
+    const bool direct = copied && mg_wp81_ring_frame(handle) && !l.mutex;
+#else
+    const bool direct = glFramesTopFirst();
+#endif
+    if (turned && direct && !glCopyFrames() && !l.noDirect && !(l.flags & MEGLER_GL_TRANSLUCENT) && l.width == width &&
 #else
     if (!xbox && turned && glFramesTopFirst() && !glCopyFrames() && !l.noDirect && !(l.flags & MEGLER_GL_TRANSLUCENT) && l.width == width &&
 #endif
         l.height == height && directFrame(d, l, handle)) {
+#ifdef MG_WP81
+        l.sampling = true;
+#endif
         // (A copy of the ring's before this one, not waited for yet: waited for now, before the core draws into its texture.)
         if (l.turnPending) {
             Ref<ID3D11DeviceContext> context;

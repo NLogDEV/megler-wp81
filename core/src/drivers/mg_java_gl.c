@@ -17,6 +17,8 @@
 #include "../../include/megler_wp81_graphics.h"
 static mg_phone_upload phone_upload;
 static mg_phone_views phone_views;
+static bool phone_adaptive = true;
+void mg_wp81_set_adaptive(bool enabled) { phone_adaptive = enabled; }
 void mg_wp81_set_gl_upload(mg_phone_upload upload, mg_phone_views views)
 {
     phone_upload = upload;
@@ -78,6 +80,10 @@ enum {
  * then), 0 for none: a context lost with Mesa's device (ndk/mg_egl.c, "a lost device") is EGL_CONTEXT_LOST, as on Android.
  */
 static MG_THREAD_LOCAL i32 t_error;
+#ifdef MG_WP81
+static MG_THREAD_LOCAL void *t_ring_frame;
+bool mg_wp81_ring_frame(void *handle) { return handle && handle == t_ring_frame; }
+#endif
 
 /* ------------------------------------------- for mg_java_gles.c's natives */
 
@@ -214,7 +220,7 @@ enum {
     F_READ_BUFFER, F_FRAMEBUFFER_STATUS,
 #endif
     F_GEN_BUFFERS, F_DELETE_BUFFERS, F_BUFFER_DATA, F_UNMAP_BUFFER,
-    F_MAP_EXT, F_UNMAP_OES, F_BUFFER_IV, F_COUNT
+    F_MAP_EXT, F_UNMAP_OES, F_BUFFER_IV, F_GEN_FENCES, F_DEL_FENCES, F_SET_FENCE, F_TEST_FENCE, F_COUNT
 };
 static void *g_fn[F_COUNT];
 #define FN(type, id, name) ((type)mg_java_gl_fn(&g_fn[id], name))
@@ -532,6 +538,40 @@ static bool pick_config(bool es3, bool depth)
     return E.choose(E.display, attribs, &E.config, 1, &n) && n >= 1 && E.config;
 }
 
+#ifdef MG_WP81
+/* Feature level 9_3 can export BGRA where RGBA cannot. Try matching
+ * single-sample configs before creating any Java context. A query entry
+ * point alone does not guarantee a usable DXGI handle. */
+static bool phone_share_config(bool depth)
+{
+    EGLint attrs[] = { EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE,
+        EGL_OPENGL_ES2_BIT | (E.es3 ? EGL_OPENGL_ES3_BIT : 0), EGL_RED_SIZE, 8,
+        EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+        EGL_DEPTH_SIZE, depth ? 24 : 0, EGL_STENCIL_SIZE, depth ? 8 : 0, EGL_NONE };
+    EGLint dims[] = { EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE };
+    EGLConfig choices[16];
+    EGLint count = 0;
+    typedef u32 (*config_attr)(EGLDisplay, EGLConfig, EGLint, EGLint *);
+    config_attr get = (config_attr)mg_egl_host("eglGetConfigAttrib");
+    if (!E.choose(E.display, attrs, choices, 16, &count)) return false;
+    for (int i = 0; i < count && i < 16; ++i) {
+        EGLint samples = 0;
+        if (get && get(E.display, choices[i], 0x3031 /* EGL_SAMPLES */, &samples) && samples) continue;
+        EGLSurface trial = E.create_pbuffer(E.display, choices[i], dims);
+        void *handle = NULL;
+        bool shared = trial && E.query_pointer(E.display, trial, EGL_D3D_TEXTURE_2D_SHARE_HANDLE_ANGLE, &handle) && handle;
+        if (trial) E.destroy_surface(E.display, trial);
+        if (shared) {
+            E.config = choices[i];
+            mg_info("java: verified DXGI texture export on EGL configuration %d", i);
+            return true;
+        }
+        E.get_error();
+    }
+    return false;
+}
+#endif
+
 static bool egl_ready(void)
 {
     if (E.state) return E.state == 1;
@@ -540,7 +580,7 @@ static bool egl_ready(void)
         EGLDisplay (*get_display)(void *) = (EGLDisplay(*)(void *))mg_egl_host("eglGetDisplay");
         const char *(*query)(EGLDisplay, EGLint) = (const char *(*)(EGLDisplay, EGLint))mg_egl_host("eglQueryString");
         EGLint major = 0, minor = 0;
-        bool ok;
+        bool ok, depth = false;
         E.initialize = (u32(*)(EGLDisplay, EGLint *, EGLint *))mg_egl_host("eglInitialize");
         E.choose = (u32(*)(EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint *))mg_egl_host("eglChooseConfig");
         E.create_context = (EGLContext(*)(EGLDisplay, EGLConfig, EGLContext, const EGLint *))mg_egl_host("eglCreateContext");
@@ -555,13 +595,20 @@ static bool egl_ready(void)
         ok = ok && E.display && E.initialize(E.display, &major, &minor);
         if (ok) {
             E.es3 = pick_config(true, true);
-            ok = E.es3 || pick_config(false, true) || pick_config(false, false);
+            depth = E.es3 || pick_config(false, true);
+            ok = depth || pick_config(false, false);
         }
         if (ok) {
             const char *ext = query ? query(E.display, EGL_EXTENSIONS) : NULL;
             E.surfaceless = ext && strstr(ext, "EGL_KHR_surfaceless_context");
             E.query_pointer = (u32(*)(EGLDisplay, EGLSurface, EGLint, void **))mg_egl_host("eglQuerySurfacePointerANGLE");
             E.share = E.query_pointer && ext && strstr(ext, "EGL_ANGLE_surface_d3d_texture_2d_share_handle");
+#ifdef MG_WP81
+            if (E.query_pointer && (E.share || (ext && strstr(ext, "EGL_ANGLE_query_surface_pointer")))) {
+                E.share = phone_share_config(depth);
+                if (!E.share) mg_info("java: no exportable EGL pbuffer, using readback");
+            }
+#endif
             E.current_context = (EGLContext(*)(void))mg_egl_host("eglGetCurrentContext");
             E.query_context = (u32(*)(EGLDisplay, EGLContext, EGLint, EGLint *))mg_egl_host("eglQueryContext");
 #if MG_MOBILE_GRAPHICS
@@ -590,7 +637,7 @@ typedef struct gl_ctx {
     int version;                       /* as made: 1, 2 or 3 */
 #if MG_MOBILE_GRAPHICS
 #ifdef MG_WP81
-    bool es2_pack;
+    bool es2_pack, nv_fence;
 #endif
     i32 bgra;                          /* frames read back as B, G, R, A: 1 yes, 0 no, -1 not asked yet */
 } gl_ctx;
@@ -707,9 +754,14 @@ typedef struct gl_surf {
     u32 swaps;
     u64 traced_at;                     /* trace-surfaces: when its frame was last looked at */
 #ifdef MG_WP81
-    bool pending, pbo_disabled;         /* Managed ES2: one outstanding read at most. */
+    bool pbo_disabled;
+    int slots, pending;
+    u32 fences[3], pbo[3];
+    u64 last_return, pace_start, gap_max, sleep_ns, late_ns, map_ns, submit_ns;
+    u32 pace_samples, delayed, deferred, reads;
+#else
+    u32 pbo[2];
 #endif
-    u32 pbo[2];                        /* One frame is read into one pack buffer */
     bool pbo_full[2];                  /*   while the frame before is taken out of the other */
 #else
     bool share_asked, mutex_failed;
@@ -914,7 +966,7 @@ static void use_window(void)
         /* Keep the views on the GPU even when ANGLE cannot export a
            texture. Only the completed GL layer crosses the CPU. */
         C.shell = 2;
-        C.upload.forced = mg_flag("gl-compose-upload");
+        C.upload.forced = !phone_adaptive || mg_flag("gl-compose-upload");
         mg_info("java: the app draws with EGL on a view: from now on its window is composed by the shell (uploaded GL layers)");
         return;
     }
@@ -1783,9 +1835,12 @@ failed:
 static void release_pack_buffers(gl_surf *s)
 {
     fn_gen_buffers del = FN(fn_gen_buffers, F_DELETE_BUFFERS, "glDeleteBuffers");
-    if (del && (s->pbo[0] || s->pbo[1])) del(2, s->pbo);
-    s->pbo[0] = s->pbo[1] = 0;
-    s->pending = false;
+    fn_gen_buffers drop = s->fences[0] ? FN(fn_gen_buffers, F_DEL_FENCES, "glDeleteFencesNV") : NULL;
+    if (drop && s->fences[0]) drop(s->slots, s->fences);
+    if (del && s->slots) del(s->slots, s->pbo);
+    memset(s->pbo, 0, sizeof(s->pbo));
+    memset(s->fences, 0, sizeof(s->fences));
+    s->pending = s->pbo_next = s->slots = 0;
 }
 
 /* Queue the current frame before mapping the previous one. Never wait on
@@ -1800,17 +1855,22 @@ static read_result es2_readback(gl_surf *s, gl_ctx *x, read_request request, fn_
     fn_map_range map = FN(fn_map_range, F_MAP_EXT, "glMapBufferRangeEXT");
     fn_unmap_buffer unmap = FN(fn_unmap_buffer, F_UNMAP_OES, "glUnmapBufferOES");
     fn_flush flush = FN(fn_flush, F_FLUSH, "glFlush");
-    int next = s->pbo_next;
+    typedef void (*fn_set_fence)(u32, u32);
+    typedef u8 (*fn_test_fence)(u32);
+    fn_set_fence set = x->nv_fence ? FN(fn_set_fence, F_SET_FENCE, "glSetFenceNV") : NULL;
+    fn_test_fence test = x->nv_fence ? FN(fn_test_fence, F_TEST_FENCE, "glTestFenceNV") : NULL;
     const void *pixels;
-    bool pending = s->pending;
+    int next = s->pbo_next, from;
+    u64 start = mg_time_monotonic_ns();
     if (!s->pbo[0]) {
         u64 limit = mg_mem_limit();
         int i;
         if (!gen || !del || !data || !get || !map || !unmap || !flush ||
-            size > (4u << 20) || (limit && mg_mem_usage() + (64ull << 20) > limit)) goto failed;
-        gen(2, s->pbo);
-        if (!s->pbo[0] || !s->pbo[1]) goto failed;
-        for (i = 0; i < 2; ++i) {
+            size > (10u << 20) || (limit && mg_mem_usage() + 2 * size + (64ull << 20) > limit)) goto failed;
+        s->slots = size <= (4u << 20) && (!limit || mg_mem_usage() + 3 * size + (80ull << 20) < limit) ? 3 : 2;
+        gen(s->slots, s->pbo);
+        for (i = 0; i < s->slots; ++i) {
+            if (!s->pbo[i]) goto failed;
             i32 bytes = 0;
             bind(GL_PIXEL_PACK_BUFFER, s->pbo[i]);
             /* STREAM_DRAW is a valid ES2 hint even on drivers which do
@@ -1819,26 +1879,48 @@ static read_result es2_readback(gl_surf *s, gl_ctx *x, read_request request, fn_
             get(GL_PIXEL_PACK_BUFFER, GL_BUFFER_SIZE, &bytes);
             if (bytes != (i32)size) goto failed;
         }
-        mg_info("java: asynchronous ES2 readback, two %dx%d pack buffers", s->width, s->height);
+        if (s->slots == 3 && x->nv_fence && set && test) {
+            fn_gen_buffers create = FN(fn_gen_buffers, F_GEN_FENCES, "glGenFencesNV");
+            if (create && FN(fn_gen_buffers, F_DEL_FENCES, "glDeleteFencesNV"))
+                create(s->slots, s->fences);
+        }
+        mg_info("java: asynchronous ES2 readback, %d %dx%d pack buffers, %s", s->slots, s->width, s->height,
+                s->fences[0] ? "NV fences" : "fixed delay");
     }
     if (request == READ_SWAP) {
         bind(GL_PIXEL_PACK_BUFFER, s->pbo[next]);
         read(0, 0, s->width, s->height, x->bgra ? GL_BGRA_EXT : GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        if (s->fences[0]) set(s->fences[next], 0x84F2 /* GL_ALL_COMPLETED_NV */);
         flush();
-        s->pbo_next ^= 1;
-        s->pending = true;
-        if (!pending) {
-            bind(GL_PIXEL_PACK_BUFFER, 0);
-            return READ_QUEUED;
-        }
+        s->submit_ns += mg_time_monotonic_ns() - start;
+        ++s->reads;
+        s->pbo_next = (next + 1) % s->slots;
+        ++s->pending;
+        from = (next + s->slots - 1) % s->slots;
+        /* Prefer one frame of latency. If the last transfer is still busy,
+           use the spare slot to defer mapping. At capacity consume the
+           oldest unless a newer completed picture can replace it. */
+        if (s->pending == 1 || (s->slots == 3 && (!s->fences[0] || !test(s->fences[from])))) {
+            if (s->pending < s->slots) {
+                if (s->pending > 1) ++s->deferred;
+                bind(GL_PIXEL_PACK_BUFFER, 0);
+                return READ_QUEUED;
+            }
+            from = s->pbo_next;
+            s->pending = 2;
+        } else s->pending = 1;
     } else {
-        s->pending = false;
+        /* On idle drain only the newest frame, even after two deferred reads. */
+        from = (next + s->slots - 1) % s->slots;
+        s->pending = 0;
     }
-    bind(GL_PIXEL_PACK_BUFFER, s->pbo[next ^ 1]);
+    start = mg_time_monotonic_ns();
+    bind(GL_PIXEL_PACK_BUFFER, s->pbo[from]);
     pixels = map(GL_PIXEL_PACK_BUFFER, 0, (intptr_t)size, GL_MAP_READ_BIT);
     if (!pixels) goto failed;
     memcpy(s->pixels, pixels, size);
     if (!unmap(GL_PIXEL_PACK_BUFFER)) goto failed;
+    s->map_ns += mg_time_monotonic_ns() - start;
     bind(GL_PIXEL_PACK_BUFFER, 0);
     return READ_READY;
 
@@ -1881,6 +1963,7 @@ static read_result read_back(gl_surf *s, gl_ctx *x, read_request request)
     }
     if (x->bgra < 0) {
 #ifdef MG_WP81
+        x->nv_fence = ext && strstr(ext, "GL_NV_fence");
         x->es2_pack = x->version == 2 && mg_egl_es2_pack_buffers(ext);
         x->bgra = mg_egl_readback_bgra(x->version >= 2, ext, get);
 #else
@@ -2029,12 +2112,45 @@ static void pace(gl_surf *s)
     u64 wait;
     if (unpaced < 0) unpaced = mg_flag("gl-unpaced") ? 1 : 0;
     if (unpaced) return;
-    wait = mg_java_gl_pace(&s->due, mg_time_monotonic_ns());
+    u64 now = mg_time_monotonic_ns();
+    wait = mg_java_gl_pace(&s->due, now);
+#ifdef MG_WP81
+    /* Win32 Sleep rounds up to a millisecond. Target the nearest tick,
+       accounting for the time spent releasing EGL. No busy waiting. */
+    if (wait >= 500000) {
+        void *paused = mg_egl_turn_pause();
+        u64 released = mg_time_monotonic_ns();
+        if (s->due >= released + 500000) mg_sleep_ns(s->due - released - 499999);
+        mg_egl_turn_resume(paused);
+    }
+    u64 end = mg_time_monotonic_ns();
+    if (!s->pace_start) s->pace_start = end;
+    if (s->last_return) {
+        u64 gap = end - s->last_return;
+        if (gap > s->gap_max) s->gap_max = gap;
+        if (gap > 25000000) ++s->delayed;
+    }
+    s->last_return = end;
+    ++s->pace_samples;
+    s->sleep_ns += end - now;
+    if (wait && end > s->due) s->late_ns += end - s->due;
+    if (end - s->pace_start >= 5000000000ull) {
+        double n = s->pace_samples * 1e6, r = s->reads ? s->reads * 1e6 : 1e6;
+        mg_info("java: GL pacing: %u swaps, %u gaps over 25 ms, max %.2f ms, wait %.2f ms, overshoot %.2f ms per swap; "
+                "ES2 submit %.2f ms, map and copy %.2f ms per read, %u deferred",
+                s->pace_samples, s->delayed, s->gap_max / 1e6, s->sleep_ns / n, s->late_ns / n,
+                s->submit_ns / r, s->map_ns / r, s->deferred);
+        s->pace_start = end;
+        s->gap_max = s->sleep_ns = s->late_ns = s->submit_ns = s->map_ns = 0;
+        s->pace_samples = s->delayed = s->deferred = s->reads = 0;
+    }
+#else
     if (wait) {
         void *paused = mg_egl_turn_pause();
         mg_sleep_ns(wait);
         mg_egl_turn_resume(paused);
     }
+#endif
 }
 
 /*
@@ -2146,13 +2262,26 @@ static bool ring_frame(gl_surf *s, gl_ctx *x, layer *l, bool *shown, u64 *finish
     int cur = s->ring_cur, prev = s->ring_prev, next = (cur + 1) % s->ring_n;
     bool active = true, taken = false;
     void *paused;
-    if (flush) flush();
     s->ring_fence[cur] = E.create_sync(E.display, 0x30F9 /* EGL_SYNC_FENCE_KHR */, NULL);
+    if (flush) flush();
+#ifdef MG_WP81
+    if (!s->ring_fence[cur]) {
+        ring_drop(s);
+        return false;
+    }
+#endif
     *finished = mg_time_monotonic_ns();
     if (prev >= 0) {
         if (s->ring_fence[prev]) {
             /* (A second at the most; EGL_SYNC_FLUSH_COMMANDS_BIT_KHR.) */
+#ifdef MG_WP81
+            if (E.client_wait(E.display, s->ring_fence[prev], 1, 1000000000ull) != 0x30F6) {
+                ring_drop(s);
+                return false;
+            }
+#else
             E.client_wait(E.display, s->ring_fence[prev], 1, 1000000000ull);
+#endif
             E.destroy_sync(E.display, s->ring_fence[prev]);
             s->ring_fence[prev] = NULL;
         }
@@ -2195,12 +2324,18 @@ static bool ring_frame(gl_surf *s, gl_ctx *x, layer *l, bool *shown, u64 *finish
         if (active) {
             paused = mg_egl_turn_pause();
             tell_content(s, l);
+#ifdef MG_WP81
+            t_ring_frame = s->ring_share[prev];
+#endif
             taken = g_shell->gl_frame(g_shell->user, layer_index(l), s->ring_share[prev], s->width, s->height);
+#ifdef MG_WP81
+            t_ring_frame = NULL;
+#endif
             mg_egl_turn_resume(paused);
         }
     }
     *shown = taken;
-#if MG_MOBILE_GRAPHICS
+#if MG_MOBILE_GRAPHICS && !defined(MG_WP81)
     s->ring_prev = cur;
     s->ring_cur = next;
     s->handle = s->ring[next];
@@ -2231,8 +2366,10 @@ static bool ring_frame(gl_surf *s, gl_ctx *x, layer *l, bool *shown, u64 *finish
     s->ring_cur = next;
     s->share = s->ring_share[next];
     return true;
+#endif
 }
 
+#if !MG_MOBILE_GRAPHICS
 static bool transfer_texture_mutex(void *mutex, bool take_back, bool *failed)
 {
     if (*failed) return false;
@@ -2253,8 +2390,8 @@ static void query_surface_share(gl_surf *s)
         else mg_note_once("java: EGL gave no shared handle for a surface's texture (EGL error 0x%x)", (unsigned)E.get_error());
         s->mutex = s->share ? mg_egl_surface_mutex(E.display, s->handle) : NULL;
     }
-#endif
 }
+#endif
 
 static bool shell_frame(gl_surf *s, layer *l, bool *shown, u64 *finished)
 {
@@ -2627,8 +2764,14 @@ N(EN_resizeSurface)
 #endif
     if (s->pbo[0] && s->pbo_ctx == (void *)x) {
         /* (The old size's pack buffers, of this context, which is current: made again at the next read back.) */
-        fn_gen_buffers del = FN(fn_gen_buffers, F_DELETE_BUFFERS, "glDeleteBuffers");
-        if (del) del(2, s->pbo);
+#ifdef MG_WP81
+        if (s->slots) release_pack_buffers(s);
+        else
+#endif
+        {
+            fn_gen_buffers del = FN(fn_gen_buffers, F_DELETE_BUFFERS, "glDeleteBuffers");
+            if (del) del(2, s->pbo);
+        }
     }
     s->pbo_ctx = NULL;
     s->pbo[0] = s->pbo[1] = 0;

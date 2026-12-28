@@ -170,7 +170,9 @@ bool Output::needsRebuild() const {
 HRESULT Output::createDevice(ICoreWindow* window, bool shared) {
     const bool previousNight = night;
     const UINT32 previousAccent = accent;
+    const int renderWidth = widthPx;
     *this = Output();
+    widthPx = renderWidth;
     night = previousNight;
     accent = previousAccent;
     ABI::Windows::Foundation::Rect bounds{};
@@ -220,7 +222,7 @@ HRESULT Output::createDevice(ICoreWindow* window, bool shared) {
     CHECK(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                               reinterpret_cast<IUnknown**>(fonts.GetAddressOf())));
     auto props = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(desc.Format, D2D1_ALPHA_MODE_IGNORE), 128, 128);
+        D2D1::PixelFormat(desc.Format, D2D1_ALPHA_MODE_IGNORE), widthPx * 96.f / 360, widthPx * 96.f / 360);
     CHECK(factory->CreateDxgiSurfaceRenderTarget(surface.Get(), &props, &target));
     CHECK(target->CreateSolidColorBrush(D2D1::ColorF(0xffffff), &brush));
     if (shared) {

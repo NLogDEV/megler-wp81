@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Test build 0.2.0.7
+
+- [Graphics settings](docs/WP81.md#graphics) let you toggle adaptive composition and render Android at native resolution.
+- OpenGL ES 2 games can use three readback buffers. Compatible drivers can share fenced textures directly with Direct2D.
+- Frame pacing accounts for Windows timer rounding. The log reports long gaps and readback costs. Periodic JIT cache saves run at lower priority.
+
 ### Test build 0.2.0.6
 
 - Facebook Lite and other Fresco apps can reserve large bitmap placeholders without allocating pixels. Near the phone’s memory limit, Megler starts GC sooner and releases more cached images.

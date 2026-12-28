@@ -131,6 +131,7 @@ static void scanStore(const wstring& root,std::vector<Entry>& items){
     FindClose(it);
 }
 struct Store {
+    int density = 213;
     enum Step : LONG {Idle,Posting,Preparing,Confirm,Working,Result};
     volatile LONG step=Idle;
     wstring root,source,name,current,notice;
@@ -297,7 +298,7 @@ struct Store {
     }
     bool unpack(const wstring& file,const wstring& base,const wstring& parts){
         auto result=megler_bundle_unpack(utf8(file).c_str(),utf8(base).c_str(),utf8(parts).c_str(),
-                                         213,languages.c_str(),nullptr,nullptr);
+                                         density,languages.c_str(),nullptr,nullptr);
         Report unpacked;
         unpacked.read(result);megler_free(result);
         if(!unpacked.ok)notice=unpacked.error;

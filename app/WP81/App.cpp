@@ -16,6 +16,7 @@ extern "C" {
 #include <windows.web.http.filters.h>
 #include <robuffer.h>
 #include <windows.globalization.h>
+#include <windows.graphics.display.h>
 #include <windows.ui.viewmanagement.h>
 #include "PhoneMedia.h"
 #include "player/MediaHost.h"
@@ -312,7 +313,8 @@ struct Session {
         cfg.wp81_safe_start = s->safeStart;
         cfg.width = s->width;
         cfg.height = s->height;
-        cfg.density_dpi = 213;
+        cfg.density_dpi = s->store.density;
+        mg_wp81_set_adaptive(settings.adaptive);
         cfg.user = s;
         cfg.on_exit = exited;
         cfg.display.user = s;
@@ -397,7 +399,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         session->width = turn & 1 ? ui.heightPx : ui.widthPx;
         session->height = turn & 1 ? ui.widthPx : ui.heightPx;
         Output::turnTo(turn);
-        megler_set_surface(session->width, session->height, 213, turn);
+        megler_set_surface(session->width, session->height, session->store.density, turn);
         ui.dirty = true;
     }
     HRESULT setup() {
@@ -576,9 +578,20 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                     ui.dirty = true;
                     return;
                 }
+                if (!pendingTile.empty()){openTile();return;}
+                if (ui.widthPx != renderWidth) {
+                    for (auto& entry : catalog.items) entry.icon.Reset();
+                    ui.widthPx = renderWidth;
+                    if (FAILED(ui.create(window.Get()))) {
+                        ui.widthPx = 480;
+                        if (FAILED(ui.create(window.Get()))) { closed = true; return; }
+                        message = L"Native resolution unavailable. Turn it off in Graphics.";
+                        ui.dirty = true;
+                        return;
+                    }
+                }
                 session->width = ui.widthPx;
                 session->height = ui.heightPx;
-                if(!pendingTile.empty()){openTile();return;}
                 startedAt = GetTickCount64();
                 watchdog.reset(startedAt);
                 device.start();
@@ -768,7 +781,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         if (state == Ready) drawLibrary();
         else {
             ui.label(L"MEGLER",18,24,15,ui.ink());
-            ui.label(L"0.2.0.6",253,24,14,ui.muted(),90);
+            ui.label(L"0.2.0.7",253,24,14,ui.muted(),90);
             if(modal())drawPrompt();
             else if(active()&&watchdog.seen&&!ui.frames)ui.label(L"Waiting for the app…",18,140,24,ui.ink());
             else if (state == Finished || showingStartup) {

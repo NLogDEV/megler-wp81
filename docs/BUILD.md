@@ -41,6 +41,10 @@ Run these checks from the repository root after building. The ARM tests use the 
 ```bash
 g++ -std=c++17 -Icore/include app/WP81/test_dns.cpp -o build/wp81/test_dns
 build/wp81/test_dns
+g++ -std=c++17 -Icore/include app/WP81/test_display.cpp -o build/wp81/test_display
+build/wp81/test_display
+gcc -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections app/WP81/test_readback.c -o build/wp81/test_readback
+build/wp81/test_readback
 python -m pip install unicorn pefile
 for test in runtime dns_runtime 420o video_pool; do
   python "app/WP81/test_$test.py" build/wp81/Megler_WP81_ARM.appx build/wp81/Megler.map || exit 1

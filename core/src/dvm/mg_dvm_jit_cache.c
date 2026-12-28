@@ -1104,8 +1104,18 @@ void mg_dvm_jit_cache_tick(void)
 #endif
     mg_dvm_jit_census(&js);
     if (js.compiled <= g_saved_compiled) return;
-    if ((!g_saves && up >= 30000000000ull) || (g_saves && now - g_last_save_ns >= 120000000000ull && js.compiled - g_saved_compiled >= 16))
+    if ((!g_saves && up >= 30000000000ull) || (g_saves && now - g_last_save_ns >= 120000000000ull && js.compiled - g_saved_compiled >= 16)) {
+#ifdef MG_WP81
+        /* Periodic snapshots may compete with a game that never goes idle.
+           Leave suspension and exit saves at the caller's normal priority. */
+        int priority = mg_thread_priority(NULL, NULL);
+        if (priority >= 0) mg_thread_set_priority(NULL, -1);
+#endif
         mg_dvm_jit_cache_save(g_saves ? "every two minutes while methods are compiled" : "half a minute after the start");
+#ifdef MG_WP81
+        if (priority >= 0) mg_thread_set_priority(NULL, priority);
+#endif
+    }
 }
 
 void mg_dvm_jit_cache_first_frame(u64 ns)
