@@ -41,8 +41,33 @@ public final class MainActivity extends Activity {
         if (!ok) throw new AssertionError(what);
     }
 
+    private static void workers() {
+        final java.util.concurrent.atomic.AtomicInteger finished = new java.util.concurrent.atomic.AtomicInteger();
+        Thread[] group = new Thread[8];
+        for (int i = 0; i < group.length; i++) {
+            group[i] = new Thread(new Runnable() {
+                @Override public void run() {
+                    for (int j = 0; j < 256; j++) {
+                        byte[] bytes = new byte[32];
+                        check(bytes[0] == 0 && bytes[31] == 0, "uncleared allocation");
+                        bytes[31] = 1;
+                    }
+                    finished.incrementAndGet();
+                }
+            }, "layout-probe-" + i);
+            group[i].start();
+        }
+        try {
+            for (Thread worker : group) worker.join(5000);
+        } catch (InterruptedException e) {
+            throw new AssertionError(e);
+        }
+        check(finished.get() == group.length, "worker launch or allocation failed");
+    }
+
     @Override public void onCreate(android.os.Bundle state) {
         super.onCreate(state);
+        workers();
         Row row = new Row(this);
         int spec = View.MeasureSpec.makeMeasureSpec(100, View.MeasureSpec.EXACTLY);
         row.measure(spec, spec);
