@@ -3767,7 +3767,14 @@ static void memory_look(u64 now)
         P.told = 0;
         return;
     }
-    if (level == 15 && (!P.low_at || now - P.low_at >= 60000000000ull)) {
+    u64 repeat = 60000000000ull;
+#ifdef MG_WP81
+    /* A second decode burst can consume the remaining room well inside
+       one minute. Rate-limit repeated critical callbacks even then. */
+    if (limit && limit <= (512ull << 20) && used + (32ull << 20) >= limit)
+        repeat = 10000000000ull;
+#endif
+    if (level == 15 && (!P.low_at || now - P.low_at >= repeat)) {
         low = true;
         P.low_at = now ? now : 1;
     }

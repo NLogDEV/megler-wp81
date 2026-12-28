@@ -290,6 +290,17 @@ static volatile bool g_pressed;
  */
 static volatile i32 g_hurry, g_hurry_asked;
 
+/* Decide before the first stop and keep the policy through the final
+ * reference pass. A phone can hit its own cap while the OS has free RAM. */
+static bool discard_soft_caches(void)
+{
+#ifdef MG_WP81
+    const u64 cap = mg_mem_limit();
+    if (cap && cap <= (512ull << 20)) return mg_mem_usage() >= cap * 85 / 100;
+#endif
+    return false;
+}
+
 /* Whether the machine has less than PRESSED_BELOW free; where the host does not say, whether the app uses more than three
    fifths of its limit (a test's probes); false where neither is known. */
 static bool memory_pressed(void)
@@ -1873,6 +1884,10 @@ static u64 budget_after(u64 live)
         const u64 headroom = used < cap ? cap - used : 0;
         const u64 share = headroom > reserve ? (headroom - reserve) / 3 : 0;
         if (share < room) room = share;
+        /* At most three normal budgets left in the process. Start the
+           concurrent pass sooner, while pixel decoders can still run. */
+        if (g_min_budget == MIN_BUDGET && headroom <= (24ull << 20))
+            return 4ull << 20;
         /* Give allocation bursts an extra 4 MiB only with ample room for
            both the app and the system. Keep explicit test budgets intact. */
         if (g_min_budget == MIN_BUDGET && budget < (12ull << 20) &&
@@ -2028,7 +2043,10 @@ static bool collect(const char *reason, bool sweep, mg_dvm_gc_result *out)
     char large[600], classes[900];
     u64 t0, tl, t1 = 0, t2 = 0, t3, frozen0;
     u32 objects;
-    bool ok, clear_soft = !strcmp(reason, "out of memory");
+    bool ok, clear_soft = !strcmp(reason, "out of memory") || (sweep && discard_soft_caches());
+#ifdef MG_WP81
+    if (!strcmp(reason, "a bitmap found no room")) clear_soft = true;
+#endif
     makers made;
     void (*in_stop)(int stop);
     large[0] = classes[0] = 0;
@@ -3089,6 +3107,7 @@ static void collect_alongside(void)
     u32 objects, written = 0, released = 0, since0 = 0, native0 = 0, followed = 0, precleaned = 0, passes = 0, ahead = 0;
     u64 held = 0, black = 0, traced = 0, tr = 0, tc = 0;
     const bool later = roots_later(), preclean = preclean_on(), decide_ahead = ahead_on();
+    const bool clear_soft = discard_soft_caches();
     bool strings_held = false;
     char made_by[200], large[600], classes[900], compacted[600];
     bool ok, hurried, phantoms_after = false;
@@ -3142,8 +3161,8 @@ static void collect_alongside(void)
         mg_dvm_heap_clear_marks();
         tm = mg_time_monotonic_ns() - tm;
         mg_dvm_heap_alloc_black(true);
-        /* (Soft references keep theirs: this collection is never the one before an OutOfMemoryError.) */
-        g_soft_kept = true;
+        /* A phone close to its process limit can shed soft caches during this pass. */
+        g_soft_kept = !clear_soft;
         /* (What was made before it: what was made while it marks is the difference at its end.) */
         since0 = (u32)g_since;
         native0 = (u32)g_native_since;
@@ -3253,7 +3272,7 @@ static void collect_alongside(void)
         td = tq - td;
         /* (From here the stop is not given up; one given up before clears no reference, and nothing is freed after it.) */
         if (g_referent >= 0 && stop_committed()) {
-            process_references(false, false);
+            process_references(clear_soft, false);
             phantoms_after = true;
         }
         tq = mg_time_monotonic_ns() - tq;

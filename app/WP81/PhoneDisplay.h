@@ -6,8 +6,10 @@ namespace phone {
 // A phone can have contiguous address space left but very little of its
 // process allowance. Leave room for a decoder and avoid cycling the caches
 // every time the working set fluctuates across the high watermark.
-inline bool trimGraphics(bool trimmed, uint64_t used, uint64_t limit) {
-    if (!limit || !used) return false;
+// 0 normal, 1 trimmed, 2 critical. Use a lower threshold on recovery.
+inline unsigned trimGraphics(unsigned trimmed, uint64_t used, uint64_t limit) {
+    if (!limit || !used) return 0;
+    if (limit <= (512ull << 20) && used * 100 >= limit * (trimmed == 2 ? 81 : 87)) return 2;
     const uint64_t reserve = (trimmed ? 96ull : 64ull) << 20;
     return used + reserve >= limit || (limit <= (512ull << 20) && used * 100 >= limit * (trimmed ? 68 : 77));
 }

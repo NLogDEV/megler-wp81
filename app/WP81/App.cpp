@@ -341,7 +341,7 @@ struct Session {
             cfg.gfx.present = nullptr;
             cfg.gfx.gl_frame = nullptr;
         } else {
-            Output::connect(cfg.gfx, [](bool trimmed) {
+            Output::connect(cfg.gfx, [](unsigned trimmed) {
                 return trimGraphics(trimmed, usage(), limit());
             });
         }

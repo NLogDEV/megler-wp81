@@ -247,7 +247,7 @@ public:
 #ifdef MG_WP81
         int (*phoneTurn)() = nullptr;
         bool (*phoneRefresh)() = nullptr;
-        bool (*phoneTrim)(bool trimmed) = nullptr;
+        unsigned (*phoneTrim)(unsigned trimmed) = nullptr;
 #endif
         void* user = nullptr;
         /// The texture the picture is drawn into, width x height,

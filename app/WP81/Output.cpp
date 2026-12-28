@@ -84,7 +84,7 @@ static bool uploadLayer(int index, const void* pixels, int w, int h, bool bgra) 
     return taken;
 }
 
-void Output::connect(megler_gfx_host& gfx, bool (*trim)(bool)) {
+void Output::connect(megler_gfx_host& gfx, unsigned (*trim)(unsigned)) {
     mg_wp81_set_gl_upload(gfx.present && gfx.gl_place && gfx.gl_frame ? uploadLayer : nullptr);
     if (!gfx.present) {
         gfx.gl_frame = nullptr;

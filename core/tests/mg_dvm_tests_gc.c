@@ -888,6 +888,12 @@ static u64 g_test_available, g_test_addresses;
 static MG_HOSTCB u64 test_available(void) { return g_test_available; }
 static u64 test_addresses(void) { return g_test_addresses; }
 
+#ifdef MG_WP81
+static u64 phone_used;
+static MG_HOSTCB u64 phone_gc_limit(void) { return 390ull << 20; }
+static MG_HOSTCB u64 phone_gc_usage(void) { return phone_used; }
+#endif
+
 static void test_gc_budget_by_free_memory(void)
 {
     static mg_jobj *held[24];
@@ -895,6 +901,15 @@ static void test_gc_budget_by_free_memory(void)
     mg_dvm_gc_result r;
     int i;
     say("the collector: the budget within the machine's free memory");
+#ifdef MG_WP81
+    mg_dvm_gc_set_min_budget(8u << 20);
+    mg_mem_set_probe(phone_gc_limit, phone_gc_usage);
+    phone_used = 379ull << 20;
+    CHECK(mg_dvm_gc("test burst", &r) && mg_dvm_gc_budget() == (4u << 20));
+    phone_used = 310ull << 20;
+    CHECK(mg_dvm_gc("test recovered", &r) && mg_dvm_gc_budget() >= (8u << 20));
+    mg_mem_set_probe(NULL, NULL);
+#endif
     mg_dvm_gc_set_min_budget(1u << 20);
     for (i = 0; i < (int)MG_COUNT(held); i++) {
         held[i] = mg_dvm_new_array("[B", 1 << 20);

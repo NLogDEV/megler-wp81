@@ -252,6 +252,28 @@ static void test_bitmaps(void)
     int i;
     say("  bitmaps: pixels as Java reads and writes them, in memory, and in Android's byte order");
     mg_java_gfx_stats(&bytes0, &count0);
+#ifdef MG_WP81
+    /* The Fresco allocation in the 390 MiB phone trace. */
+    bm = call("bmNew", 2, I(1), I(1280000)).j;
+    CHECK(bm != 0);
+    erase(bm);
+    mg_java_gfx_stats(&bytes1, &count1);
+    CHECK(bytes1 == bytes0 && count1 == count0 + 1);
+    call("bmFree", 1, J(bm));
+    mg_java_gfx_stats(&bytes1, &count1);
+    CHECK(bytes1 == bytes0 && count1 == count0);
+    bm = call("bmNew", 2, I(1), I(1280000)).j;
+    CHECK_HEX(call("bmGetPixel", 3, J(bm), I(0), I(100)).i, 0u);
+    call("bmSetPixel", 4, J(bm), I(0), I(1279999), I(-1));
+    CHECK_HEX(call("bmGetPixel", 3, J(bm), I(0), I(1279999)).i, 0xffffffffu);
+    mg_java_gfx_stats(&bytes1, &count1);
+    CHECK(bytes1 == bytes0 + 5120000 && count1 == count0 + 1);
+    erase(bm);
+    CHECK_HEX(call("bmGetPixel", 3, J(bm), I(0), I(1279999)).i, 0u);
+    call("bmFree", 1, J(bm));
+    mg_java_gfx_stats(&bytes1, &count1);
+    CHECK(bytes1 == bytes0 && count1 == count0);
+#endif
     bm = call("bmNew", 2, I(4), I(3)).j;
     CHECK(bm != 0);
     mg_java_gfx_stats(&bytes1, &count1);

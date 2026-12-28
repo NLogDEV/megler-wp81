@@ -42,7 +42,7 @@ struct Output {
     HRESULT submit();
     void uploadFrame();
     static void waitFrame();
-    static void connect(megler_gfx_host& gfx, bool (*trim)(bool));
+    static void connect(megler_gfx_host& gfx, unsigned (*trim)(unsigned));
     HRESULT createDevice(ICoreWindow*, bool shared);
     static void turnTo(int rotation);
     float height = 600;

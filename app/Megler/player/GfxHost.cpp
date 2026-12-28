@@ -415,7 +415,7 @@ struct State {
     std::atomic<int> textOutlines{0};
     // Addresses short (trimGraphicsCaches): whether to cut what is kept, and whether it is cut now.
     std::atomic<bool> addressTrim{true};
-    bool trimmed = false;
+    unsigned trimmed = 0;
     std::atomic<DWORD> presentThread{0};
     /// Clips found to be one rounded rectangle (clipPath), and the drawings under such clips: with the box alone, filled
     /// through the rectangle (fillThroughRound), with a layer.
@@ -6576,20 +6576,22 @@ void trimGraphicsCaches() {
     GpuDevice* d = gpuDev();
     if (!d || gpuGone()) return;
     const uint32_t largest = largestFreeMb();
-    bool pressure = largest < (s.trimmed ? 128u : 32u);
+    unsigned pressure = largest < (s.trimmed ? 128u : 32u);
 #ifdef MG_WP81
-    bool (*phoneTrim)(bool);
+    unsigned (*phoneTrim)(unsigned);
     {
         std::lock_guard<std::mutex> lock(s.windowMutex);
         phoneTrim = s.window.phoneTrim;
     }
-    if (phoneTrim && phoneTrim(s.trimmed)) pressure = true;
+    if (phoneTrim) pressure = std::max(pressure, phoneTrim(s.trimmed));
 #endif
-    if (!s.trimmed && pressure) {
+    if (pressure && pressure != s.trimmed) {
+        const uint64_t bitmapLimit = pressure == 2 ? (2ull << 20) : trimmedBudget;
+        const uint64_t textureLimit = pressure == 2 ? (1ull << 20) : trimmedTextures;
         uint64_t keptWas, spare;
         {
             std::lock_guard<std::mutex> lock(s.gpuMutex);
-            s.trimmed = true;
+            s.trimmed = pressure;
             spare = s.freeBytes;
             s.freeTargets.clear();
             s.freeReadables.clear();
@@ -6598,21 +6600,21 @@ void trimGraphicsCaches() {
         {
             std::lock_guard<std::mutex> lock(s.keptMutex);
             keptWas = s.keptBytes;
-            keptBudgetNow.store(trimmedBudget, std::memory_order_relaxed);
+            keptBudgetNow.store(bitmapLimit, std::memory_order_relaxed);
             makeRoomForKept(0);
         }
         if (d->d2dDevice) {
-            d->d2dDevice->SetMaximumTextureMemory(trimmedTextures);
+            d->d2dDevice->SetMaximumTextureMemory(textureLimit);
             d->d2dDevice->ClearResources(0);
         }
         say("memory pressure (the largest free stretch %u MB): what the graphics processor keeps for use again is cut -- the kept bitmaps "
             "%.1f MB to %u at most, Direct2D's own textures to %u MB, %.1f MB of spare canvases' bitmaps let go of "
-            "(the flag no-gpu-trim keeps them)", unsigned(largest), double(keptWas) / 1048576.0, unsigned(trimmedBudget >> 20), unsigned(trimmedTextures >> 20),
+            "(the flag no-gpu-trim keeps them)", unsigned(largest), double(keptWas) / 1048576.0, unsigned(bitmapLimit >> 20), unsigned(textureLimit >> 20),
             double(spare) / 1048576.0);
     } else if (s.trimmed && !pressure) {
         {
             std::lock_guard<std::mutex> lock(s.gpuMutex);
-            s.trimmed = false;
+            s.trimmed = 0;
         }
         keptBudgetNow.store(keptBudget, std::memory_order_relaxed);
         if (d->d2dDevice) d->d2dDevice->SetMaximumTextureMemory(keptBudget);
@@ -9163,11 +9165,12 @@ GpuDevice* makeGpuDevice(std::string* why) {
     // of it in use and no 16 MB stretch of addresses left (package 540). 48 MB is a screen of 1440x2560 three times over.
     const UINT64 kept = d->d2dDevice->GetMaximumTextureMemory();
     // (A device made again after a loss while the addresses run short keeps as little as the one before: trimGraphicsCaches.)
-    d->d2dDevice->SetMaximumTextureMemory(s.trimmed ? trimmedTextures : keptBudget);
+    const uint64_t textureLimit = s.trimmed == 2 ? (1ull << 20) : s.trimmed ? trimmedTextures : keptBudget;
+    d->d2dDevice->SetMaximumTextureMemory(textureLimit);
     if (!s.dev.load()) {
         const uint32_t combinedMbAfter = combinedMb(&combinedAfter);
         say("Direct2D keeps at most %u MB of textures for use again (it would have kept %llu MB); the graphics driver's write-combined memory "
-            "as its device was made: %u blocks, %u MB (%u, %u MB before)", unsigned((s.trimmed ? trimmedTextures : keptBudget) >> 20), static_cast<unsigned long long>(kept >> 20), unsigned(combinedAfter),
+            "as its device was made: %u blocks, %u MB (%u, %u MB before)", unsigned(textureLimit >> 20), static_cast<unsigned long long>(kept >> 20), unsigned(combinedAfter),
             unsigned(combinedMbAfter), unsigned(combinedBefore), unsigned(combinedMbBefore));
     }
     if (!drawsOnGpu(d.get())) {

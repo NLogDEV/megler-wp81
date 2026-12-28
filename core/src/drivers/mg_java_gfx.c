@@ -532,7 +532,21 @@ static u32 filtered(int mode, u32 filter, u32 color)
 /* ---------------------------------------------------------------- bitmaps */
 
 /* (`say`: a big one that finds no room says so and the address map; bm_new_collecting says it only after its second try.) */
-static gbitmap *bm_make(i64 w, i64 h, bool say)
+/* Fresco sizes its pool in pixels, using a 1 x N bitmap as a capacity
+ * token. Bitmap.reconfigure replaces the native handle, so there is no
+ * reason to commit the temporary BGRA plane unless someone uses it. */
+static bool bm_pool_shape(i64 w, i64 h)
+{
+#ifdef MG_WP81
+    return w == 1 && h >= 65536;
+#else
+    (void)w;
+    (void)h;
+    return false;
+#endif
+}
+
+static gbitmap *bm_create(i64 w, i64 h, bool say, bool defer)
 {
     gbitmap *b;
     /* The original's limit: 2^28 pixels, a gigabyte. calloc refuses long before that on a phone. */
@@ -546,8 +560,8 @@ static gbitmap *bm_make(i64 w, i64 h, bool say)
      * java.lang.OutOfMemoryError: Bitmap 1536x2048 (12 MB, a picture its native code decoded), its 32-bit process's free
      * addresses cut into stretches of 7 MB at most, both 48 MB reserves still kept.
      */
-    b->px = (u8 *)mg_big_alloc_pixels((size_t)h * (size_t)w * 4, "bitmaps' pixels");
-    if (!b->px) {
+    if (!defer) b->px = (u8 *)mg_big_alloc_pixels((size_t)h * (size_t)w * 4, "bitmaps' pixels");
+    if (!defer && !b->px) {
         free(b);
         /*
          * What cut the addresses up, where a big one found none: the map, with what lies on each side of each free stretch
@@ -569,7 +583,7 @@ static gbitmap *bm_make(i64 w, i64 h, bool say)
     mg_lock_acquire(&g_lock);
     if (!++g_next_id) g_next_id = 1;
     b->id = g_next_id;
-    g_bytes += (u64)b->stride * (u64)b->h;
+    if (b->px) g_bytes += (u64)b->stride * (u64)b->h;
     g_count++;
 #ifdef MG_WP81
     mg_dvm_gc_pixels(g_bytes);
@@ -584,6 +598,8 @@ static gbitmap *bm_make(i64 w, i64 h, bool say)
     return b;
 }
 
+/* Decoders and internal copies always need their storage immediately. */
+static gbitmap *bm_make(i64 w, i64 h, bool say) { return bm_create(w, h, say, false); }
 static gbitmap *bm_new(i64 w, i64 h) { return bm_make(w, h, true); }
 
 /*
@@ -598,7 +614,8 @@ static gbitmap *bm_new(i64 w, i64 h) { return bm_make(w, h, true); }
  */
 static gbitmap *bm_new_collecting(i64 w, i64 h)
 {
-    gbitmap *b = bm_make(w, h, false);
+    const bool defer = bm_pool_shape(w, h) && !mg_artvm_routed();
+    gbitmap *b = bm_create(w, h, false, defer);
     u64 bytes = 0;
     u32 count = 0;
     if (b || w <= 0 || h <= 0 || w > 0x7fffffff / 4 || w * h > ((i64)1 << 28)) return b;
@@ -615,17 +632,42 @@ static gbitmap *bm_new_collecting(i64 w, i64 h)
             (int)w, (int)h, (unsigned)count, (unsigned)(bytes >> 20));
     mg_dvm_gc("a bitmap found no room", NULL);
     mg_dvm_gc_run_finalization();
-    b = bm_make(w, h, true);
+    b = bm_create(w, h, true, defer);
     mg_java_gfx_stats(&bytes, &count);
     mg_info("gfx: the bitmap of %dx%d %s after the collection (%u bitmaps hold %u MB)", (int)w, (int)h, b ? "was made" : "found no room either",
             (unsigned)count, (unsigned)(bytes >> 20));
     return b;
 }
 
-static gbitmap *bm_of(i64 h)
+static gbitmap *bm_handle(i64 h)
 {
     gbitmap *b = (gbitmap *)pointer(h);
     return b && b->magic == BM_MAGIC ? b : NULL;
+}
+
+static gbitmap *bm_of(i64 h)
+{
+    gbitmap *b = bm_handle(h);
+#ifdef MG_WP81
+    /* Only potential pool tokens need synchronization on first access.
+       In particular, never materialize one just to recycle it. */
+    if (b && bm_pool_shape(b->w, b->h)) {
+        mg_lock_acquire(&g_lock);
+        if (!b->px) {
+            size_t bytes = (size_t)b->stride * b->h;
+            b->px = (u8 *)mg_big_alloc_pixels(bytes, "bitmap pool pixels");
+            if (!b->px) {
+                mg_lock_release(&g_lock);
+                mg_dvm_throw("java/lang/OutOfMemoryError", "Bitmap pool pixels");
+                return NULL;
+            }
+            g_bytes += bytes;
+            mg_dvm_gc_pixels(g_bytes);
+        }
+        mg_lock_release(&g_lock);
+    }
+#endif
+    return b;
 }
 
 static u32 *bm_row(const gbitmap *b, i32 y) { return (u32 *)(void *)(b->px + (size_t)y * (size_t)b->stride); }
@@ -704,7 +746,7 @@ static void bm_free(gbitmap *b)
     b->canvases = NULL;
     b->released = true;
     if (!kept) {
-        g_bytes -= (u64)b->stride * (u64)b->h;
+        if (b->px) g_bytes -= (u64)b->stride * (u64)b->h;
 #ifdef MG_WP81
         mg_dvm_gc_pixels(g_bytes);
 #endif
@@ -728,7 +770,7 @@ static void bm_unref(gbitmap *b)
     mg_lock_acquire(&g_lock);
     last = --b->refs == 0 && b->released;
     if (last) {
-        g_bytes -= (u64)b->stride * (u64)b->h;
+        if (b->px) g_bytes -= (u64)b->stride * (u64)b->h;
 #ifdef MG_WP81
         mg_dvm_gc_pixels(g_bytes);
 #endif
@@ -2142,7 +2184,7 @@ N(G_bmNew) { c->ret.j = handle(bm_new_collecting(c->args[0].i, c->args[1].i)); }
 
 N(G_bmFree)
 {
-    gbitmap *b = bm_of(c->args[0].j);
+    gbitmap *b = bm_handle(c->args[0].j);
     if (b) bm_free(b);
 }
 
@@ -2155,7 +2197,16 @@ N(G_bmFree)
  */
 N(G_bmErase)
 {
-    gbitmap *b = bm_of(c->args[0].j);
+    gbitmap *b = bm_handle(c->args[0].j);
+#ifdef MG_WP81
+    if (b && bm_pool_shape(b->w, b->h)) {
+        mg_lock_acquire(&g_lock);
+        bool already_clear = !b->px && !c->args[1].i;
+        mg_lock_release(&g_lock);
+        if (already_clear) return;
+        b = bm_of(c->args[0].j);
+    }
+#endif
     u32 v = premultiplied((u32)c->args[1].i), *row;
     gcanvas *through;
     i32 x, y;

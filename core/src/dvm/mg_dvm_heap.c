@@ -360,7 +360,8 @@ static void spare_list_made(void)
 #ifdef MG_WP81
     // Keep fewer spare blocks as the app approaches its process limit.
     const u64 cap = mg_mem_limit(), used = cap ? mg_mem_usage() : 0;
-    if (cap && used + (48ull << 20) >= cap) warm = 8;
+    if (cap && used + (24ull << 20) >= cap) warm = 0;
+    else if (cap && used + (48ull << 20) >= cap) warm = 8;
     else if (cap && used + (80ull << 20) >= cap) warm = 24;
 #endif
     spare_list_listed();

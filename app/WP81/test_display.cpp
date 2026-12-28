@@ -91,7 +91,10 @@ int main() {
     const uint64_t mb = 1ull << 20;
     assert(!trimGraphics(false, 265*mb, 390*mb));
     assert(trimGraphics(false, 301*mb, 390*mb));
-    assert(trimGraphics(false, 342*mb, 390*mb));
+    assert(trimGraphics(1, 342*mb, 390*mb) == 2);
+    assert(trimGraphics(2, 320*mb, 390*mb) == 2);
+    assert(trimGraphics(2, 310*mb, 390*mb) == 1);
+    assert(trimGraphics(2, 265*mb, 390*mb) == 0);
     assert(trimGraphics(true, 285*mb, 390*mb));
     assert(!trimGraphics(true, 265*mb, 390*mb));
     assert(!trimGraphics(false, 342*mb, 0));
