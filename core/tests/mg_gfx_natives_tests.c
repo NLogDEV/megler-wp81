@@ -1141,6 +1141,11 @@ static void test_paint(void)
     CHECK_HEX(g_seen.filter_color, 0xFF445566u);
     CHECK(g_seen_shader != NULL && g_seen_shader != (void *)(mg_addr)sh);
     call("shFree", 1, J(sh));
+    /* Filled and stroked by a line of no width: filled, no hair round it. */
+    a[P_STYLE] = 2;
+    a[P_STROKE] = 0;
+    call("cvDrawRect", 7, J(cv), F(0), F(0), F(1), F(1), L(p), J(0));
+    CHECK_INT(g_seen.style, MEGLER_GFX_FILL);
     /* What makes no sense is put right before the shell sees it. */
     a[P_STYLE] = 7;
     a[P_STROKE] = (i32)mg_fb(-2);
@@ -1156,7 +1161,7 @@ static void test_paint(void)
     a[P_CFMODE] = -1;
     call("cvDrawRect", 7, J(cv), F(0), F(0), F(1), F(1), L(p), J(0));
     CHECK(g_seen.style == MEGLER_GFX_FILL && g_seen.cap == MEGLER_GFX_CAP_BUTT && g_seen.join == MEGLER_GFX_JOIN_MITER && g_seen.text_align == MEGLER_GFX_ALIGN_LEFT);
-    CHECK(g_seen.stroke_width == 0 && g_seen.text_size == 12 && g_seen.miter_limit == 4 && g_seen.text_scale_x == 1 && g_seen.text_skew_x == 0);
+    CHECK(g_seen.stroke_width == 0 && g_seen.text_size == 0.01f && g_seen.miter_limit == 4 && g_seen.text_scale_x == 1 && g_seen.text_skew_x == 0);
     CHECK(g_seen.shadow_radius == 0);
     CHECK_INT(g_seen.blend, MEGLER_GFX_BLEND_SRC_OVER);
     a[P_STROKE] = (i32)0x7F800000;

@@ -148,6 +148,14 @@ def verify(package, directories):
         require(dex[12:32] == sha1(dex[32:]).digest() and
                 struct.unpack_from('<I', dex, 8)[0] == adler32(dex[12:]), 'ViewConfiguration DEX checksum')
         require(dex[0x3bd764:0x3bd768] == bytes.fromhex('15 01 00 00'), 'ScrollView overfling must be zero')
+        require(dex[0x2583fe:0x258402] == bytes.fromhex('3a 00 06 00'), 'Paint must accept zero text size')
+        text = z.read('android/framework/megler-stubs.txt')
+        index = z.read('android/framework/megler-stubs.hash')
+        magic, length, count = struct.unpack_from('<4sII', index)
+        require(magic == b'MGSH' and length == len(text) and count == len(text.splitlines()) and
+                len(index) == 12 + 8 * count, 'Invalid framework stub index')
+        hashes = struct.unpack_from(f'<{count}Q', index, 12)
+        require(list(hashes) == sorted(hashes), 'Unsorted framework stub index')
         dex = z.read('android/framework/megler-framework-classes2.dex')
         require(dex[12:32] == sha1(dex[32:]).digest() and
                 struct.unpack_from('<I', dex, 8)[0] == adler32(dex[12:]), 'Framework DEX checksum')

@@ -34,7 +34,7 @@ def fetch(url, digest):
     return ZipFile(path)
 
 
-def clamp_overfling(dex):
+def phone_drawing(dex):
     """WP81 ScrollView and HorizontalScrollView stop at the content bounds.
     In ViewConfiguration.getScaledOverflingDistance, use the same zero
     allowance as touch drags. Preserve fling velocity, friction and edge glow.
@@ -44,7 +44,14 @@ def clamp_overfling(dex):
     if (sha256(dex).hexdigest() != '3b797e8ea76e19330a4224f0b51068e4e5aa5dfb18e15c1272033e50452f1b6b'
             or dex[at:at+len(code)] != code):
         raise ValueError('Review ViewConfiguration.getScaledOverflingDistance for this framework')
+    # Paint.setTextSize in the 957 runtime ignores a zero size. Match
+    # upstream bd8a5f73 so an app can hide its text without changing layout.
+    paint = 0x2583f8
+    setter = bytes.fromhex('12 00 2d 00 02 00 3d 00 06 00 12 60 70 30 3e 47 01 02 0e 00')
+    if dex[paint:paint+len(setter)] != setter:
+        raise ValueError('Review Paint.setTextSize for this framework')
     out = bytearray(dex)
+    out[paint+6] = 0x3a  # if-lez -> if-ltz, after cmpl-float
     pack_into('<H', out, at+6, 0)  # const/high16 v1, 0.0f (was 6.0f)
     out[12:32] = sha1(out[32:]).digest()
     pack_into('<I', out, 8, adler32(out[12:]))
@@ -121,7 +128,7 @@ def parts():
                     name.startswith('android/framework/') and name.count('/') == 2):
                 data = src.read(name)
                 if name == 'android/framework/megler-framework.dex':
-                    data = clamp_overfling(data)
+                    data = phone_drawing(data)
                 elif name == 'android/framework/megler-framework-classes2.dex':
                     data = keyboard_on_focus(data)
                 if name == 'android/framework/megler-stubs.txt':

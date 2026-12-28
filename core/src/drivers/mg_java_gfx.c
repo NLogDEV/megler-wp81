@@ -986,6 +986,8 @@ static void paint_unpack(const i32 *a, gpaint *out)
     p->style = a[P_STYLE] == 1 || a[P_STYLE] == 2 ? (int)a[P_STYLE] : MEGLER_GFX_FILL;
     p->stroke_width = number(mg_f((u32)a[P_STROKE]), 0);
     if (p->stroke_width < 0) p->stroke_width = 0;
+    /* (Filled and stroked by a line of no width is filled, as Skia has it: it had a hair round it, a shape a pixel too large.) */
+    if (p->style == MEGLER_GFX_FILL_AND_STROKE && p->stroke_width == 0) p->style = MEGLER_GFX_FILL;
     p->flags = (a[P_FLAGS] & PF_AA ? MEGLER_GFX_ANTI_ALIAS : 0) | (a[P_FLAGS] & PF_FILTER ? MEGLER_GFX_FILTER_BITMAP : 0) |
                (a[P_FLAGS] & PF_FAKEBOLD ? MEGLER_GFX_FAKE_BOLD : 0);
     out->underline = (a[P_FLAGS] & PF_UNDERLINE) != 0;
@@ -997,6 +999,8 @@ static void paint_unpack(const i32 *a, gpaint *out)
     p->miter_limit = number(mg_f((u32)a[P_MITER]), 4);
     if (!(p->miter_limit > 0)) p->miter_limit = 4;
     p->text_size = number(mg_f((u32)a[P_TEXTSIZE]), 12);
+    /* (0 is a size: text that is there and not seen, as apps hide a button's. The shells take none that is not above it.) */
+    if (p->text_size == 0) p->text_size = 0.01f;
     if (!(p->text_size > 0)) p->text_size = 12;
     p->text_align = a[P_ALIGN] == 1 || a[P_ALIGN] == 2 ? (int)a[P_ALIGN] : MEGLER_GFX_ALIGN_LEFT;
     p->text_scale_x = number(mg_f((u32)a[P_SCALEX]), 1);

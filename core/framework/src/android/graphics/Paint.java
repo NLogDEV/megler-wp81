@@ -180,7 +180,7 @@ public class Paint {
     public android.os.LocaleList getTextLocales() { return android.os.LocaleList.getDefault(); }
     public void setTextLocales(android.os.LocaleList l) {}
     public float getTextSize() { return f(mP[P_TEXTSIZE]); }
-    public void setTextSize(float s) { if (s > 0) pf(P_TEXTSIZE, s); }
+    public void setTextSize(float s) { if (s >= 0) pf(P_TEXTSIZE, s); }
     public float getTextScaleX() { return f(mP[P_SCALEX]); }
     public void setTextScaleX(float s) { pf(P_SCALEX, s); }
     public float getTextSkewX() { return f(mP[P_SKEWX]); }

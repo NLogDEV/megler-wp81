@@ -1288,7 +1288,7 @@ typedef struct region {
      * all of them as "libart.so 242 MB (anonymous)" (Facebook, 0.1.0.950).
      */
     char *shm_name;
-    struct region *next;
+    struct region *next, *file_next;
 } region;
 
 /*
@@ -1447,17 +1447,34 @@ static void *reserve_app(size_t size, bool lasting, bool app)
     return lasting || (app && app_high()) ? mg_mem_reserve_lasting(size) : mg_mem_reserve(size);
 }
 
+/* How many of a byte's bits are set. (MSVC compiles this too, which has no __builtin_popcount.) */
+static u32 bits_of(u8 b)
+{
+    b = (u8)(b - ((b >> 1) & 0x55));
+    b = (u8)((b & 0x33) + ((b >> 2) & 0x33));
+    return (u32)((b + (b >> 4)) & 0x0F);
+}
+
+/* Of byte `b` of a page bitmap, the bits of pages [page, end) (page < end, one of them in it). */
+static u8 bits_in(size_t b, size_t page, size_t end)
+{
+    u8 in = 0xFF;
+    if (b == page >> 3) in &= (u8)(0xFFu << (page & 7));
+    if (b == (end - 1) >> 3) in &= (u8)(0xFFu >> (7 - ((end - 1) & 7)));
+    return in;
+}
+
 /* Marks the pages of [offset, offset + size) of a region as the app's or not; both are multiples of a page. */
 static void region_mark(region *r, size_t offset, size_t size, bool on)
 {
-    size_t page = offset / MG_PAGE, end = (offset + size) / MG_PAGE;
-    for (; page < end; page++) {
-        u8 bit = (u8)(1u << (page & 7));
-        bool was = (r->live[page >> 3] & bit) != 0;
-        if (was == on) continue;
-        r->live[page >> 3] ^= bit;
-        if (on) r->live_pages++;
-        else r->live_pages--;
+    const size_t page = offset / MG_PAGE, end = (offset + size) / MG_PAGE;
+    size_t b;
+    for (b = page >> 3; page < end && b <= (end - 1) >> 3; b++) {
+        const u8 in = bits_in(b, page, end), change = (u8)((on ? ~r->live[b] : r->live[b]) & in);
+        if (!change) continue;
+        r->live[b] ^= change;
+        if (on) r->live_pages += bits_of(change);
+        else r->live_pages -= bits_of(change);
     }
 }
 
@@ -1528,27 +1545,55 @@ u64 mg_mmap_kept_unmapped(void)
  * app has are marked. g_gone counts them in every region, so that nothing is looked up while there are none. Under the lock.
  */
 static volatile i32 g_gone;
+/*
+ * And by the megabyte of the addresses they are in (of 64-bit addresses several share a count): whether there is one near some address is asked before each
+ * read of a file (before_system_write), and was found out by a walk through the app's mappings, nine hundred of them in the Play Store.
+ */
+static volatile i32 g_gone_in[4096];
+
+static bool gone_near(const void *p, size_t size)
+{
+    mg_addr a;
+    if ((size >> 20) >= 4095 || (mg_addr)p + size - 1 < (mg_addr)p) return true;
+    for (a = (mg_addr)p >> 20; a <= ((mg_addr)p + size - 1) >> 20; a++) if (g_gone_in[a & 4095] > 0) return true;
+    return false;
+}
+
+/* The eight pages from `at` on whose bits are in `change`, counted in or out. */
+static void gone_count(mg_addr at, u8 change, bool on)
+{
+    int k;
+    if (at >> 20 == (at + 8 * MG_PAGE - 1) >> 20) {
+        mg_atomic_add(&g_gone_in[(at >> 20) & 4095], on ? (i32)bits_of(change) : -(i32)bits_of(change));
+        return;
+    }
+    for (k = 0; k < 8; k++) if (change >> k & 1) mg_atomic_add(&g_gone_in[((at + (mg_addr)k * MG_PAGE) >> 20) & 4095], on ? 1 : -1);
+}
+
 static void gone_mark(region *r, size_t offset, size_t size, bool on)
 {
-    size_t page = offset / MG_PAGE, end = (offset + size) / MG_PAGE;
+    const size_t page = offset / MG_PAGE, end = (offset + size) / MG_PAGE;
+    u32 n = 0;
+    size_t b;
     if (!r->gone) {
         if (!on) return;
         r->gone = (u8 *)mg_alloc(r->size / MG_PAGE / 8 + 1);
     }
-    for (; page < end; page++) {
-        u8 bit = (u8)(1u << (page & 7));
-        bool was = (r->gone[page >> 3] & bit) != 0;
-        if (was == on || (on && !(r->live[page >> 3] & bit))) continue;
-        r->gone[page >> 3] ^= bit;
-        if (on) r->gone_pages++;
-        else r->gone_pages--;
-        mg_atomic_add(&g_gone, on ? 1 : -1);
+    for (b = page >> 3; page < end && b <= (end - 1) >> 3; b++) {
+        const u8 in = bits_in(b, page, end), change = (u8)(in & (on ? r->live[b] & ~r->gone[b] : r->gone[b]));
+        if (!change) continue;
+        r->gone[b] ^= change;
+        n += bits_of(change);
+        gone_count((mg_addr)r->base + (mg_addr)b * 8 * MG_PAGE, change, on);
         /* (Not given back any more: not a zero page untouched either.) */
-        if (!on && r->zero && (r->zero[page >> 3] & bit)) {
-            r->zero[page >> 3] &= (u8)~bit;
-            r->zero_pages--;
+        if (!on && r->zero && (r->zero[b] & change)) {
+            r->zero_pages -= bits_of((u8)(r->zero[b] & change));
+            r->zero[b] &= (u8)~change;
         }
     }
+    if (on) r->gone_pages += n;
+    else r->gone_pages -= n;
+    if (n) mg_atomic_add(&g_gone, on ? (i32)n : -(i32)n);
 }
 
 static bool gone_has(const region *r, size_t page) { return r->gone && (r->gone[page >> 3] & (1u << (page & 7))) != 0; }
@@ -1556,16 +1601,15 @@ static bool gone_has(const region *r, size_t page) { return r->gone && (r->gone[
 /* Marks pages of [offset, offset + size) of a region as no-access by the app's own choice or not. Under the lock. */
 static void noaccess_mark(region *r, size_t offset, size_t size, bool on)
 {
-    size_t page = offset / MG_PAGE, end = (offset + size) / MG_PAGE;
+    size_t page = offset / MG_PAGE, end = (offset + size) / MG_PAGE, b;
     if (!r->noaccess) {
         if (!on) return;
         r->noaccess = (u8 *)mg_alloc(r->size / MG_PAGE / 8 + 1);
     }
     if (end > r->size / MG_PAGE) end = r->size / MG_PAGE;
-    for (; page < end; page++) {
-        u8 bit = (u8)(1u << (page & 7));
-        if (on) r->noaccess[page >> 3] |= bit;
-        else r->noaccess[page >> 3] &= (u8)~bit;
+    for (b = page >> 3; page < end && b <= (end - 1) >> 3; b++) {
+        if (on) r->noaccess[b] |= bits_in(b, page, end);
+        else r->noaccess[b] &= (u8)~bits_in(b, page, end);
     }
 }
 
@@ -1648,7 +1692,7 @@ static MG_HOSTCB void before_system_write(void *p, size_t size)
     u8 *at = (u8 *)p, *end = at + size;
     region *r;
     bool held;
-    if (!g_gone || !size) return;
+    if (!g_gone || !size || !gone_near(p, size)) return;
     /*
      * A thread that holds the lock already goes on under it. The write-back read the file into g_file_chunk under the lock,
      * and the host's read asks here first: once the app had given pages back (madvise -- Chromium's PartitionAlloc and V8 do
@@ -1670,6 +1714,28 @@ static MG_HOSTCB void before_system_write(void *p, size_t size)
 }
 
 static volatile i32 g_file_copies;   /* regions holding a file: while there are none, a write to a file looks for none */
+
+/* Only file copies need to see a write. A busy app can have thousands
+ * of unrelated anonymous mappings. Updated under g_region_lock. */
+static region *g_with_file;
+
+static void with_file_add(region *r)
+{
+    r->file_next = g_with_file;
+    g_with_file = r;
+    mg_atomic_add(&g_file_copies, 1);
+}
+
+static void with_file_drop(region *r)
+{
+    region **link = &g_with_file;
+    while (*link && *link != r) link = &(*link)->file_next;
+    if (!*link) return;
+    *link = r->file_next;
+    r->file_next = NULL;
+    mg_atomic_add(&g_file_copies, -1);
+}
+
 
 /* Bytes copied into a region's pages, which the app may hold read-only: made writable for the copy, then given back the
    access they had. Pages the app unmapped, and pages not committed, are left. Under the lock. */
@@ -1699,9 +1765,9 @@ static void copy_into(region *r, u8 *to, const u8 *from, size_t n)
 static void copies_written(const region *skip, const void *file, u64 at, const u8 *buf, size_t n)
 {
     region *r;
-    for (r = g_regions; r; r = r->next) {
+    for (r = g_with_file; r; r = r->file_next) {
         u64 lo, hi;
-        if (r == skip || !r->file || !mg_fd_held_same(r->file, file)) continue;
+        if (r == skip || !mg_fd_held_same(r->file, file)) continue;
         lo = at > r->file_offset ? at : r->file_offset;
         hi = at + n < r->file_offset + r->file_bytes ? at + n : r->file_offset + r->file_bytes;
         if (lo < hi) copy_into(r, r->base + (size_t)(lo - r->file_offset), buf + (size_t)(lo - at), (size_t)(hi - lo));
@@ -2426,7 +2492,7 @@ static bool fixed_file_join(u8 *p, size_t len, int prot, int fd, u64 offset)
         r->file_bytes = len;
         r->file_prot = host_prot(prot);
         r->write_back = (prot & G_PROT_WRITE) != 0;
-        mg_atomic_add(&g_file_copies, 1);
+        with_file_add(r);
         if (r->write_back) mg_atomic_add(&g_write_backs, 1);
         joined = true;
     } else if (r && !r->view && r->file && mg_fd_held_same(r->file, held) && p == r->base + r->file_bytes &&
@@ -2995,6 +3061,7 @@ static void *g_mmap_common(void *addr, size_t len, int prot, int flags, int fd, 
             r->file_bytes = (size_t)((u8 *)addr - r->base);
             if (!r->file_bytes) {
                 fixed_dropped = r->file;
+                with_file_drop(r);
                 if (r->write_back) mg_atomic_add(&g_write_backs, -1);
                 r->file = NULL;
                 r->write_back = false;
@@ -3006,7 +3073,6 @@ static void *g_mmap_common(void *addr, size_t len, int prot, int flags, int fd, 
         view = r->view != NULL;
         mg_lock_release(&g_region_lock);
         if (fixed_dropped) {
-            mg_atomic_add(&g_file_copies, -1);
             mg_fd_let_go(fixed_dropped);
         }
         p = (u8 *)addr;
@@ -3161,7 +3227,7 @@ static void *g_mmap_common(void *addr, size_t len, int prot, int flags, int fd, 
                 r->file_bytes = len;
                 r->write_back = (prot & G_PROT_WRITE) != 0;
                 r->file_prot = host_prot(prot);
-                if (r->file) mg_atomic_add(&g_file_copies, 1);
+                if (r->file) with_file_add(r);
                 if (r->file && r->write_back) mg_atomic_add(&g_write_backs, 1);
             }
             mg_lock_release(&g_region_lock);
@@ -3380,8 +3446,8 @@ static int g_munmap(void *addr, size_t len)
             }
             *link = r->next;
             if (r->file && r->write_back) mg_atomic_add(&g_write_backs, -1);
+            if (r->file) with_file_drop(r);
             mg_lock_release(&g_region_lock);
-            if (r->file) mg_atomic_add(&g_file_copies, -1);
             mg_fd_let_go(r->file);
             region_release(r);
             free(r->live);
