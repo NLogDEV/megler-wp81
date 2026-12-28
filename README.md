@@ -32,14 +32,14 @@ Run compatible Android APKs on an ARM Windows Phone 8.1 device. This experimenta
 To change apps, hold Back, close Megler in the app switcher and tap the other tile. Tapping a different tile during a session leaves your app running.
 
 > [!IMPORTANT]
-> Only use trusted APKs. Apps share Megler’s storage and permissions. Deleting the last copy of an app now erases its private data.
+> Only use trusted APKs. Apps share Megler’s storage and permissions.
 
 ## What works
 
 - Windows Phone launcher, Start tiles, file picker, hardware Back and paged crash reports
 - System theme, optional [Segoe WP app font](docs/WP81.md#app-font), reduced motion and fullscreen video rotation
-- Experimental store installs, including split APKs, with a confirmation prompt
-- [Install multiple APKs, split sets and bundles](docs/WP81.md#import-from-your-phone) from **+ add app** since 0.2.0.1
+- Experimental store installs, including split APKs.
+- [Install multiple APKs, split sets and bundles](docs/WP81.md#import-from-your-phone).
 
 ## Limitations
 
