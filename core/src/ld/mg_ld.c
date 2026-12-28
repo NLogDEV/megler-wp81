@@ -1447,6 +1447,7 @@ static mg_lib *map_library(const char *name, const lib_source *src)
      * sides, and each patched instruction uses the nearer one.
      */
     isl = island_estimate(src, ph, (int)phnum);
+    t_map_steps[2] = mg_time_monotonic_ns();
     image = MG_ALIGN_UP((size_t)(vmax - vmin), 65536);
     below = image > 14u * 1024 * 1024 ? isl : 0;
     if (g_place.active && (g_place.first || g_place.recursive)) {
@@ -1532,7 +1533,7 @@ static mg_lib *map_library(const char *name, const lib_source *src)
         lib->island_size[1] = isl;
     }
 
-    t_map_steps[2] = mg_time_monotonic_ns();
+    t_map_steps[3] = mg_time_monotonic_ns();
     for (i = 0; i < lib->phnum; i++) {
         const ElfW(Phdr) *p = &lib->phdr[i];
         mg_addr lo, hi;
@@ -1575,7 +1576,7 @@ static mg_lib *map_library(const char *name, const lib_source *src)
         committed += hi - lo;
     }
     if (text && !mg_ld_text_fill_own(lib, src)) goto bad;
-    t_map_steps[3] = mg_time_monotonic_ns();
+    t_map_steps[4] = mg_time_monotonic_ns();
     lib->go = go_note(lib);
     if (lib->dyn && !in_image(lib, (mg_addr)((const u8 *)lib->dyn - lib->base), 8)) lib->dyn = NULL;
     if (!parse_dynamic(lib)) goto bad;
@@ -1588,7 +1589,7 @@ static mg_lib *map_library(const char *name, const lib_source *src)
         if (!mg_ld_text_make(lib, src, lib->map_size, below, isl)) goto bad;
         if (lib->text) committed = committed - segment_pages_in(lib, lib->tlo, lib->thi) + mg_ld_text_span_committed(lib);
     }
-    t_map_steps[4] = mg_time_monotonic_ns();
+    t_map_steps[5] = mg_time_monotonic_ns();
     /* (A placed image is in the app's own mapping, a reservation of no access to it, which mg_mmap_usage does not count.) */
     lib->committed = committed;
     mg_lock_acquire(&g_lock);
@@ -1758,10 +1759,11 @@ static void say_slow_steps(const char *name, const u64 *t, int n)
     if (t[n - 1] - t[0] < 500000000ull) return;
     for (i = 1; i < n && at < sizeof(line); i++)
         at += (size_t)snprintf(line + at, sizeof(line) - at, "%s%s %u", i > 1 ? ", " : "", k[i - 1], (unsigned)((t[i] - t[i - 1]) / 1000000u));
-    mg_info("ld: %s: %u ms to load before its constructors: %s (ms); mapping: code sections read %u, reserved %u, segments %u, its text made %u",
+    mg_info("ld: %s: %u ms to load before its constructors: %s (ms); mapping: code sections read %u, island sizing %u, reserved %u, segments %u, its text made %u",
             name, (unsigned)((t[n - 1] - t[0]) / 1000000u), line, (unsigned)((t_map_steps[1] - t_map_steps[0]) / 1000000u),
             (unsigned)((t_map_steps[2] - t_map_steps[1]) / 1000000u), (unsigned)((t_map_steps[3] - t_map_steps[2]) / 1000000u),
-            (unsigned)((t_map_steps[4] - t_map_steps[3]) / 1000000u));
+            (unsigned)((t_map_steps[4] - t_map_steps[3]) / 1000000u),
+            (unsigned)((t_map_steps[5] - t_map_steps[4]) / 1000000u));
 }
 
 static mg_lib *load_lib_as(const char *name, bool runtime, const char *host_path)

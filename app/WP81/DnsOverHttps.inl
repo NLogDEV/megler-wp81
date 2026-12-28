@@ -80,7 +80,7 @@ static HRESULT receive(Request* request, ULONGLONG deadline, const string& name,
     ComPtr<Access> access;
     HString media;
     Http::HttpStatusCode code{};
-    CHECK(finishProgress(request, deadline, response.GetAddressOf()));
+    CHECK(request->GetResults(response.GetAddressOf()));
     CHECK(response->get_StatusCode(&code));
     if (int(code) != 200) return E_FAIL;
     CHECK(response->get_Content(&content));
@@ -101,17 +101,103 @@ static HRESULT receive(Request* request, ULONGLONG deadline, const string& name,
     return out.status == MEGLER_DNS_FAILED ? E_FAIL : S_OK;
 }
 
+using Handler = F::IAsyncOperationWithProgressCompletedHandler<Http::HttpResponseMessage*, Http::HttpProgress>;
+struct Query {
+    uint8_t type;
+    bool needed;
+    Answer answer;
+    ComPtr<Request> request;
+    ComPtr<IAsyncInfo> info;
+
+    void clear(bool cancel) {
+        if (cancel && info) info->Cancel();
+        info.Reset();
+        request.Reset();
+    }
+
+    void start(Http::IHttpClient* http, const wchar_t* url, const string& name, Handler* done) {
+        if (!needed || answer.status != MEGLER_DNS_FAILED) return;
+        if (FAILED(submit(http, url, question(name, type), &request)) ||
+            FAILED(request.As(&info)) || FAILED(request->put_Completed(done))) clear(true);
+    }
+};
+
+static void remember(const string& name, const Query& q, unsigned epoch, ULONGLONG start) {
+    if (!q.answer.ttl) return;
+    std::lock_guard<std::mutex> guard(lock);
+    if (generation != epoch) return;
+    auto key = std::make_pair(name, unsigned(q.type));
+    if (cache.size() >= 64 && !cache.count(key)) {
+        auto oldest = std::min_element(cache.begin(), cache.end(), [](const auto& a, const auto& b) {
+            return a.second.first < b.second.first;
+        });
+        cache.erase(oldest);
+    }
+    cache[key] = {start + q.answer.ttl * 1000, q.answer};
+}
+
+// One auto-reset event wakes the resolver for either family. Status is
+// authoritative, so simultaneous completions cannot be lost. Late callbacks
+// own only the event, never the stack or DNS results.
+static bool resolve(Http::IHttpClient* http, const wchar_t* url, const string& name,
+                    Query (&queries)[2], unsigned epoch, ULONGLONG start) {
+    HANDLE raw = CreateEventExW(nullptr, nullptr, 0, EVENT_ALL_ACCESS);
+    if (!raw) return false;
+    std::shared_ptr<void> signal(raw, CloseHandle);
+    auto done = Callback<Handler>([signal](Request*, AsyncStatus) -> HRESULT {
+        SetEvent(signal.get());
+        return S_OK;
+    });
+    if (!done) return false;
+
+    ULONGLONG first = 0;
+    for (auto& q : queries) if (q.answer.status == MEGLER_DNS_OK) first = start;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        bool timedOut = false;
+        for (auto& q : queries) q.start(http, url, name, done.Get());
+        for (;;) {
+            bool pending = false;
+            for (auto& q : queries) {
+                if (!q.info) continue;
+                AsyncStatus state{};
+                if (FAILED(q.info->get_Status(&state))) {
+                    q.clear(true);
+                    continue;
+                }
+                if (state == AsyncStatus::Started) {
+                    pending = true;
+                    continue;
+                }
+                if (state == AsyncStatus::Completed) {
+                    auto hr = receive(q.request.Get(), lookupDeadline(start, pass, first), name, q.type, q.answer);
+                    if (hr == E_ABORT) timedOut = true;
+                    if (SUCCEEDED(hr) && q.answer.status == MEGLER_DNS_OK) {
+                        if (!first) first = GetTickCount64();
+                        remember(name, q, epoch, start);
+                    }
+                }
+                q.clear(false);
+            }
+            if (!pending) break;
+            const auto until = lookupDeadline(start, pass, first), now = GetTickCount64();
+            if (now < until && WaitForSingleObjectEx(signal.get(), DWORD(until-now), FALSE) == WAIT_OBJECT_0) continue;
+            for (auto& q : queries) q.clear(true);
+            timedOut = true;
+            break;
+        }
+        if (first || !timedOut || GetTickCount64() >= start + 5000) break;
+        std::lock_guard<std::mutex> guard(lock);
+        if (generation != epoch) return false;
+    }
+    return true;
+}
+
 // Start A and AAAA together. Do not hold the cache lock over network I/O.
 static int lookup(const string& name, bool v4, bool v6, megler_dns_result& out) {
     ComPtr<Http::IHttpClient> http;
     const wchar_t* url;
     unsigned epoch;
-    struct Query {
-        uint8_t type;
-        bool needed;
-        Answer answer;
-        ComPtr<Request> request;
-    } queries[] = {{A, v4}, {AAAA, v6}};
+    Query queries[] = {{A, v4}, {AAAA, v6}};
     const auto start = GetTickCount64();
     {
         std::lock_guard<std::mutex> guard(lock);
@@ -123,24 +209,17 @@ static int lookup(const string& name, bool v4, bool v6, megler_dns_result& out) 
             auto it = cache.find({name, q.type});
             if (it != cache.end() && it->second.first > start) q.answer = it->second.second;
         }
-        if (!client && FAILED(createClient(client))) return MEGLER_DNS_FAILED;
-        http = client;
+        for (auto& q : queries) if (q.needed && q.answer.status == MEGLER_DNS_FAILED) {
+            if (!client && FAILED(createClient(client))) return MEGLER_DNS_FAILED;
+            http = client;
+            break;
+        }
     }
-    for (auto& q : queries)
-        if (q.needed && q.answer.status == MEGLER_DNS_FAILED)
-            submit(http.Get(), url, question(name, q.type), &q.request);
+    if (http && !resolve(http.Get(), url, name, queries, epoch, start)) return MEGLER_DNS_FAILED;
     int status = MEGLER_DNS_EMPTY;
     for (auto& q : queries) {
         if (!q.needed) continue;
         auto& a = q.answer;
-        if (q.request && SUCCEEDED(receive(q.request.Get(), start + 5000, name, q.type, a)) &&
-            a.status == MEGLER_DNS_OK && a.ttl) {
-            std::lock_guard<std::mutex> guard(lock);
-            if (generation == epoch) {
-                if (cache.size() >= 64) cache.erase(cache.begin());
-                cache[{name,q.type}] = {start + a.ttl*1000, a};
-            }
-        }
         if (a.status == MEGLER_DNS_OK) {
             if (q.type == A) {
                 out.count4 = int(a.addresses.size()/4);

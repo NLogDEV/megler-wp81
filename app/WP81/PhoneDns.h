@@ -7,6 +7,15 @@
 #include <vector>
 
 namespace phone::dns {
+// Elapsed time budget from the start of a lookup. On a slow cold
+// connection leave room for one more encrypted attempt. Once one family
+// is usable, allow a short grace period for the other family.
+inline uint64_t lookupDeadline(uint64_t start, unsigned attempt, uint64_t firstAnswer) {
+    uint64_t deadline = start + (attempt ? 5000 : 2400);
+    if (firstAnswer && firstAnswer + 150 < deadline) deadline = firstAnswer + 150;
+    return deadline;
+}
+
 using Bytes = std::vector<uint8_t>;
 constexpr uint16_t A = 1, CNAME = 5, AAAA = 28;
 

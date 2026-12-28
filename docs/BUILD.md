@@ -69,6 +69,21 @@ python app/WP81/build_overlays.py build/wp81/Megler_0.1.0.957_ARM.appx '/path/to
 
 For [Java EGL changes](../core/framework-overlay/javax/microedition/khronos/egl/MeglerEGL.java), point `ECJ`, `R8` and `ANDROID_JAR` at ECJ 3.40.0, R8 8.3.37 and an Android SDK platform jar. Run `sh app/WP81/egl/build.sh` to rebuild `phone-egl.dex`. The [reader overlay](../app/WP81/reader/build.sh) uses the same ECJ and R8 jars.
 
+### Phone UI overlay
+
+The prebuilt [phone-ui.dex](../app/WP81/phone-ui.dex) loads before the pinned framework. Use the same exported `ECJ`, `R8` and `ANDROID_JAR` variables as the EGL overlay. Rebuild after editing [ui/build.py](../app/WP81/ui/build.py) or [PhoneLayout.java](../app/WP81/ui/PhoneLayout.java).
+
+```bash
+python app/WP81/ui/build.py build/wp81/Megler_0.1.0.957_ARM.appx '/path/to/smali-jars/*'
+sha256sum app/WP81/phone-ui.dex
+```
+
+Update the UI digest in `verify.py` and repackage. To exercise text drawing and measurement with an offline ARM test runner, extract the package's `android` folder and `hello.apk` and run the probe. The runner must load the WP8.1 overlays.
+
+```bash
+python app/WP81/ui/test_ui.py /path/to/runner /path/to/android /path/to/hello.apk
+```
+
 ## Signing
 
 Use a trusted development certificate matching the [manifest](../app/WP81/AppxManifest.xml) publisher `CN=Megler Phone 81 Development`. Keep its private key outside the checkout. Changing the publisher can prevent an in-place upgrade.

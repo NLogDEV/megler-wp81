@@ -12,6 +12,7 @@ Start in [App.cpp](../app/WP81/App.cpp) for the phone UI or [megler.h](../core/i
 | APKs, splits and bundles | [core/src/apk](../core/src/apk) reads manifests, resources, icons and archives. |
 | Session and Start tiles | [PhoneSession.h](../app/WP81/PhoneSession.h) holds session rules. [SessionUI.inl](../app/WP81/SessionUI.inl) shows the manual close prompt when another app is already running. |
 | Android startup | [mg_run.c](../core/src/run/mg_run.c) selects the driver. [mg_java.c](../core/src/drivers/mg_java.c) loads the phone overrides and starts Java apps. |
+| Android views and text | [UI overlay](../app/WP81/ui/build.py) adjusts the pinned framework. [PhoneLayout.java](../app/WP81/ui/PhoneLayout.java) handles damage rectangles and character bounds. |
 | Java speed and memory | [core/src/dvm](../core/src/dvm) contains the interpreter, JIT, heap and garbage collector. |
 | Native libraries | [elf](../core/src/elf) and [ld](../core/src/ld) load libraries. [arm](../core/src/arm) handles ARM code. [bionic](../core/src/bionic) and [ndk](../core/src/ndk) implement Android interfaces. |
 | Settings | [Settings.inl](../app/WP81/Settings.inl) saves [PhoneSettings.h](../app/WP81/PhoneSettings.h) values in LocalSettings, including the Segoe WP preference. [DnsOverHttps.inl](../app/WP81/DnsOverHttps.inl) sends HTTPS requests. [PhoneDns.h](../app/WP81/PhoneDns.h) checks DNS replies. |
@@ -33,7 +34,7 @@ The fork reuses three hosts from [app/Megler/player](../app/Megler/player). The 
 
 ## Upstream changes
 
-Test build 0.2.0.9 includes selected changes through [Megler 0.1.0.1029](https://github.com/Computershik73/megler-w10m/commit/d077468a). The packaged Android runtime stays at 0.1.0.957. Newer ART, process and video recording features require host APIs or framework changes outside this port.
+Test build 0.2.0.10 includes selected changes through [Megler 0.1.0.1029](https://github.com/Computershik73/megler-w10m/commit/d077468a). The packaged Android runtime stays at 0.1.0.957. Newer ART, process and video recording features require host APIs or framework changes outside this port.
 
 | Change | WP8.1 status |
 | --- | --- |

@@ -49,6 +49,10 @@ static Answer read(const Bytes& data, unsigned type = A) {
 }
 
 int main() {
+    assert(lookupDeadline(1000, 0, 0) == 3400);
+    assert(lookupDeadline(1000, 1, 0) == 6000);
+    assert(lookupDeadline(1000, 0, 1100) == 1250);
+    assert(lookupDeadline(1000, 1, 5990) == 6000);
     settingsTests();
     std::string name = "EXamPle.Org.";
     assert(normalize(name) && name == "example.org" && !local(name));

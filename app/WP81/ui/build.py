@@ -1,0 +1,224 @@
+"""Build the WP8.1 UI overlay from the same two checked DEX files as package.py."""
+import os
+import sys
+from hashlib import sha256
+from pathlib import Path
+from subprocess import run
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+HERE = Path(__file__).resolve().parent
+# DEX descriptor used by the single-line layout overloads.
+BORING = 'Landroid/text/BoringLayout;'
+
+
+def change(src, signature, transform):
+    start = src.index('.method ' + signature + '\n')
+    end = src.index('.end method', start)
+    return src[:start] + transform(src[start:end]) + src[end:]
+
+
+def once(body, old, new):
+    if body.count(old) != 1:
+        raise ValueError('Review UI overlay at ' + old)
+    return body.replace(old, new)
+
+
+def replace_body(src, sig, body):
+    return change(src, sig, lambda _: '.method ' + sig + '\n' + body + '\n')
+
+
+def view(src):
+    # Reuse a leaf's repeated measure before layout. A group may have
+    # a child with a new request that stopped at the already forced parent.
+    # Keep FORCE_LAYOUT for the layout pass. requestLayout and
+    # forceLayout both reset mOldWidthSpec to MIN_VALUE (also a legal spec).
+    src = once(src, '    if-nez v0, :cond_18\n\n    if-eqz v1, :cond_2c', '''
+    if-nez v1, :cond_18
+    if-eqz v0, :cond_2c
+    instance-of v3, p0, Landroid/view/ViewGroup;
+    if-nez v3, :cond_18
+    const/high16 v3, -0x80000000
+    if-ne p1, v3, :cond_2c''')
+    # Remember the spec before the callback, so a new request from inside
+    # onMeasure still invalidates it. Never reuse an old display list for a
+    # rebound row whose contents changed but whose size stayed the same.
+    def measure(body):
+        stores = body[body.index('    iput p1, p0,'):body.index('    return-void')]
+        body = body.replace(stores, '')
+        return once(body, '    :cond_23\n', '    :cond_23\n' + stores)
+    src = change(src, 'public final measure(II)V', measure)
+    src = change(src, 'public requestLayout()V', lambda s: once(s, '    :try_start_1e', '''    :try_start_1e
+    if-eqz v0, :phone_parent
+    iget-boolean v3, p0, Landroid/view/View;->mMeglerListValid:Z
+    if-eqz v3, :phone_parent
+    invoke-virtual {p0}, Landroid/view/View;->meglerListInvalid()V
+    :phone_parent'''))
+
+    # One listener needs no collection snapshot. Hold it in a register
+    # during dispatch so it can remove itself or add another listener.
+    def dispatch(body):
+        body = once(body, '    new-instance v1, Ljava/util/ArrayList;', """    invoke-virtual {v0}, Ljava/util/ArrayList;->size()I
+    move-result v1
+    if-eqz v1, :cond_54
+    const/4 v2, 0x1
+    if-ne v1, v2, :snapshot
+    const/4 v15, 0x0
+    const/4 v1, 0x0
+    invoke-virtual {v0, v1}, Ljava/util/ArrayList;->get(I)Ljava/lang/Object;
+    move-result-object v0
+    goto :listener
+    :snapshot
+    new-instance v1, Ljava/util/ArrayList;""")
+        cast = '    check-cast v0, Landroid/view/View$OnLayoutChangeListener;'
+        body = once(body, cast, '    :listener\n' + cast)
+        return once(body, '    goto :goto_36', '    if-nez v15, :goto_36')
+    src = change(src, 'public layout(IIII)V', dispatch)
+
+    def damage(body):
+        start = body.index('    new-instance p5, Landroid/graphics/RectF;')
+        end = body.index('    move-object p1, p0', start)
+        return body[:start] + '''    invoke-static {p1, p2, p3, p4}, Lmegler/PhoneLayout;->take(FFFF)Landroid/graphics/RectF;
+    move-result-object p5
+''' + body[end:].replace('    return-void', '''    invoke-static {p5}, Lmegler/PhoneLayout;->give(Landroid/graphics/RectF;)V
+    return-void''')
+    return change(src, 'final meglerDamage(FFFFZ)V', damage)
+
+
+def keyboard(src):
+    # The IME inset callback has its own 250 ms clock outside ValueAnimator.
+    # Keep prepare/start/final-progress/end, as apps use them to place text.
+    src = once(src, 'const-wide/16 v2, 0xfa', 'const-wide/16 v2, 0x0')
+    src = once(src, 'const-wide/16 v1, 0xfa', 'const-wide/16 v1, 0x0')
+    start = src.index('    invoke-static {}, Landroid/os/SystemClock;', src.index('.method progress()V'))
+    end = src.index('    .line 685', start)
+    return src[:start] + """    const/high16 v0, 0x3f800000
+    move v1, v0
+""" + src[end:]
+
+
+def decor(src):
+    # Keep the first invalidation per onLayout, including scheduling and
+    # damage tracking. Always reset the latch, also on a throwing child.
+    src = once(src, '.field private static sWholeAsked:I', '''.field private static sWholeAsked:I
+.field private phoneLayoutState:I''')
+    src = replace_body(src, 'public invalidate()V', '''    .locals 2
+    iget v0, p0, Lmegler/DecorView;->phoneLayoutState:I
+    if-eqz v0, :draw
+    const/4 v1, 0x2
+    if-eq v0, v1, :done
+    iput v1, p0, Lmegler/DecorView;->phoneLayoutState:I
+    :draw
+    invoke-super {p0}, Landroid/widget/FrameLayout;->invalidate()V
+    :done
+    return-void''')
+    return src + """
+.method protected onLayout(ZIIII)V
+    .locals 2
+    iget v0, p0, Lmegler/DecorView;->phoneLayoutState:I
+    const/4 v1, 0x1
+    iput v1, p0, Lmegler/DecorView;->phoneLayoutState:I
+    :begin
+    invoke-super/range {p0 .. p5}, Landroid/widget/FrameLayout;->onLayout(ZIIII)V
+    :end
+    .catchall {:begin .. :end} :failed
+    iput v0, p0, Lmegler/DecorView;->phoneLayoutState:I
+    return-void
+    :failed
+    move-exception v1
+    iput v0, p0, Lmegler/DecorView;->phoneLayoutState:I
+    throw v1
+.end method
+"""
+
+
+def layout(src):
+    src = replace_body(src, 'public fillCharacterBounds(II[FI)V', '''    .locals 0
+    invoke-static/range {p0 .. p4}, Lmegler/PhoneLayout;->bounds(Landroid/text/Layout;II[FI)V
+    return-void''')
+    src = replace_body(src, 'public drawText(Landroid/graphics/Canvas;)V', '''    .locals 2
+    const/4 v0, 0x0
+    invoke-virtual {p0}, Landroid/text/Layout;->getLineCount()I
+    move-result v1
+    invoke-virtual {p0, p1, v0, v1}, Landroid/text/Layout;->drawText(Landroid/graphics/Canvas;II)V
+    return-void''')
+    # Android specifies an inclusive last line. Internally Megler passes
+    # lineCount for the whole paragraph. Retain the exclusive loop limit.
+    return change(src, 'public drawText(Landroid/graphics/Canvas;II)V',
+                  lambda s: once(s, '    move/from16 v11, p2', '''    move/from16 v11, p2
+    move/from16 v12, p3
+    invoke-virtual {v13}, Landroid/text/Layout;->getLineCount()I
+    move-result v0
+    if-ge v12, v0, :clamp
+    add-int/lit8 v12, v12, 0x1
+    goto :save_limit
+    :clamp
+    move v12, v0
+    :save_limit
+    move/16 p3, v12'''))
+
+
+def boring(src):
+    # Forward modern single-line overloads to the existing span-aware
+    # implementation. The pinned renderer has no separate fallback spacing.
+    metrics = 'Landroid/text/BoringLayout$Metrics;'
+    args = 'Ljava/lang/CharSequence;Landroid/text/TextPaint;'
+    base = args + 'Landroid/text/TextDirectionHeuristic;'
+    for extra, last in [('', 'p4'), ('Landroid/graphics/Paint$FontMetrics;', 'p5')]:
+        sig = f'public static isBoring({base}Z{extra}{metrics}){metrics}'
+        src = replace_body(src, sig, f'''    .locals 0
+    invoke-static {{p0, p1, p2, {last}}}, {BORING}->isBoring({base}{metrics}){metrics}
+    move-result-object p0
+    return-object p0''')
+    base = args + 'ILandroid/text/Layout$Alignment;'
+    tail = metrics + 'ZLandroid/text/TextUtils$TruncateAt;I'
+    sig = f'public static make({base}{tail}Z){BORING}'
+    src = replace_body(src, sig, f'''    .locals 2
+    move-object v0, p0
+    move-object v1, p1
+    move p0, p2
+    move-object p1, p3
+    const/high16 p2, 0x3f800000
+    const/4 p3, 0x0
+    invoke-static/range {{v0 .. p7}}, {BORING}->make({base}FF{tail}){BORING}
+    move-result-object v0
+    return-object v0''')
+    sig = f'public replaceOrMake({base}{tail}Z){BORING}'
+    return replace_body(src, sig, f'''    .locals 0
+    invoke-static/range {{p1 .. p9}}, {BORING}->make({base}{tail}Z){BORING}
+    move-result-object p0
+    return-object p0''')
+
+
+def build(apk, cp, tmp):
+    src = tmp / 'smali'
+    def unpack(dex, *args):
+        run(['java', '-cp', cp, 'org.jf.baksmali.Main', 'd', dex, '-o', src, *args], check=True)
+    for suffix, digest, edits in [
+        ('', '3b797e8ea76e19330a4224f0b51068e4e5aa5dfb18e15c1272033e50452f1b6b',
+         {'android/view/View': view, 'android/text/Layout': layout, 'android/text/BoringLayout': boring}),
+        ('-classes2', '8741b3233b23b9e26d888bc623dbc4d71b8255ac73eed1dbb53951653d3482e5',
+         {'megler/DecorView': decor, 'megler/ViewRoot$ImeAnimation': keyboard})
+    ]:
+        data = apk.read('android/framework/megler-framework' + suffix + '.dex')
+        if sha256(data).hexdigest() != digest:
+            raise ValueError('Review the pinned framework')
+        dex = tmp / 'framework.dex'
+        dex.write_bytes(data)
+        unpack(dex, '--classes', ','.join(f'L{x};' for x in edits))
+        for name, edit in edits.items():
+            path = src / (name + '.smali')
+            path.write_text(edit(path.read_text(encoding='utf8')), encoding='utf8')
+    run(['java', '-jar', os.environ['ECJ'], '-8', '-g:none', '-proc:none', '-cp',
+         os.environ['ANDROID_JAR'], '-d', tmp, HERE / 'PhoneLayout.java'], check=True)
+    run(['java', '-cp', os.environ['R8'], 'com.android.tools.r8.D8', '--min-api', '21',
+         '--output', tmp, tmp / 'megler/PhoneLayout.class'], check=True)
+    unpack(tmp / 'classes.dex')
+    out = tmp / 'ui.dex'
+    run(['java', '-cp', cp, 'org.jf.smali.Main', 'a', src, '-o', out], check=True)
+    (HERE.parent / 'phone-ui.dex').write_bytes(out.read_bytes())
+
+
+if __name__ == '__main__':
+    with ZipFile(sys.argv[1]) as apk, TemporaryDirectory() as tmp:
+        build(apk, sys.argv[2], Path(tmp))

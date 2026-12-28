@@ -90,7 +90,7 @@ def keyboard_on_focus(dex):
 
 def parts():
     yield 'AppxManifest.xml', (APP / 'AppxManifest.xml').read_bytes()
-    for overlay in ('egl', 'motion', 'reader', 'orientation', 'issuers'):
+    for overlay in ('ui', 'egl', 'motion', 'reader', 'orientation', 'issuers'):
         file = f'phone-{overlay}.dex'
         yield 'android/framework/' + file, (APP / file).read_bytes()
     # Chain candidates only. Keep this outside the system root store.
@@ -130,6 +130,9 @@ def parts():
                 elif name == 'android/framework/megler-framework-classes2.dex':
                     data = keyboard_on_focus(data)
                 if name == 'android/framework/megler-stubs.txt':
+                    # Omit only the signatures implemented by the UI overlay.
+                    from ui.signatures import remaining_stubs
+                    data = remaining_stubs(data)
                     # The pinned framework predates the precomputed signature index.
                     from runpy import run_path
                     index = run_path(str(ROOT / 'tools/list-stubs.py'))['stub_index']

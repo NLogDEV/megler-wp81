@@ -525,6 +525,9 @@ static void fill_mirror(mg_jobj *m, mg_dvm_class *c)
 
 static mg_dvm_class *g_thread_class;
 static volatile i32 g_thread_count;
+#ifdef MG_WP81
+static volatile i32 g_java_starting;
+#endif
 
 /*
  * java.lang.Thread's fields the runtime reads and writes as threads start, end and are interrupted, each found once. By name
@@ -775,6 +778,14 @@ static void looper_notified(mg_dvm_thread *t)
 static bool started_ran(u64 ran[MG_PRIO_RAN], u64 *idle, u64 *all, u64 *proc)
 {
     const bool known = mg_thread_ran_by_priority(ran);
+#ifdef MG_WP81
+    /* No cycle census without the priority watcher. Avoid two system
+       snapshots for every worker in a burst. Keep the wall clock timings. */
+    if (!known) {
+        *idle = *all = *proc = 0;
+        return false;
+    }
+#endif
     mg_machine_cpu_ns(idle, all);
     *proc = mg_process_cpu_ns();
     return known;
@@ -886,6 +897,9 @@ static bool run_peer(mg_jobj *peer)
 static MG_HOSTCB void thread_main(void *arg)
 {
     started_thread *s = (started_thread *)arg;
+#ifdef MG_WP81
+    mg_atomic_add(&g_java_starting, -1);
+#endif
     const u64 began = mg_time_monotonic_ns(), asked = s->asked;
     mg_jobj *peer = s->peer, *e;
     /* The frame stack: a thread's own size, or the whole when it asked for more than 1 MB of stack (deep recursion). */
@@ -1007,18 +1021,27 @@ N(Thread_nativeCreate)
         least = wp_java_stack(least, worker);
         if (least > (160u << 10))
             mg_info("dvm: WebAssembly guest worker gets at least %u KB of native stack", (unsigned)(least >> 10));
+        mg_atomic_add(&g_java_starting, 1);
 #endif
         th = mg_thread_start(thread_main, s, (stack > (i64)least ? (size_t)stack : least) + MG_STACK_FAULT_ROOM, "java");
     }
     /* (An app's thread for the watch of starved threads from its start, not only once it runs: mg_thread_set_app.) */
     if (th && mg_app_threads_give_way()) mg_thread_set_app(th);
     if (!th) {
+#ifdef MG_WP81
+        mg_atomic_add(&g_java_starting, -1);
+#endif
         free(s);
         thread_set_peer_word(peer, 0);
         mg_dvm_throw("java/lang/OutOfMemoryError", "a thread could not be started");
         return;
     }
     mg_thread_detach(th);
+#ifdef MG_WP81
+    /* Hand off a time slice only if several new Java workers still
+       haven't entered. No wait or join while Thread.start holds a monitor. */
+    if (g_java_starting >= 3) mg_thread_yield();
+#endif
 }
 
 N(Thread_interrupted)

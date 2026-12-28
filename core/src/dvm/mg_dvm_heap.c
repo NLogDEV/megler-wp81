@@ -384,6 +384,18 @@ u32 mg_dvm_heap_trim(u64 keep)
 {
     u32 i, spare = 0, released = 0;
     u64 keep_blocks = keep / BLOCK_SIZE + SPARE_COMMITTED;
+#ifdef MG_WP81
+    /* Limit empty arena retention on low-memory phones.
+       Empty arenas past this point cost both metadata and address space. */
+    const u64 cap = mg_mem_limit();
+    if (cap && cap <= (512ull << 20)) {
+        const u64 used = mg_mem_usage();
+        if (used + (48ull << 20) >= cap) keep_blocks = ARENA_BLOCKS;
+        else if (used + (96ull << 20) >= cap && keep_blocks > 4 * ARENA_BLOCKS)
+            keep_blocks = 4 * ARENA_BLOCKS;
+        else if (keep_blocks > 12 * ARENA_BLOCKS) keep_blocks = 12 * ARENA_BLOCKS;
+    }
+#endif
     block *b;
     for (b = g_spare; b; b = b->next) spare++;
     /* The highest first: blocks are handed out lowest first, and what lives gathers low. */
@@ -462,11 +474,12 @@ static void *small_alloc(size_t size, bool fixed)
             cell = (u8 *)b->free;
             b->free = b->free->next;
             b->nfree--;
+            index = cell_index(b, (size_t)(cell - b->first));
             break;
         }
         if (b->bump < b->ncells) {
-            cell = b->first + (size_t)b->bump * b->cell;
-            b->bump++;
+            index = b->bump++;
+            cell = b->first + (size_t)index * b->cell;
             break;
         }
         /* Full: off the list of blocks with room, until a sweep gives it some. */
@@ -480,8 +493,18 @@ static void *small_alloc(size_t size, bool fixed)
          * followed (TikTok Lite, after nine minutes: a "class" of two UTF-16 digits). A cell part made has zeros where its
          * header is not written yet, which the collector passes over.
          */
+#ifdef MG_WP81
+        /* Constant-size clears inline on ARM. Keep the entire cell clear
+           before publishing the in-use bit, including recycled objects. */
+        switch (b->cell) {
+        case 48: memset(cell, 0, 48); break;
+        case 64: memset(cell, 0, 64); break;
+        case 80: memset(cell, 0, 80); break;
+        default: memset(cell, 0, b->cell); break;
+        }
+#else
         memset(cell, 0, b->cell);
-        index = cell_index(b, (size_t)(cell - b->first));
+#endif
         b->inuse[index >> 5] |= 1u << (index & 31);
         if (g_black) {
             /* (The collector's threads set marks of the same word meanwhile: an interlocked OR.) */

@@ -187,6 +187,15 @@ u32 mg_patch_count_tp_reads(const u8 *bytes, size_t size)
     size_t i;
     int reg;
     for (i = 0; i + 4 <= size; i += 2) {
+#ifdef MG_WP81
+        /* Island sizing scans the file before mapping. Thumb starts with
+           EE1D, ARM ends with EE1D or EF00. Include the trailing halfword
+           when checking the last window, even at a piece boundary. */
+        if (wp_no_island_sites(bytes + i, size - i)) {
+            i += 30;
+            continue;
+        }
+#endif
         if (is_t32_tp_read(bytes + i, &reg)) n++;
         else if (!(i & 3) && is_a32_tp_read(bytes + i, &reg)) n++;
         else if (!(i & 3) && mg_rd32(bytes + i) == 0xEF000000u) n += 2;

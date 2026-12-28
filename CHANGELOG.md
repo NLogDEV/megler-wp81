@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Test build 0.2.0.10
+
+- Implemented character bounds and single-line text drawing paths used by chat views. Rebinding a row now invalidates its recorded content even when the size stays the same.
+- Reuse repeated leaf measurements and damage rectangles, combine duplicate redraw requests during layout, and finish keyboard inset callbacks in one frame.
+- Reduce Java worker startup overhead and return empty heap arenas sooner on memory-constrained phones.
+- Scan ARM libraries in blocks during island sizing. The loader reports sizing and address reservation separately.
+- Encrypted DNS accepts whichever address family finishes first, with a short wait for the other and one retry on timeout.
+
 ### Test build 0.2.0.9
 
 - Discord’s WebAssembly worker gets at least 1 MiB of native stack. A bounded trace follows its first bridge callbacks after drawing.

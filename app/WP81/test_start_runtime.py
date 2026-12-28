@@ -18,6 +18,21 @@ def call(name, *args):
     return cpu.reg_read(UC_ARM_REG_R0)
 
 
+# Count instructions starting at every possible halfword near SIMD
+# boundaries, including unaligned buffers, short tails and rejected registers.
+for pos in range(0, 68, 2):
+    for word, expected in [(0x0f70ee1d, 1), (0xdf70ee1d, 0),
+                           (0xee1d0f70, 1), (0xef000000, 2)]:
+        buf = bytearray([0x55] * 104)
+        struct.pack_into('<I', buf, pos, word)
+        addr = stop + 0x8101
+        cpu.mem_write(addr, bytes(buf))
+        count = expected if not (pos % 4) or (word & 0xffff) == 0xee1d else 0
+        assert call('mg_patch_count_tp_reads', addr, len(buf)) == count
+        assert call('mg_patch_count_tp_reads', addr, pos + 3) == 0
+print('ARM island sizing, SIMD boundaries, alignment and truncated inputs passed')
+
+
 # ARM32 mg_lib offsets from mg_ld_internal.h. Two ordinary RELs and one
 # IRELATIVE. Running the resolver on the first pass would fail this test.
 lib, image, table, deferred = (stop+i for i in (0x1000, 0x2000, 0x3000, 0x4000))

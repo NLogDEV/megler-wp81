@@ -1,0 +1,94 @@
+package megler.test.hello;
+
+import android.app.Activity;
+import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.text.BoringLayout;
+import android.text.Layout;
+import android.text.StaticLayout;
+import android.text.TextDirectionHeuristics;
+import android.text.TextPaint;
+import android.util.Log;
+import android.view.View;
+
+public final class MainActivity extends Activity {
+    private static final class Row extends View {
+        int calls;
+        Row(Context c) { super(c); }
+        @Override protected void onMeasure(int w, int h) {
+            calls++;
+            setMeasuredDimension(MeasureSpec.getSize(w), MeasureSpec.getSize(h));
+        }
+    }
+
+    private static final class Recorder extends Canvas {
+        int calls;
+        @Override public void drawText(String s, int start, int end, float x, float y, Paint p) {
+            if (end > start) calls++;
+        }
+    }
+
+    // The offline ARM runner has no DirectWrite backend.
+    private static final class FixedPaint extends TextPaint {
+        @Override public int getTextWidths(String s, int a, int b, float[] widths) {
+            for (int i = a; i < b; i++) widths[i-a] = 8;
+            return b-a;
+        }
+    }
+
+    private static void check(boolean ok, String what) {
+        if (!ok) throw new AssertionError(what);
+    }
+
+    @Override public void onCreate(android.os.Bundle state) {
+        super.onCreate(state);
+        Row row = new Row(this);
+        int spec = View.MeasureSpec.makeMeasureSpec(100, View.MeasureSpec.EXACTLY);
+        row.measure(spec, spec);
+        row.measure(spec, spec);
+        check(row.calls == 1, "duplicate measure");
+        row.requestLayout();
+        row.measure(spec, spec);
+        row.forceLayout();
+        row.measure(spec, spec);
+        row.measure(spec + 1, spec);
+        check(row.calls == 4, "layout invalidation");
+        final int[] listeners = {0};
+        row.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
+                listeners[0]++;
+                v.removeOnLayoutChangeListener(this);
+                v.addOnLayoutChangeListener(this);
+            }
+        });
+        row.layout(0, 0, 101, 100);
+        check(listeners[0] == 1, "listener changed during dispatch");
+        android.widget.FrameLayout group = new android.widget.FrameLayout(this);
+        group.addView(row);
+        group.measure(spec, spec);
+        int before = row.calls;
+        row.requestLayout();
+        group.measure(spec, spec);
+        check(row.calls > before, "changed child of forced group");
+        setContentView(group);
+
+        TextPaint paint = new FixedPaint();
+        paint.setTextSize(14f);
+        Layout l = new StaticLayout("ab\ncd", paint, 300, Layout.Alignment.ALIGN_NORMAL, 1, 0, true);
+        float[] box = new float[18];
+        box[0] = box[17] = -1;
+        l.fillCharacterBounds(1, 5, box, 1);
+        check(box[0] == -1 && box[17] == -1 && box[1] == 8 && box[3] == 16 &&
+              box[9] == 0 && box[11] == 8 && box[15] == 16, "wrapped bounds");
+        Recorder recorder = new Recorder();
+        l.drawText(recorder, 0, 0);
+        check(recorder.calls == 1, "single line");
+        l.drawText(recorder);
+        check(recorder.calls == 3, "paragraph");
+        BoringLayout.Metrics m = BoringLayout.isBoring("hello", paint, TextDirectionHeuristics.LTR, false, null);
+        check(m != null, "missing metrics");
+        check(BoringLayout.make("hello", paint, 300, Layout.Alignment.ALIGN_NORMAL, m, true, null, 300, false) != null, "missing layout");
+        Log.i("PhoneUIProbe", "PASS");
+    }
+}

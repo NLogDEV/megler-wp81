@@ -4725,7 +4725,7 @@ static void stubs_load(void)
 #ifdef MG_WP81
     // Load phone overrides first. Dalvik keeps the first class definition.
     static const char *const overlays[] = {
-        "phone-egl.dex", "phone-motion.dex", "phone-reader.dex", "phone-orientation.dex", "phone-issuers.dex"
+        "phone-ui.dex", "phone-egl.dex", "phone-motion.dex", "phone-reader.dex", "phone-orientation.dex", "phone-issuers.dex"
     };
     for (size_t i = 0; i < MG_COUNT(overlays); ++i) {
         const char *name = overlays[i];

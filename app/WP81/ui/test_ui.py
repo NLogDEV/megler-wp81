@@ -1,0 +1,53 @@
+"""Exercise the shipped UI DEX in the offline ARM runner and pinned Android root."""
+import argparse
+import os
+from pathlib import Path
+from subprocess import run, PIPE, STDOUT
+from tempfile import TemporaryDirectory
+from zipfile import ZipFile
+
+parser = argparse.ArgumentParser(description=__doc__)
+for arg in ('runner', 'android', 'hello'):
+    parser.add_argument(arg, type=Path)
+args = parser.parse_args()
+here = Path(__file__).resolve().parent
+android = args.android.resolve()
+if (android / 'framework/phone-ui.dex').read_bytes() != (here.parent / 'phone-ui.dex').read_bytes():
+    raise SystemExit('Update the test root with the UI overlay being tested')
+
+with TemporaryDirectory() as folder:
+    tmp = Path(folder)
+    # Compile-only signatures for APIs missing from older SDK jars.
+    (tmp / 'Layout.java').write_text("""package android.text;
+public abstract class Layout {
+    public enum Alignment { ALIGN_NORMAL }
+    public native void fillCharacterBounds(int start, int end, float[] out, int offset);
+    public native void drawText(android.graphics.Canvas canvas, int first, int last);
+    public native void drawText(android.graphics.Canvas canvas);
+}""")
+    (tmp / 'BoringLayout.java').write_text("""package android.text;
+public abstract class BoringLayout extends Layout {
+    public static class Metrics {}
+    public static native Metrics isBoring(CharSequence s, TextPaint p, TextDirectionHeuristic d,
+                                          boolean fallback, Metrics m);
+    public static native BoringLayout make(CharSequence s, TextPaint p, int w, Alignment a, Metrics m,
+                                           boolean pad, TextUtils.TruncateAt t, int h, boolean fallback);
+}""")
+    (tmp / 'App.java').write_text('package megler.test.hello; public class App extends android.app.Application {}')
+    sdk = os.environ['ANDROID_JAR']
+    run(['java', '-jar', os.environ['ECJ'], '-8', '-g:none', '-proc:none', '-cp', sdk, '-d', tmp,
+         here / 'probe/MainActivity.java', *tmp.glob('*.java')], check=True)
+    run(['java', '-cp', os.environ['R8'], 'com.android.tools.r8.D8', '--min-api', '21',
+         '--lib', sdk, '--output', tmp, *tmp.glob('megler/test/hello/*.class')], check=True)
+    apk = tmp / 'probe.apk'
+    with ZipFile(args.hello) as hello, ZipFile(apk, 'w') as out:
+        for name in hello.namelist():
+            if name != 'classes.dex' and not name.startswith('META-INF/'):
+                out.writestr(name, hello.read(name))
+        out.write(tmp / 'classes.dex', 'classes.dex')
+    result = run([args.runner.resolve(), '--java', 'app', apk, tmp / 'data', android, '-', '1',
+                  '480x800@213', 'wait:1200'], stdout=PIPE, stderr=STDOUT, text=True,
+                 errors='replace', timeout=100)
+    if result.returncode or 'PhoneUIProbe: PASS' not in result.stdout:
+        raise SystemExit(result.stdout + '\nUI probe failed')
+    print('ARM measure reuse, invalidation, listener mutation, character bounds and text drawing passed')
