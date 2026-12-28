@@ -9,6 +9,7 @@ extern "C" {
 }
 #include "PhoneDisplay.h"
 #include "PhoneCache.h"
+#include "ImportStream.h"
 #include "PhoneBattery.h"
 #include "PhoneDns.h"
 #include "PhoneSettings.h"
@@ -130,6 +131,7 @@ static void logLine(int level, const char* s, void*) {
     ReleaseSRWLockExclusive(&logLock);
 }
 
+#include "AsyncProgress.h"
 #include "DnsOverHttps.inl"
 #include "DeviceState.inl"
 
@@ -256,6 +258,7 @@ struct Report {
 #include "Library.h"
 #include "GuestPicker.h"
 #include "Store.h"
+#include "ImportCopy.h"
 
 // megler_run owns its threads until process exit. Give callbacks process
 // lifetime too, and never recycle the runtime for a second APK.
@@ -266,6 +269,7 @@ struct Session {
     wstring tile;
     Catalog* catalog=nullptr;
     Store store;
+    ImportCopy importCopy;
     DeleteTask deletion;
     static bool MEGLER_CB pick(void* ctx,const megler_pick_request* req){
         return GuestPicker::post(&static_cast<Session*>(ctx)->guestPicker,req);
@@ -359,7 +363,6 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
     ComPtr<U::ICoreWindow> window;
     ComPtr<C::ICoreApplication> app;
     ComPtr<S::IStorageFolder> local;
-    ComPtr<F::IAsyncOperation<S::StorageFile*>> copy;
     ComPtr<B::IHardwareButtonsStatics> buttons;
     Output ui;
     Network network;
@@ -537,7 +540,13 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             return;
         }
         if (session->worker) {
-            if (WaitForSingleObjectEx(session->worker, 0, FALSE) != WAIT_OBJECT_0) return;
+            if (WaitForSingleObjectEx(session->worker, 0, FALSE) != WAIT_OBJECT_0) {
+                if (state == Copying && copyRunning) {
+                    unsigned mib = session->importCopy.mib.load();
+                    if (mib != copiedMiB) { copiedMiB = mib; ui.dirty = true; }
+                }
+                return;
+            }
             CloseHandle(session->worker);
             session->worker = nullptr;
             if(state==Deleting){
@@ -610,11 +619,12 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             ui.dirty = true;
         }
         if(state==Copying){
-            if(FAILED(advanceImport())){
+            HRESULT hr = advanceImport();
+            if (FAILED(hr)) {
+                message = copyError(hr);
                 clearImport();
                 eraseTree(dataDir+L"\\~import");
                 state=Ready;
-                message=L"Could not copy the selection. Check storage space.";
                 noticeUntil=0;ui.dirty=true;
             }
             return;
@@ -781,7 +791,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         if (state == Ready) drawLibrary();
         else {
             ui.label(L"MEGLER",18,24,15,ui.ink());
-            ui.label(L"0.2.0.7",253,24,14,ui.muted(),90);
+            ui.label(L"0.2.0.8",253,24,14,ui.muted(),90);
             if(modal())drawPrompt();
             else if(active()&&watchdog.seen&&!ui.frames)ui.label(L"Waiting for the app…",18,140,24,ui.ink());
             else if (state == Finished || showingStartup) {
@@ -799,7 +809,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 if (elapsed >= 10 && method[0]) ui.label(wide(method),18,252,16,ui.muted(),324,12);
                 if (sampled) command(L"startup details",18,ui.height-77,324);
             } else {
-                ui.label(state==Deleting ? L"Removing app…" : state == Scanning ? L"Loading apps…" : state == Copying ? L"Copying "+std::to_wstring(copied.size()+1)+L" of "+std::to_wstring(selection.size())+L"…" : (state == Checking || state == Inspecting) ? L"Reading APK…" :
+                ui.label(state==Deleting ? L"Removing app…" : state == Scanning ? L"Loading apps…" : state == Copying ? copyProgress() : (state == Checking || state == Inspecting) ? L"Reading APK…" :
                          L"Starting app…", 20, 160, 20, ui.ink());
             }
         }

@@ -41,6 +41,8 @@ Run these checks from the repository root after building. The ARM tests use the 
 ```bash
 g++ -std=c++17 -Icore/include app/WP81/test_dns.cpp -o build/wp81/test_dns
 build/wp81/test_dns
+g++ -std=c++17 -O2 app/WP81/test_import.cpp -o build/wp81/test_import
+build/wp81/test_import
 g++ -std=c++17 -Icore/include app/WP81/test_display.cpp -o build/wp81/test_display
 build/wp81/test_display
 gcc -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections app/WP81/test_readback.c -o build/wp81/test_readback

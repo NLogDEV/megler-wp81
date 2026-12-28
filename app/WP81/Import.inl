@@ -3,8 +3,9 @@
     // the library until their manifest identities have been checked.
     std::vector<ComPtr<S::IStorageFile>> selection;
     std::vector<wstring> copied;
-    ComPtr<F::IAsyncOperation<S::StorageFolder*>> openingImport;
-    ComPtr<S::IStorageFolder> importFolder;
+    ComPtr<F::IAsyncOperation<S::Streams::IRandomAccessStream*>> openingImport;
+    bool copyRunning = false;
+    unsigned copiedMiB = 0;
     std::vector<wstring> importExtensions;
     bool standalone=false;
 
@@ -60,61 +61,105 @@
         ui.dirty=true;
         return S_OK;
     }
-    void clearImport(){
-        selection.clear();copied.clear();importExtensions.clear();
-        openingImport.Reset();importFolder.Reset();copy.Reset();
+    wstring copyProgress() const {
+        return L"Copying " + std::to_wstring(copied.size()+1) + L" of " +
+               std::to_wstring(selection.size()) + L" · " + std::to_wstring(copiedMiB) + L" MiB";
     }
-    HRESULT advanceImport(){
-        // tick() waits for any startup scan before entering this method.
-        if(copy||openingImport){
+
+    wstring copyError(HRESULT hr) const {
+        wchar_t code[16];
+        swprintf_s(code, L"0x%08X", unsigned(hr));
+        auto& job = session->importCopy;
+        wstring detail = L"File " + std::to_wstring(copied.size()+1) + L" · " + job.step +
+                         L" · " + code;
+        logLine(MEGLER_LOG_ERROR, utf8(L"import: " + detail + L" after " +
+                std::to_wstring(job.mib.load()) + L" MiB").c_str(), nullptr);
+        if (hr == HRESULT_FROM_WIN32(ERROR_DISK_FULL) || hr == HRESULT_FROM_WIN32(ERROR_HANDLE_DISK_FULL))
+            return L"Not enough space in phone storage. " + detail;
+        if (hr == E_ACCESSDENIED) return L"Access denied. " + detail;
+        if (hr == HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)) return L"Incomplete file. " + detail;
+        if (hr == E_ABORT) return L"Read timed out. " + detail;
+        return L"Import failed. " + detail;
+    }
+
+    void clearImport() {
+        selection.clear();
+        copied.clear();
+        importExtensions.clear();
+        openingImport.Reset();
+        session->importCopy.stream.Reset();
+        copyRunning = false;
+        copiedMiB = 0;
+    }
+
+    HRESULT publishApk(const wstring& staged, wstring& path) {
+        ComPtr<S::IStorageItem> item;
+        HString name;
+        CHECK(selection.front().As(&item));
+        CHECK(item->get_Name(name.GetAddressOf()));
+        // A broker display name is never a path. Leave room for sidecars
+        // and a collision suffix even when the original name was very long.
+        wstring leaf = name.Get() ? name.GetRawBuffer(nullptr) : L"";
+        if (leaf.size() <= 4 || _wcsicmp(leaf.c_str()+leaf.size()-4,L".apk") ||
+            leaf.find_first_of(L"\\/:*?\"<>|") != wstring::npos || dataDir.size()+leaf.size()+24 >= MAX_PATH)
+            leaf = L"Imported.apk";
+        auto base = dataDir + L"\\" + leaf.substr(0,leaf.size()-4);
+        for (unsigned i = 1; i <= 10000; ++i) {
+            path = base + (i == 1 ? L"" : L" (" + std::to_wstring(i) + L")") + L".apk";
+            if (moveFile(staged, path)) return S_OK;
+            DWORD error = GetLastError();
+            if (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS) return HRESULT_FROM_WIN32(error);
+        }
+        return HRESULT_FROM_WIN32(ERROR_FILE_EXISTS);
+    }
+
+    HRESULT advanceImport() {
+        // tick() waits for the startup scan and any outstanding copy worker.
+        auto& job = session->importCopy;
+        const auto dir = dataDir + L"\\~import";
+        if (copyRunning) {
+            copyRunning = false;
+            job.stream.Reset();
+            CHECK(job.result);
+            job.step = L"add to library";
+            if (standalone) {
+                wstring path;
+                CHECK(publishApk(job.staged, path));
+                clearImport();
+                refresh(path);
+                return S_OK;
+            }
+            copied.push_back(job.staged);
+            if (copied.size() == selection.size()) {
+                if (!session->store.importFiles(std::move(copied), catalog)) return E_FAIL;
+                clearImport();
+                state = Importing;
+                updatePrompt();
+                return S_OK;
+            }
+            copiedMiB = 0;
+            ui.dirty = true;
+        }
+        if (openingImport) {
             ComPtr<IAsyncInfo> info;
             AsyncStatus status{};
-            CHECK(copy?copy.As(&info):openingImport.As(&info));
+            CHECK(openingImport.As(&info));
             CHECK(info->get_Status(&status));
-            if(status==Started)return S_OK;
-            if(openingImport){
-                CHECK(openingImport->GetResults(&importFolder));
-                openingImport.Reset();
-                if(!importFolder)return E_FAIL;
-            }else{
-                ComPtr<S::IStorageFile> file;
-                ComPtr<S::IStorageItem> item;
-                HString path;
-                CHECK(copy->GetResults(&file));
-                copy.Reset();
-                CHECK(file.As(&item));
-                CHECK(item->get_Path(path.GetAddressOf()));
-                if(!path.Get())return E_FAIL;
-                copied.emplace_back(path.GetRawBuffer(nullptr));
-                if(copied.size()==selection.size()){
-                    auto paths=std::move(copied);
-                    clearImport();
-                    if(standalone)refresh(paths.front());
-                    else{
-                        if(!session->store.importFiles(std::move(paths),catalog))return E_FAIL;
-                        state=Importing;
-                        updatePrompt();
-                    }
-                    return S_OK;
-                }
-                ui.dirty=true;
-            }
+            if (status == Started) return S_OK;
+            CHECK(openingImport->GetResults(&job.stream));
+            openingImport.Reset();
+            if (!job.stream) return E_FAIL;
+            job.step = L"start copy";
+            session->worker = CreateThread(nullptr, 0, ImportCopy::run, &job, 0, nullptr);
+            if (!session->worker) return HRESULT_FROM_WIN32(GetLastError());
+            copyRunning = true;
+            return S_OK;
         }
-        auto& file=selection[copied.size()];
-        if(standalone){
-            ComPtr<S::IStorageItem> source;
-            HString name;
-            CHECK(file.As(&source));
-            CHECK(source->get_Name(name.GetAddressOf()));
-            return file->CopyOverload(local.Get(),name.Get(),S::NameCollisionOption_GenerateUniqueName,&copy);
-        }
-        if(!importFolder){
-            auto dir=dataDir+L"\\~import";
-            if(!folder(dir))return E_FAIL;
-            ComPtr<S::IStorageFolderStatics> folders;
-            CHECK(RoGetActivationFactory(HS(L"Windows.Storage.StorageFolder"),IID_PPV_ARGS(&folders)));
-            return folders->GetFolderFromPathAsync(HStringReference(dir.c_str()).Get(),&openingImport);
-        }
-        auto name=std::to_wstring(copied.size())+importExtensions[copied.size()];
-        return file->CopyOverload(importFolder.Get(),HStringReference(name.c_str()).Get(),S::NameCollisionOption_FailIfExists,&copy);
+        job.mib.store(0);
+        job.step = L"create staging folder";
+        if (!folder(dir)) return HRESULT_FROM_WIN32(GetLastError());
+        size_t i = copied.size();
+        job.staged = dir + L"\\" + std::to_wstring(i) + importExtensions[i];
+        job.step = L"open source";
+        return selection[i]->OpenAsync(S::FileAccessMode_Read, &openingImport);
     }

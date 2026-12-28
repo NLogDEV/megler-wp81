@@ -8,7 +8,7 @@ Start in [App.cpp](../app/WP81/App.cpp) for the phone UI or [megler.h](../core/i
 
 | Area | Start here |
 | --- | --- |
-| Launcher, installs and updates | [Launcher.inl](../app/WP81/Launcher.inl) draws the library. [Import.inl](../app/WP81/Import.inl) handles the file picker. [Store.h](../app/WP81/Store.h) stages and installs packages. |
+| Launcher, installs and updates | [Launcher.inl](../app/WP81/Launcher.inl) draws the library. [Import.inl](../app/WP81/Import.inl) handles the file picker. [ImportCopy.h](../app/WP81/ImportCopy.h) streams selections to private storage. [Store.h](../app/WP81/Store.h) stages and installs packages. |
 | APKs, splits and bundles | [core/src/apk](../core/src/apk) reads manifests, resources, icons and archives. |
 | Session and Start tiles | [PhoneSession.h](../app/WP81/PhoneSession.h) holds session rules. [SessionUI.inl](../app/WP81/SessionUI.inl) shows the manual close prompt when another app is already running. |
 | Android startup | [mg_run.c](../core/src/run/mg_run.c) selects the driver. [mg_java.c](../core/src/drivers/mg_java.c) loads the phone overrides and starts Java apps. |
@@ -33,7 +33,7 @@ The fork reuses three hosts from [app/Megler/player](../app/Megler/player). The 
 
 ## Upstream changes
 
-Test build 0.2.0.7 includes selected changes through [Megler 0.1.0.1029](https://github.com/Computershik73/megler-w10m/commit/d077468a). The packaged Android runtime stays at 0.1.0.957. Newer ART, process and video recording features require host APIs or framework changes outside this port.
+Test build 0.2.0.8 includes selected changes through [Megler 0.1.0.1029](https://github.com/Computershik73/megler-w10m/commit/d077468a). The packaged Android runtime stays at 0.1.0.957. Newer ART, process and video recording features require host APIs or framework changes outside this port.
 
 | Change | WP8.1 status |
 | --- | --- |

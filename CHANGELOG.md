@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Test build 0.2.0.8
+
+- The launcher now streams APKs, splits and bundles in 512 KiB blocks and shows progress in MiB. A failed import reports the file number, step and Windows error code.
+- A standalone APK only appears in the library after the full copy succeeds.
+
 ### Test build 0.2.0.7
 
 - [Graphics settings](docs/WP81.md#graphics) let you toggle adaptive composition and render Android at native resolution.
