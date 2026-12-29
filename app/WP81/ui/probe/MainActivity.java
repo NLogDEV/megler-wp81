@@ -279,6 +279,142 @@ public final class MainActivity extends Activity {
         check(draws[0] == 1 && recorder.calls == 1 && recorder.lastX == 24, "inline icon advance");
     }
 
+    private static int frontPixel(android.graphics.SurfaceTexture texture) {
+        try {
+            android.graphics.Bitmap front = (android.graphics.Bitmap)
+                texture.getClass().getMethod("meglerFront").invoke(texture);
+            return front.getPixel(1, 1);
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private static void renderer() {
+        android.graphics.HardwareRenderer renderer = new android.graphics.HardwareRenderer();
+        renderer.setLightSourceGeometry(-2, 10, 100, 5);
+        renderer.setLightSourceAlpha(0.3f, 0.4f);
+        try {
+            renderer.setLightSourceAlpha(Float.NaN, 1);
+            throw new AssertionError("accepted invalid light");
+        } catch (IllegalArgumentException expected) {}
+        check(renderer.createRenderRequest().syncAndDraw() == 2, "missing surface");
+        android.graphics.SurfaceTexture texture = new android.graphics.SurfaceTexture(0);
+        texture.setDefaultBufferSize(8, 8);
+        android.view.Surface surface = new android.view.Surface(texture);
+        renderer.setSurface(surface);
+        android.graphics.RenderNode node = new android.graphics.RenderNode("probe");
+        node.setPosition(0, 0, 8, 8);
+        node.beginRecording(8, 8).drawColor(0xff00ff00);
+        node.endRecording();
+        renderer.setContentRoot(node);
+        final int[] commits = {0};
+        java.util.concurrent.Executor executor = new java.util.concurrent.Executor() {
+            public void execute(Runnable task) { task.run(); }
+        };
+        Runnable callback = new Runnable() {
+            public void run() { commits[0]++; }
+        };
+        android.graphics.HardwareRenderer.FrameRenderRequest request =
+                renderer.createRenderRequest().setFrameCommitCallback(executor, callback);
+        check(request.syncAndDraw() == 0 && commits[0] == 1, "post callback");
+        check(frontPixel(texture) == 0xff00ff00, "posted pixels");
+        renderer.setContentRoot(null);
+        check(request.syncAndDraw() == 0 && request.syncAndDraw() == 0 && commits[0] == 1, "callback reused");
+        check(frontPixel(texture) == 0, "stale back buffer");
+        renderer.stop();
+        check(request.syncAndDraw() == 4, "stopped renderer");
+        renderer.start();
+        renderer.destroy();
+        check(surface.isValid() && request.syncAndDraw() == 4, "destroy released caller surface");
+        renderer.setSurface(surface);
+        surface.release();
+        check(request.setFrameCommitCallback(executor, callback).syncAndDraw() == 2 &&
+              commits[0] == 1, "released surface");
+        texture.release();
+
+        android.media.ImageReader reader = android.media.ImageReader.newInstance(8, 4, 1, 1);
+        renderer.setSurface(reader.getSurface());
+        renderer.setContentRoot(node);
+        node.beginRecording(8, 8).drawColor(0xffff0000);
+        node.endRecording();
+        check(request.syncAndDraw() == 0, "offscreen render");
+        android.media.Image image = reader.acquireLatestImage();
+        check(image != null && image.getPlanes().length == 1, "missing RGBA plane");
+        android.media.Image.Plane plane = image.getPlanes()[0];
+        java.nio.ByteBuffer bytes = plane.getBuffer();
+        check(plane.getPixelStride() == 4 && plane.getRowStride() == 32 && bytes.remaining() == 128 &&
+              bytes.get(0) == -1 && bytes.get(2) == 0 && bytes.get(3) == -1, "offscreen RGBA bytes");
+        renderer.setContentRoot(null);
+        check(request.syncAndDraw() == 0 && request.syncAndDraw() == 0 &&
+              bytes.get(0) == -1, "overwrote an acquired plane");
+        image.close();
+        image = reader.acquireLatestImage();
+        check(image.getPlanes()[0].getBuffer().getInt(0) == 0, "offscreen stale pixels");
+        image.close();
+        reader.close();
+        check(request.syncAndDraw() == 2, "closed reader");
+        checkCameraQueue();
+        renderer.destroy();
+    }
+
+    private static void checkCameraQueue() {
+        android.media.ImageReader yuv = android.media.ImageReader.newInstance(8, 4, 35, 2);
+        java.nio.ByteBuffer data = yuv.meglerDequeue();
+        check(data != null && data.capacity() == 48 && yuv.phoneDequeueRgba() == null, "camera format");
+        yuv.meglerQueue(data, 1234);
+        android.media.Image frame = yuv.acquireLatestImage();
+        check(frame.getPlanes().length == 3 && frame.getTimestamp() == 1234, "camera planes");
+        frame.close();
+        yuv.close();
+    }
+
+    private View testRow;
+
+    private void checkWindow() {
+        View decor = getWindow().getDecorView();
+        try {
+            java.lang.reflect.Field node = View.class.getDeclaredField("mMeglerNode");
+            node.setAccessible(true);
+            check(node.get(decor) != null, "decor did not record a display list");
+            decor.invalidate();
+            decor.invalidate();
+            java.lang.reflect.Field valid = View.class.getDeclaredField("mMeglerListValid");
+            valid.setAccessible(true);
+            check(!valid.getBoolean(decor), "window invalidation dropped");
+            final android.view.ViewTreeObserver observer = decor.getViewTreeObserver();
+            observer.addOnDrawListener(new android.view.ViewTreeObserver.OnDrawListener() {
+                boolean changed;
+                public void onDraw() {
+                    checkRedraw(changed);
+                    if (changed) {
+                        observer.removeOnDrawListener(this);
+                        Log.i("PhoneUIProbe", "PASS");
+                    } else {
+                        changed = true;
+                        testRow.setBackgroundColor(0xff00ff00);
+                        getWindow().getDecorView().invalidate();
+                    }
+                }
+            });
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private void checkRedraw(boolean changed) {
+        try {
+            java.lang.reflect.Field valid = View.class.getDeclaredField("mMeglerListValid");
+            valid.setAccessible(true);
+            check(valid.getBoolean(getWindow().getDecorView()), "window list not refreshed");
+            java.lang.reflect.Field pixels = Class.forName("megler.ViewRoot").getDeclaredField("sRedrawn");
+            pixels.setAccessible(true);
+            int count = pixels.getInt(null);
+            check(changed ? count > 0 : count == 0, "changed=" + changed + " redrew " + count + " pixels");
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+    }
+
     private void styledRows() {
         android.text.SpannableString text = new android.text.SpannableString("abcdef");
         int flags = android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
@@ -302,6 +438,7 @@ public final class MainActivity extends Activity {
 
     @Override public void onCreate(android.os.Bundle state) {
         super.onCreate(state);
+        renderer();
         workers();
         queueState();
         retainedRows();
@@ -340,6 +477,7 @@ public final class MainActivity extends Activity {
         row.requestLayout();
         group.measure(spec, spec);
         check(row.calls > before, "changed child of forced group");
+        testRow = row;
         setContentView(group);
 
         TextPaint paint = new FixedPaint();
@@ -367,6 +505,14 @@ public final class MainActivity extends Activity {
         BoringLayout.Metrics m = BoringLayout.isBoring("hello", paint, TextDirectionHeuristics.LTR, false, null);
         check(m != null, "missing metrics");
         check(BoringLayout.make("hello", paint, 300, Layout.Alignment.ALIGN_NORMAL, m, true, null, 300, false) != null, "missing layout");
-        Log.i("PhoneUIProbe", "PASS");
+        Layout center = new StaticLayout("ab", paint, 300, Layout.Alignment.ALIGN_CENTER, 1, 0, true);
+        center.drawText(recorder);
+        float centered = recorder.lastX;
+        Layout right = new StaticLayout("ab", paint, 300, Layout.Alignment.ALIGN_OPPOSITE, 1, 0, true);
+        right.drawText(recorder);
+        check(centered > 0 && recorder.lastX == centered * 2, "aligned line offsets");
+        getWindow().getDecorView().postDelayed(new Runnable() {
+            public void run() { checkWindow(); }
+        }, 150);
     }
 }

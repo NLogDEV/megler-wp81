@@ -27,7 +27,7 @@ public class GLSurfaceView extends android.view.SurfaceView {
 }""")
     (tmp / 'Layout.java').write_text("""package android.text;
 public abstract class Layout {
-    public enum Alignment { ALIGN_NORMAL }
+    public enum Alignment { ALIGN_NORMAL, ALIGN_CENTER, ALIGN_OPPOSITE }
     public native long getLineRangeForDraw(android.graphics.Canvas canvas);
     public native int getLineTop(int line);
     public native void fillCharacterBounds(int start, int end, float[] out, int offset);
@@ -45,7 +45,8 @@ public abstract class BoringLayout extends Layout {
     (tmp / 'App.java').write_text('package megler.test.hello; public class App extends android.app.Application {}')
     sdk = os.environ['ANDROID_JAR']
     run(['java', '-jar', os.environ['ECJ'], '-8', '-g:none', '-proc:none', '-cp', sdk, '-d', tmp,
-         here / 'probe/MainActivity.java', *tmp.glob('*.java')], check=True)
+         here / 'probe/MainActivity.java', here / 'HardwareRenderer.java',
+         *sorted((here / 'stubs').glob('*.java')), *tmp.glob('*.java')], check=True)
     run(['java', '-cp', os.environ['R8'], 'com.android.tools.r8.D8', '--min-api', '21',
          '--lib', sdk, '--output', tmp, *tmp.glob('megler/test/hello/*.class')], check=True)
     apk = tmp / 'probe.apk'
@@ -59,4 +60,4 @@ public abstract class BoringLayout extends Layout {
                  errors='replace', timeout=100)
     if result.returncode or 'PhoneUIProbe: PASS' not in result.stdout:
         raise SystemExit(result.stdout + '\nUI probe failed')
-    print('ARM message queue, line clips, scaled touch, nested scrolling, span priority, inline icon advance, theme lookup, worker burst, forced measurement, cached row rebinding, listener mutation, character bounds and text drawing passed')
+    print('ARM message queue, line clips, scaled touch, nested scrolling, span priority, inline icon advance, theme lookup, worker burst, forced measurement, cached row rebinding, listener mutation, character bounds, text alignment, changed and unchanged frames, HardwareRenderer, RGBA readback and YUV planes passed')

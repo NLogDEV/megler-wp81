@@ -13,6 +13,35 @@ import android.text.style.ReplacementSpan;
 public final class PhoneLayout {
     private PhoneLayout() {}
 
+    private static final RectF scratch = new RectF();
+    private static boolean borrowed;
+
+    public static RectF damageBox(float left, float top, float right, float bottom) {
+        android.os.Looper main = android.os.Looper.getMainLooper();
+        if (main == null || Thread.currentThread() != main.getThread() || borrowed)
+            return new RectF(left, top, right, bottom);
+        borrowed = true;
+        scratch.set(left, top, right, bottom);
+        return scratch;
+    }
+
+    public static void releaseBox(RectF box) {
+        if (box == scratch) borrowed = false;
+    }
+
+    public static boolean flat(View[] snapshot) {
+        for (View child : snapshot) if (child != null && child.getZ() != 0) return false;
+        return true;
+    }
+
+    // Empty arrays are immutable. Only keep framework types, never classes
+    // supplied by a guest or any span objects from a previous layout.
+    private static final Object[][] empty = {
+        new Object[0], new MetricAffectingSpan[0], new ReplacementSpan[0],
+        new android.text.style.CharacterStyle[0], new android.text.style.LeadingMarginSpan[0],
+        new android.text.style.AlignmentSpan[0]
+    };
+
     // Reuse only immutable ID keys. Each lookup still reads the current
     // theme map, including changes made by applyStyle or setTo.
     private static final Integer[] keys = new Integer[512];
@@ -55,6 +84,14 @@ public final class PhoneLayout {
                 order[at] = i;
             }
             size++;
+        }
+        if (size == 0) {
+            if (type == Object.class) return empty[0];
+            if (type == MetricAffectingSpan.class) return empty[1];
+            if (type == ReplacementSpan.class) return empty[2];
+            if (type == android.text.style.CharacterStyle.class) return empty[3];
+            if (type == android.text.style.LeadingMarginSpan.class) return empty[4];
+            if (type == android.text.style.AlignmentSpan.class) return empty[5];
         }
         Object[] result = (Object[])java.lang.reflect.Array.newInstance(type, size);
         if (size == 1) result[0] = values[first];

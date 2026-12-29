@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Test build 0.2.0.15
+
+- Compare recorded window content before repainting. Repeated layout requests can leave unchanged pixels alone while rebound chat rows still refresh.
+- Skip unnecessary text measurements and reduce temporary allocations during layout and drawing.
+- Reuse small SQLite write statements and cut file-position calls on the phone. Journal and sync settings stay unchanged.
+- Post Android `HardwareRenderer` frames to surfaces and RGBA image readers. Shadow lighting is still unavailable.
+
 ### Test build 0.2.0.14
 
 - Refresh cached rows when layout changes their content without resizing them. This targets blank messages and stale channel names in Discord.

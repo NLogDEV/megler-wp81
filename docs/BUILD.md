@@ -47,6 +47,8 @@ g++ -std=c++17 -O2 app/WP81/test_import.cpp -o build/wp81/test_import
 build/wp81/test_import
 g++ -std=c++17 -Icore/include app/WP81/test_display.cpp -o build/wp81/test_display
 build/wp81/test_display
+gcc -O1 -DSQLITE_OMIT_LOAD_EXTENSION=1 -Ibuild/sqlite app/WP81/test_sqlite.c build/sqlite/sqlite3.c -pthread -lm -o build/wp81/test_sqlite
+build/wp81/test_sqlite
 gcc -O2 app/WP81/test_start.c -o build/wp81/test_start
 build/wp81/test_start
 gcc -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections app/WP81/test_readback.c -o build/wp81/test_readback
@@ -71,14 +73,14 @@ For [Java EGL changes](../core/framework-overlay/javax/microedition/khronos/egl/
 
 ### Phone UI overlay
 
-The prebuilt [phone-ui.dex](../app/WP81/phone-ui.dex) loads before the pinned framework. Use the same exported `ECJ`, `R8` and `ANDROID_JAR` variables as the EGL overlay. Rebuild after editing [ui/build.py](../app/WP81/ui/build.py), [gl_touch.smali](../app/WP81/ui/gl_touch.smali), [message.smali](../app/WP81/ui/message.smali) or [PhoneLayout.java](../app/WP81/ui/PhoneLayout.java).
+The prebuilt [phone-ui.dex](../app/WP81/phone-ui.dex) loads before the pinned framework. Use the same exported `ECJ`, `R8` and `ANDROID_JAR` variables as the EGL overlay. Rebuild after changing the [UI overlay](../app/WP81/ui). The compiler uses [stubs](../app/WP81/ui/stubs) for missing SDK signatures. Only the renderer methods and phone fields are merged into the two pinned renderer classes.
 
 ```bash
 python app/WP81/ui/build.py build/wp81/Megler_0.1.0.957_ARM.appx '/path/to/smali-jars/*'
 sha256sum app/WP81/phone-ui.dex
 ```
 
-Update the UI digest in `verify.py` and repackage. To exercise text drawing and measurement with an offline ARM test runner, extract the package's `android` folder and `hello.apk` and run the probe. The runner must load the WP8.1 overlays.
+Update the UI digest in `verify.py` and repackage. To test redraws, text, touch, surface posts and RGBA and YUV images with an offline ARM runner, extract the package's `android` folder and `hello.apk` and run the probe. The runner must load the WP8.1 overlays.
 
 ```bash
 python app/WP81/ui/test_ui.py /path/to/runner /path/to/android /path/to/hello.apk

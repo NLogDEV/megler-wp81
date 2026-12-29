@@ -1,5 +1,6 @@
 """Build the WP8.1 UI overlay from the same two checked DEX files as package.py."""
 import os
+import re
 import sys
 from hashlib import sha256
 from pathlib import Path
@@ -110,7 +111,115 @@ def gl_surface(src):
     return src + '\n' + (HERE / 'gl_touch.smali').read_text()
 
 
+def decor(src):
+    # Record just the normal screen path. A RecordingCanvas re-enters draw
+    # here, as do screenshots and software canvases, and must draw directly.
+    src = change(src, 'public draw(Landroid/graphics/Canvas;)V', lambda s: once(s,
+        '    :cond_16', '''    :cond_16
+    instance-of v0, p1, Lmegler/ViewRoot$ScreenCanvas;
+    if-eqz v0, :direct
+    invoke-virtual {p1}, Landroid/graphics/Canvas;->isHardwareAccelerated()Z
+    move-result v0
+    if-eqz v0, :direct
+    invoke-virtual {p0, p1}, Landroid/view/View;->phoneDrawWindow(Landroid/graphics/Canvas;)Z
+    move-result v0
+    if-eqz v0, :direct
+    return-void
+    :direct'''))
+    # Avoid collecting a stack trace from the layout loop.
+    return replace_body(src, 'public invalidate()V', '''    .locals 0
+    invoke-super {p0}, Landroid/widget/FrameLayout;->invalidate()V
+    return-void''')
+
+
+def damage(body):
+    # Only lend the main thread its scratch box. Restore it at every exit
+    # after checkout. A nested or background invalidation gets its own box.
+    start = body.index('    new-instance p5, Landroid/graphics/RectF;')
+    end = body.index('    move-object p1, p0', start)
+    return body[:start] + '''    invoke-static {p1, p2, p3, p4}, Lmegler/PhoneLayout;->damageBox(FFFF)Landroid/graphics/RectF;
+    move-result-object p5
+    :box_start
+''' + body[end:].replace('    return-void', '    goto :release_box') + '''
+    :box_end
+    .catchall {:box_start .. :box_end} :box_error
+    :release_box
+    invoke-static {p5}, Lmegler/PhoneLayout;->releaseBox(Landroid/graphics/RectF;)V
+    return-void
+    :box_error
+    move-exception v0
+    invoke-static {p5}, Lmegler/PhoneLayout;->releaseBox(Landroid/graphics/RectF;)V
+    throw v0
+'''
+
+
+def draw_children(body):
+    # Keep a snapshot across callbacks that add or remove children. A single
+    # child lives in v6. Ordinary flat groups need no order array or sort.
+    start = body.index('    invoke-virtual {v2}, [Landroid/view/View;->clone()')
+    end = body.index('    new-array v4, v1, [I', start)
+    body = body[:start] + '''    const/4 v5, 0x0
+    if-eqz v1, :cond_ac
+    iget-boolean v3, p0, Landroid/view/ViewGroup;->mChildrenDrawingOrder:Z
+    if-nez v3, :snapshot
+    const/4 v6, 0x1
+    if-ne v1, v6, :snapshot
+    invoke-static {}, Lmegler/PhoneSettings;->debugLayout()Z
+    move-result v6
+    if-nez v6, :snapshot
+    const/4 v4, 0x0
+    goto :cond_8c
+
+    :snapshot
+    new-array v6, v1, [Landroid/view/View;
+    invoke-static {v2, v5, v6, v5, v1}, Ljava/lang/System;->arraycopy(Ljava/lang/Object;ILjava/lang/Object;II)V
+    move-object v2, v6
+    if-nez v3, :ordered
+    invoke-static {v2}, Lmegler/PhoneLayout;->flat([Landroid/view/View;)Z
+    move-result v6
+    if-eqz v6, :ordered
+    const/4 v4, 0x0
+    goto :cond_8c
+
+    :ordered
+''' + body[end:]
+    return once(body, '    .line 594\n    aget v6, v4, v3', '''    move v6, v3
+    if-eqz v4, :child
+    aget v6, v4, v3
+    :child''')
+
+
 def view(src):
+    src = change(src, 'final meglerDamage(FFFFZ)V', damage)
+    # Clean, identical measure requests have no work. Keep every forced
+    # measure, including unchanged specs on a rebound chat row.
+    src = change(src, 'public final measure(II)V', lambda s: once(s,
+        '    :cond_13\n    move v1, v2', '''    :cond_13
+    if-nez v0, :cond_18
+    return-void'''))
+    # The root normally bypasses drawFromParent. Give it the same node
+    # comparison as its children so a repeated window invalidate can be
+    # resolved by the frame walk, without dropping changed child lists.
+    src += '''
+.method public final phoneDrawWindow(Landroid/graphics/Canvas;)Z
+    .locals 2
+    invoke-static {}, Lmegler/ViewRoot;->meglerNodeDamage()Z
+    move-result v0
+    if-eqz v0, :fallback
+    invoke-virtual {p0}, Landroid/view/View;->getWidth()I
+    move-result v0
+    if-lez v0, :fallback
+    invoke-virtual {p0}, Landroid/view/View;->getHeight()I
+    move-result v1
+    if-lez v1, :fallback
+    invoke-direct {p0, p1, v0, v1}, Landroid/view/View;->meglerDrawList(Landroid/graphics/Canvas;II)V
+    const/4 v0, 0x1
+    return v0
+    :fallback
+    const/4 v0, 0x0
+    return v0
+.end method
+'''
     # Mark the recorded commands AND the pixels they cover. Re-recording
     # alone leaves the frame walk unaware of a change inside a stationary
     # view. Let the walk compare old and new content without requesting a
@@ -177,6 +286,7 @@ def view(src):
 
 
 def view_group(src):
+    src = change(src, 'protected dispatchDraw(Landroid/graphics/Canvas;)V', draw_children)
     # After interception, a MOVE with just pointer zero and one untransformed
     # target needs neither a target list nor a split copy at each ancestor.
     # Here v0/v1 are group/event, v2 is the action, v3 and v6 are zero and one.
@@ -218,6 +328,37 @@ def keyboard(src):
 
 
 def layout(src):
+    # Only centered and trailing alignments consume the measured width.
+    # Check the effective paragraph alignment so spans still take priority.
+    def position(body):
+        start = body.index('    .line 181')
+        end = body.index('    .line 183', start)
+        return body[:start] + '''    :goto_70
+    invoke-virtual {v13, v11}, Landroid/text/Layout;->getParagraphAlignment(I)Landroid/text/Layout$Alignment;
+    move-result-object v1
+    sget-object v0, Landroid/text/Layout$Alignment;->ALIGN_CENTER:Landroid/text/Layout$Alignment;
+    if-eq v1, v0, :width
+    sget-object v0, Landroid/text/Layout$Alignment;->ALIGN_OPPOSITE:Landroid/text/Layout$Alignment;
+    if-eq v1, v0, :width
+    sget-object v0, Landroid/text/Layout$Alignment;->ALIGN_RIGHT:Landroid/text/Layout$Alignment;
+    if-eq v1, v0, :width
+    const/4 v0, 0x0
+    goto :positioned
+    :width
+    iget-object v0, v13, Landroid/text/Layout;->mPaint:Landroid/text/TextPaint;
+    invoke-static {v7, v6, v5, v0}, Lmegler/TextRuns;->measure(Ljava/lang/CharSequence;IILandroid/text/TextPaint;)F
+    move-result v0
+    invoke-virtual {v13}, Landroid/text/Layout;->getEllipsizedWidth()I
+    move-result v2
+    int-to-float v2, v2
+    sub-float v0, v2, v0
+    sget-object v2, Landroid/text/Layout$Alignment;->ALIGN_CENTER:Landroid/text/Layout$Alignment;
+    if-ne v1, v2, :positioned
+    const/high16 v2, 0x40000000
+    div-float/2addr v0, v2
+    :positioned
+''' + body[end:]
+    src = change(src, 'public drawText(Landroid/graphics/Canvas;II)V', position)
     src = replace_body(src, 'public getLineRangeForDraw(Landroid/graphics/Canvas;)J', """    .locals 2
     invoke-static {p0, p1}, Lmegler/PhoneLayout;->visibleLines(Landroid/text/Layout;Landroid/graphics/Canvas;)J
     move-result-wide v0
@@ -358,34 +499,117 @@ def text_runs(src):
     return change(src, 'public static draw(Landroid/graphics/Canvas;Ljava/lang/CharSequence;IIFFIILandroid/text/TextPaint;)V', draw)
 
 
+def reader(src):
+    # Reuse the pinned queue's lock, capacity and free list. Leave the camera
+    # entry point restricted to NV21/YUV. Dimensions are final on this reader.
+    signature = 'public meglerDequeue()Ljava/nio/ByteBuffer;'
+    def dequeue(body):
+        checked = body.index('    iget v1, p0, Landroid/media/ImageReader;->mFormat:I')
+        queue = body.index('    .line 146')
+        body = body[:checked] + body[queue:]
+        # Charge the slot only after a successful allocation. The reader
+        # lock is held throughout, so an allocation failure leaks no slot.
+        charge = body.index('    iget v1, p0, Landroid/media/ImageReader;->mDequeued:I', body.index('    :cond_3f'))
+        free = body.index('    .line 154')
+        body = body[:charge] + '''    move v1, p1
+''' + body[free:]
+        fresh = body.index('    :cond_3f')
+        acquire = body[fresh:]
+        for register in ('v1', 'v3'):
+            ret = '    monitor-exit v0\n\n    return-object ' + register
+            acquire = once(acquire, ret, '''    iget v2, p0, Landroid/media/ImageReader;->mDequeued:I
+    add-int/lit8 v2, v2, 0x1
+    iput v2, p0, Landroid/media/ImageReader;->mDequeued:I
+''' + ret)
+        body = body[:fresh] + acquire
+        return body.replace('public meglerDequeue()', 'private phoneDequeue(I)').replace(
+            '.registers 6', '.locals 5')
+    src = change(src, signature, dequeue)
+    return src + '\n' + (HERE / 'reader.smali').read_text()
+
+
+def image(src):
+    src = replace_body(src, 'public getPlaneCount()I', '''    .locals 2
+    invoke-virtual {p0}, Landroid/media/ImageReader$MeglerImage;->getFormat()I
+    move-result v0
+    const/4 v1, 0x1
+    if-eq v0, v1, :done
+    const/4 v1, 0x3
+    :done
+    return v1''')
+    return change(src, 'public getPlanes()[Landroid/media/Image$Plane;', lambda s: once(s,
+        '    div-int/lit8 v2, v1, 0x2', '''    invoke-virtual {p0}, Landroid/media/ImageReader$MeglerImage;->getPlaneCount()I
+    move-result v2
+    const/4 v3, 0x1
+    if-ne v2, v3, :yuv
+    new-array v3, v3, [Landroid/media/Image$Plane;
+    mul-int/lit8 v1, v1, 0x4
+    mul-int/lit8 v0, v0, 0x4
+    const/4 v5, 0x0
+    invoke-direct {p0, v5, v1}, Landroid/media/ImageReader$MeglerImage;->part(II)Ljava/nio/ByteBuffer;
+    move-result-object v6
+    new-instance v4, Landroid/media/ImageReader$MeglerPlane;
+    const/4 v7, 0x4
+    invoke-direct {v4, v6, v0, v7}, Landroid/media/ImageReader$MeglerPlane;-><init>(Ljava/nio/ByteBuffer;II)V
+    aput-object v4, v3, v5
+    iput-object v3, p0, Landroid/media/ImageReader$MeglerImage;->mPlanes:[Landroid/media/Image$Plane;
+    goto :cond_42
+    :yuv
+    div-int/lit8 v2, v1, 0x2'''))
+
+
+def renderer(pinned, compiled):
+    """Leave unmodified signatures, constructors and their property maps intact."""
+    fields = re.findall(r'^\.field (?:.*? )?phone\w+:.*$', compiled, re.M)
+    pinned = once(pinned, '# instance fields', '# instance fields\n' + '\n'.join(fields))
+    for method in re.findall(r'^\.method .*?^\.end method', compiled, re.M | re.S):
+        signature = method.split('\n', 1)[0][len('.method '):]
+        if 'constructor ' in signature:
+            continue
+        if signature.startswith('phone') or signature.startswith('private phone'):
+            pinned += '\n' + method + '\n'
+        else:
+            pinned = change(pinned, signature, lambda _: method[:-len('.end method')])
+    return pinned
+
+
 def build(apk, cp, tmp):
     src = tmp / 'smali'
+    renderers = ['android/graphics/HardwareRenderer', 'android/graphics/HardwareRenderer$FrameRenderRequest']
     def unpack(dex, *args):
         run(['java', '-cp', cp, 'org.jf.baksmali.Main', 'd', dex, '-o', src, *args], check=True)
     for suffix, digest, edits in [
         ('', '3b797e8ea76e19330a4224f0b51068e4e5aa5dfb18e15c1272033e50452f1b6b',
-         {'android/os/Message': message, 'android/os/MessageQueue': message_queue,
+         {'android/media/ImageReader': reader, 'android/media/ImageReader$MeglerImage': image,
+          'android/os/Message': message, 'android/os/MessageQueue': message_queue,
           'android/opengl/GLSurfaceView': gl_surface, 'android/view/View': view, 'android/view/ViewGroup': view_group,
           'android/text/Layout': layout, 'android/text/BoringLayout': boring,
           'android/text/SpannableStringInternal': spans, 'android/content/res/Resources$Theme': theme,
           'android/graphics/Canvas': border, 'android/graphics/BaseRecordingCanvas': border}),
         ('-classes2', '8741b3233b23b9e26d888bc623dbc4d71b8255ac73eed1dbb53951653d3482e5',
-         {'megler/TextRuns': text_runs, 'megler/ViewRoot$ImeAnimation': keyboard})
+         {'megler/DecorView': decor, 'megler/TextRuns': text_runs, 'megler/ViewRoot$ImeAnimation': keyboard})
     ]:
         data = apk.read('android/framework/megler-framework' + suffix + '.dex')
         if sha256(data).hexdigest() != digest:
             raise ValueError('Review the pinned framework')
         dex = tmp / 'framework.dex'
         dex.write_bytes(data)
+        if not suffix:
+            edits.update({key: lambda s: s for key in renderers})
         unpack(dex, '--classes', ','.join(f'L{x};' for x in edits))
         for name, edit in edits.items():
             path = src / (name + '.smali')
             path.write_text(edit(path.read_text(encoding='utf8')), encoding='utf8')
     run(['java', '-jar', os.environ['ECJ'], '-8', '-g:none', '-proc:none', '-cp',
-         os.environ['ANDROID_JAR'], '-d', tmp, HERE / 'PhoneLayout.java'], check=True)
+         os.environ['ANDROID_JAR'], '-d', tmp, *sorted(HERE.glob('*.java')), *sorted((HERE / 'stubs').glob('*.java'))], check=True)
     run(['java', '-cp', os.environ['R8'], 'com.android.tools.r8.D8', '--min-api', '21',
-         '--output', tmp, tmp / 'megler/PhoneLayout.class'], check=True)
+         '--output', tmp, tmp / 'megler/PhoneLayout.class',
+         *sorted((tmp / 'android/graphics').glob('HardwareRenderer*.class'))], check=True)
+    pinned = {key: (src / (key + '.smali')).read_text() for key in renderers}
     unpack(tmp / 'classes.dex')
+    for key, original in pinned.items():
+        path = src / (key + '.smali')
+        path.write_text(renderer(original, path.read_text()))
     out = tmp / 'ui.dex'
     run(['java', '-cp', cp, 'org.jf.smali.Main', 'a', src, '-o', out], check=True)
     (HERE.parent / 'phone-ui.dex').write_bytes(out.read_bytes())

@@ -4,6 +4,11 @@
 def remaining_stubs(data):
     def implemented(line):
         owner, name, desc = line.split()
+        if owner == b'android/graphics/HardwareRenderer':
+            return name in (b'setLightSourceGeometry', b'setLightSourceAlpha', b'createRenderRequest',
+                            b'destroy', b'setSurface', b'start', b'stop', b'isDrawingEnabled', b'setDrawingEnabled')
+        if owner == b'android/graphics/HardwareRenderer$FrameRenderRequest':
+            return name in (b'setFrameCommitCallback', b'syncAndDraw')
         if owner == b'android/os/Message':
             return name in (b'isAsynchronous', b'setAsynchronous')
         if owner == b'android/os/MessageQueue':
@@ -19,6 +24,6 @@ def remaining_stubs(data):
 
     lines = data.splitlines(keepends=True)
     kept = [line for line in lines if not implemented(line)]
-    if len(lines) - len(kept) != 13:
+    if len(lines) - len(kept) != 24:
         raise ValueError('Review phone UI stubs')
     return b''.join(kept)

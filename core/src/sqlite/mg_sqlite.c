@@ -486,6 +486,10 @@ static int vfs_open(sqlite3_vfs *vfs, const char *name, sqlite3_file *file, int 
     sq_file *s = (sq_file *)file;
     char temp[700];
     int how = MG_O_READ, err = 0, first = 0, tries = 0;
+#ifdef MG_WP81
+    /* xRead and xWrite always supply offsets, including journal I/O. */
+    how |= MG_O_POSITIONED;
+#endif
     (void)vfs;
     memset(s, 0, sizeof(*s));
     if (!name) {
@@ -505,7 +509,7 @@ static int vfs_open(sqlite3_vfs *vfs, const char *name, sqlite3_file *file, int 
         if (!s->f && (flags & SQLITE_OPEN_READWRITE) && !(flags & SQLITE_OPEN_CREATE) && err == MG_E_ACCESS) {
             /* It is there and may only be read: SQLite is given it so, and told. (Refused that too, it is asked for again
                below as it was: to read and write.) */
-            s->f = mg_file_open(name, MG_O_READ, &err);
+            s->f = mg_file_open(name, how & (MG_O_READ | MG_O_POSITIONED), &err);
             if (s->f) flags = (flags & ~SQLITE_OPEN_READWRITE) | SQLITE_OPEN_READONLY;
         }
         if (s->f || (err != MG_E_ACCESS && err != MG_E_BUSY) || tries == SQ_OPEN_TRIES_MORE) break;

@@ -31,6 +31,9 @@
 #if defined(MG_HAVE_SQLITE) && MG_HAVE_SQLITE
 
 #include "sqlite3.h"
+#ifdef MG_WP81
+#include "mg_wp81_sqlite.h"
+#endif
 
 #define DB ((sqlite3 *)(mg_addr)c->args[0].j)
 #define ST ((sqlite3_stmt *)(mg_addr)c->args[0].j)
@@ -141,10 +144,20 @@ N(Sqlite_open)
     sqlite3_busy_timeout(db, 2500);
     sqlite3_create_collation(db, "LOCALIZED", SQLITE_UTF8, NULL, collate_nocase);
     sqlite3_create_collation(db, "UNICODE", SQLITE_UTF8, NULL, collate_binary);
+#ifdef MG_WP81
+    phone_sql_open(db);
+#endif
     c->ret.j = (i64)(mg_addr)db;
 }
 
-N(Sqlite_close) { if (DB) sqlite3_close_v2(DB); }
+N(Sqlite_close)
+{
+#ifdef MG_WP81
+    if (DB) phone_sql_close(DB);
+#else
+    if (DB) sqlite3_close_v2(DB);
+#endif
+}
 
 N(Sqlite_errmsg)
 {
@@ -174,11 +187,22 @@ N(Sqlite_prepare)
 {
     const char *sql = mg_dvm_string_utf8(c->args[1].l);
     sqlite3_stmt *st = NULL;
+#ifdef MG_WP81
+    if (sql && DB) st = phone_sql_prepare(DB, sql);
+#else
     if (!sql || !DB || sqlite3_prepare_v2(DB, sql, -1, &st, NULL) != SQLITE_OK) st = NULL;
+#endif
     c->ret.j = (i64)(mg_addr)st;
 }
 
-N(Sqlite_finalize) { if (ST) sqlite3_finalize(ST); }
+N(Sqlite_finalize)
+{
+#ifdef MG_WP81
+    if (ST) phone_sql_finish(ST);
+#else
+    if (ST) sqlite3_finalize(ST);
+#endif
+}
 N(Sqlite_reset) { c->ret.i = ST ? sqlite3_reset(ST) : SQLITE_MISUSE; }
 N(Sqlite_clearBindings) { if (ST) sqlite3_clear_bindings(ST); }
 N(Sqlite_paramCount) { c->ret.i = ST ? sqlite3_bind_parameter_count(ST) : 0; }

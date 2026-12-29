@@ -849,6 +849,7 @@ typedef struct mg_file mg_file;
 
 enum {
     MG_O_READ = 1, MG_O_WRITE = 2, MG_O_CREATE = 4, MG_O_TRUNC = 8, MG_O_APPEND = 16, MG_O_EXCL = 32,
+    MG_O_POSITIONED = 64, /* exclusively offset-based I/O, no shared cursor to preserve */
 };
 enum { MG_E_OK = 0, MG_E_NOENT, MG_E_ACCESS, MG_E_EXIST, MG_E_NOTDIR, MG_E_ISDIR, MG_E_NOSPC, MG_E_IO, MG_E_INVAL, MG_E_NOTEMPTY, MG_E_BUSY,
        MG_E_XDEV };                        /* a rename from one file system to another */

@@ -4536,6 +4536,7 @@ i32 mg_time_utc_offset(i64 unix_seconds, bool *dst)
 struct mg_file {
     HANDLE h;
     bool append;
+    bool positioned;
 };
 
 void *mg_file_map(mg_file *f, u64 offset, size_t size, void **base, size_t *mapped)
@@ -4992,6 +4993,7 @@ mg_file *mg_file_open(const char *path, int flags, int *err)
         f = (mg_file *)mg_alloc(sizeof(*f));
         f->h = h;
         f->append = false;
+        f->positioned = (flags & MG_O_POSITIONED) != 0;
         if (err) *err = MG_E_OK;
         return f;
     }
@@ -5001,6 +5003,7 @@ mg_file *mg_file_open(const char *path, int flags, int *err)
         f = (mg_file *)mg_alloc(sizeof(*f));
         f->h = h;
         f->append = (flags & MG_O_APPEND) != 0;
+        f->positioned = (flags & MG_O_POSITIONED) != 0;
         return f;
     }
     w = wide_path(path);
@@ -5031,6 +5034,7 @@ mg_file *mg_file_open(const char *path, int flags, int *err)
     f = (mg_file *)mg_alloc(sizeof(*f));
     f->h = h;
     f->append = (flags & MG_O_APPEND) != 0;
+    f->positioned = (flags & MG_O_POSITIONED) != 0;
     if (err) *err = MG_E_OK;
     return f;
 }
@@ -5096,11 +5100,11 @@ i64 mg_file_pread(mg_file *f, void *buf, size_t n, u64 offset, int *err)
     DWORD got = 0;
     BOOL ok;
     DWORD e;
-    if (!tell(f, &saved)) { SET_ERR(); return -1; }
+    if (!f->positioned && !tell(f, &saved)) { SET_ERR(); return -1; }
     BEFORE_SYSTEM_WRITE(buf, n);
     ok = ReadFile(f->h, buf, (DWORD)n, &got, &ov);
     e = GetLastError();
-    SetFilePointerEx(f->h, saved, NULL, FILE_BEGIN);
+    if (!f->positioned) SetFilePointerEx(f->h, saved, NULL, FILE_BEGIN);
     if (!ok) {
         if (e == ERROR_HANDLE_EOF) return 0;
         if (err) *err = err_of(e);
@@ -5117,10 +5121,10 @@ i64 mg_file_pwrite(mg_file *f, const void *buf, size_t n, u64 offset, int *err)
     BOOL ok;
     DWORD e;
     BEFORE_SYSTEM_READ(buf, n);
-    if (!tell(f, &saved)) { SET_ERR(); return -1; }
+    if (!f->positioned && !tell(f, &saved)) { SET_ERR(); return -1; }
     ok = WriteFile(f->h, buf, (DWORD)n, &put, &ov);
     e = GetLastError();
-    SetFilePointerEx(f->h, saved, NULL, FILE_BEGIN);
+    if (!f->positioned) SetFilePointerEx(f->h, saved, NULL, FILE_BEGIN);
     if (!ok) {
         if (err) *err = err_of(e);
         return -1;
