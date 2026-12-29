@@ -18,6 +18,13 @@ if (android / 'framework/phone-ui.dex').read_bytes() != (here.parent / 'phone-ui
 with TemporaryDirectory() as folder:
     tmp = Path(folder)
     # Compile-only signatures for APIs missing from older SDK jars.
+    (tmp / 'GLSurfaceView.java').write_text("""package android.opengl;
+public class GLSurfaceView extends android.view.SurfaceView {
+    public GLSurfaceView(android.content.Context c) { super(c); }
+    public native void surfaceChanged(android.view.SurfaceHolder holder, int format, int w, int h);
+    public native void meglerRenderSize(int width, int height, int renderWidth, int renderHeight);
+    public native long meglerFrame();
+}""")
     (tmp / 'Layout.java').write_text("""package android.text;
 public abstract class Layout {
     public enum Alignment { ALIGN_NORMAL }
@@ -50,4 +57,4 @@ public abstract class BoringLayout extends Layout {
                  errors='replace', timeout=100)
     if result.returncode or 'PhoneUIProbe: PASS' not in result.stdout:
         raise SystemExit(result.stdout + '\nUI probe failed')
-    print('ARM span priority, inline icon advance, theme lookup, worker burst, measure reuse, invalidation, listener mutation, character bounds and text drawing passed')
+    print('ARM scaled touch, nested scrolling, span priority, inline icon advance, theme lookup, worker burst, forced measurement, invalidation, listener mutation, character bounds and text drawing passed')

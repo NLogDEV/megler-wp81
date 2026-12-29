@@ -3238,7 +3238,7 @@ void mg_java_gl_window_destroy(void *surface)
  * overlay's): docs/ARCHITECTURE.md, "OpenGL ES from an app's Java".
  */
 #define MAX_GL_THREADS 8
-enum { FRAME_DRAW = 1, FRAME_EXIT = 2, FRAME_NO_SURFACE = 4, FRAME_PAUSED = 8, FRAME_PRESERVE = 16 };
+enum { FRAME_DRAW = 1, FRAME_EXIT = 2, FRAME_NO_SURFACE = 4, FRAME_PAUSED = 8, FRAME_PRESERVE = 16, FRAME_TOUCH = 32 };
 
 typedef struct gl_view {
     mg_jobj *view, *renderer, *gl10, *config;      /* roots of the collector's while the thread runs */
@@ -3313,6 +3313,7 @@ static MG_HOSTCB void gl_main(void *arg)
     u64 bad_until = 0;
 #ifdef MG_WP81
     phone_scale scale = {0};
+    i32 input_w = 0, input_h = 0;
 #endif
     /* The context was let go of for a surface that could not be made beside it: the one made next flushes what it held away. */
     bool lost = false;
@@ -3375,7 +3376,8 @@ static MG_HOSTCB void gl_main(void *arg)
         sw = (i32)((state >> 32) & 0xFFFF);
         sh = (i32)((state >> 16) & 0xFFFF);
 #ifdef MG_WP81
-        if (s && (state & FRAME_DRAW)) {
+        const i32 source_w = sw, source_h = sh;
+        if (s && (state & FRAME_DRAW) && !(state & FRAME_TOUCH)) {
             i32 before = scale.step;
             phone_scale_sample(&scale, s->work_ns, sw < sh ? sw : sh);
             s->work_ns = 0;
@@ -3494,6 +3496,22 @@ static MG_HOSTCB void gl_main(void *arg)
 #endif
             created = true;
         }
+#ifdef MG_WP81
+        /* The GL callback uses buffer pixels. Android still dispatches
+           touch in view coordinates, even if a fixed cap makes two
+           successive layouts produce the very same buffer size. */
+        if ((phone_limit_gl || phone_adaptive_gl) &&
+            (changed || source_w != input_w || source_h != input_h)) {
+            mg_jvalue size[4] = {0};
+            size[0].i = source_w;
+            size[1].i = source_h;
+            size[2].i = w;
+            size[3].i = h;
+            if (!mg_dvm_call_virtual(g->view, "meglerRenderSize", "(IIII)V", size, NULL)) break;
+            input_w = source_w;
+            input_h = source_h;
+        }
+#endif
         if (changed) {
             args[0].l = g->gl10;
             args[1].j = 0;

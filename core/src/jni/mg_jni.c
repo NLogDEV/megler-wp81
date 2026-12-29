@@ -8,9 +8,6 @@
 #include "../dvm/mg_dvm_internal.h"
 #include "../ld/mg_ld.h"
 #include "../mg_core.h"
-#ifdef MG_WP81
-#include "../run/mg_run.h"
-#endif
 
 /*
  * Two Java worlds meet in this file. One is the layer's own: classes that
@@ -610,23 +607,6 @@ static mg_jvalue invoke_as(mg_jobj *self, jmeth *m, const mg_jvalue *args, bool 
                 if (m->argk[i] == 'L' && clean[i].l && !clean[i].l->dvm) clean[i].l = NULL;
             args = clean;
         }
-#ifdef MG_WP81
-        /* Bound diagnostics to the first post-frame bridge callbacks.
-           Never log arguments, user content or the return value. */
-        static volatile i32 bridge_calls;
-        if (bridge_calls < 12 && !strcmp(m->name, "invoke") &&
-            !strcmp(target->cls->name, "com/discord/nativeapp/leyline/bridge/GuestHost") && mg_run_frames()) {
-            int number = mg_atomic_add(&bridge_calls, 1);
-            mg_dvm_thread *thread = mg_dvm_self();
-            mg_addr sp = (mg_addr)&c;
-            mg_info("jni: GuestHost callback %d on thread %u, %u KB remaining, %u frames",
-                    number, (unsigned)thread->id, (unsigned)(sp > thread->stack_lo ? (sp - thread->stack_lo) >> 10 : 0),
-                    (unsigned)mg_run_frames());
-            bool ok = mg_dvm_invoke(target, m->is_static ? NULL : self, args, &c.ret);
-            mg_info("jni: GuestHost callback %d returned, success %d", number, ok);
-            return c.ret;
-        }
-#endif
         mg_dvm_invoke(target, m->is_static ? NULL : self, args, &c.ret);
         return c.ret;
     }

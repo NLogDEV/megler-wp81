@@ -2,7 +2,7 @@
 <Package xmlns="http://schemas.microsoft.com/appx/2010/manifest"
          xmlns:m3="http://schemas.microsoft.com/appx/2014/manifest"
          xmlns:mp="http://schemas.microsoft.com/appx/2014/phone/manifest">
-  <Identity Name="Megler.Phone81" Version="0.2.0.12" ProcessorArchitecture="arm" Publisher="CN=Megler Phone 81 Development" />
+  <Identity Name="Megler.Phone81" Version="0.2.0.13" ProcessorArchitecture="arm" Publisher="CN=Megler Phone 81 Development" />
   <mp:PhoneIdentity PhoneProductId="6af6143d-383c-4cdb-a34b-9a506943d30e" PhonePublisherId="00000000-0000-0000-0000-000000000000" />
   <Properties>
     <DisplayName>Megler</DisplayName>

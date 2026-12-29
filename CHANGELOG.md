@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Test build 0.2.0.13
+
+- Correct touch positions in GLSurfaceView games with native Android resolution and fixed or adaptive OpenGL scaling. Pause adaptive changes during gestures.
+- Reduce touch-event copies when scrolling through nested views. Notify parent layers when cached children change.
+- Remove forced measurement reuse, redraw suppression during layout, the rectangle pool and temporary Discord callback logging.
+
 ### Test build 0.2.0.12
 
 - Use Windows Phone system fonts for Android families. Removed the font picker and kept app-supplied icon fonts.

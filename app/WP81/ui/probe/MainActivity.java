@@ -11,6 +11,7 @@ import android.text.TextDirectionHeuristics;
 import android.text.TextPaint;
 import android.util.Log;
 import android.view.View;
+import android.view.MotionEvent;
 
 public final class MainActivity extends Activity {
     private static final class Row extends View {
@@ -67,6 +68,97 @@ public final class MainActivity extends Activity {
         check(finished.get() == group.length, "worker launch or allocation failed");
     }
 
+    private void gameTouch() {
+        final android.opengl.GLSurfaceView view = new android.opengl.GLSurfaceView(this);
+        final MotionEvent[] seen = {null};
+        view.setOnTouchListener(new View.OnTouchListener() {
+            public boolean onTouch(View v, MotionEvent event) {
+                seen[0] = MotionEvent.obtain(event);
+                return true;
+            }
+        });
+        // Flappy Bird places the view 42 pixels above the screen. Android
+        // offsets the event into the child before dispatch.
+        android.widget.FrameLayout screen = new android.widget.FrameLayout(this);
+        screen.addView(view);
+        screen.layout(0, 0, 768, 1280);
+        view.layout(0, -42, 768, 1323);
+        view.surfaceChanged(null, 0, 768, 1365);
+        view.meglerRenderSize(768, 1365, 480, 853);
+        MotionEvent tap = MotionEvent.obtain(1, 1, MotionEvent.ACTION_DOWN, 384, 640.5f, 0);
+        check(screen.dispatchTouchEvent(tap) && (view.meglerFrame() & 32) != 0, "scaled down");
+        check(seen[0].getX() == 240 && Math.abs(seen[0].getY() - 426.5f) < .01f, "fixed cap");
+        check(tap.getX() == 384 && tap.getY() == 640.5f && seen[0].getRawY() == 640.5f, "raw position");
+        tap.setAction(MotionEvent.ACTION_MOVE);
+        check(screen.dispatchTouchEvent(tap) && tap.getY() == 640.5f &&
+              Math.abs(seen[0].getY() - 426.5f) < .01f, "scaled move through parent");
+        tap.setAction(MotionEvent.ACTION_UP);
+        check(screen.dispatchTouchEvent(tap) && (view.meglerFrame() & 32) == 0, "gesture ended");
+
+        view.meglerRenderSize(768, 1365, 672, 1194);
+        MotionEvent.PointerCoords a = new MotionEvent.PointerCoords(), b = new MotionEvent.PointerCoords();
+        a.x = 384; a.y = 682.5f; b.x = 192; b.y = 341.25f;
+        MotionEvent.PointerCoords[] coords = {a, b};
+        MotionEvent move = MotionEvent.obtain(2, 2, MotionEvent.ACTION_MOVE, 2,
+                new int[] {1, 4}, coords, 0, 1, 1, 0, 0, 0, 0);
+        b.x = 576;
+        move.addBatch(3, coords, 0);
+        view.dispatchTouchEvent(move);
+        check(seen[0].getPointerId(1) == 4 && seen[0].getX(1) == 504 &&
+              Math.abs(seen[0].getY(0) - 597) < .01f && seen[0].getHistoricalX(1, 0) == 168,
+              "adaptive pointers and history");
+        view.meglerRenderSize(768, 1365, 576, 1024);
+        tap.setAction(MotionEvent.ACTION_DOWN);
+        check(screen.dispatchTouchEvent(tap) && seen[0].getX() == 288 &&
+              Math.abs(seen[0].getY() - 512) < .01f, "second adaptive step");
+        tap.setAction(MotionEvent.ACTION_CANCEL);
+        screen.dispatchTouchEvent(tap);
+        check((view.meglerFrame() & 32) == 0, "cancel releases scaling");
+        view.meglerRenderSize(768, 1365, 768, 1365);
+        view.dispatchTouchEvent(move);
+        check(seen[0].getX(1) == 576, "native scale restored");
+    }
+
+    private void scrollingTouch() {
+        android.widget.FrameLayout screen = new android.widget.FrameLayout(this);
+        android.widget.FrameLayout inner = new android.widget.FrameLayout(this);
+        View row = new View(this);
+        screen.addView(inner);
+        inner.addView(row);
+        screen.layout(0, 0, 768, 1280);
+        inner.layout(5, 10, 765, 1200);
+        inner.scrollTo(0, 7);
+        row.layout(10, 20, 600, 360);
+        final MotionEvent event = MotionEvent.obtain(1, 1, MotionEvent.ACTION_DOWN, 100, 200, 0);
+        final int[] moves = {0};
+        row.setOnTouchListener(new View.OnTouchListener() {
+            public boolean onTouch(View v, MotionEvent e) {
+                if (e.getAction() == MotionEvent.ACTION_MOVE) {
+                    if (++moves[0] == 2) {
+                        check(e != event && e.getX() == 80 && e.getY() == 182, "translated child");
+                        return true;
+                    }
+                    check(e == event, "simple move copied");
+                    check(e.getX() == 90 && e.getY() == 182 && e.getRawY() == 205, "nested move");
+                    check(e.getHistoricalY(0) == 177, "local move history");
+                    e.setAction(MotionEvent.ACTION_CANCEL);
+                }
+                return true;
+            }
+        });
+        check(screen.dispatchTouchEvent(event), "scroll target");
+        event.setAction(MotionEvent.ACTION_MOVE);
+        event.addBatch(2, 105, 205, 1, 1, 0);
+        check(screen.dispatchTouchEvent(event), "scroll move");
+        check(event.getAction() == MotionEvent.ACTION_MOVE && event.getX() == 105 &&
+              event.getY() == 205 && event.getHistoricalY(0) == 200, "parent move restored");
+        row.setTranslationX(10);
+        check(screen.dispatchTouchEvent(event) && moves[0] == 2 && event.getX() == 105,
+              "transformed move fallback");
+        event.setAction(MotionEvent.ACTION_CANCEL);
+        screen.dispatchTouchEvent(event);
+    }
+
     private void inlineIcon() {
         android.text.SpannableString text = new android.text.SpannableString("abcX");
         final int[] draws = {0};
@@ -111,19 +203,24 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(android.os.Bundle state) {
         super.onCreate(state);
         workers();
+        gameTouch();
+        scrollingTouch();
         styledRows();
         inlineIcon();
         Row row = new Row(this);
         int spec = View.MeasureSpec.makeMeasureSpec(100, View.MeasureSpec.EXACTLY);
         row.measure(spec, spec);
+        row.layout(0, 0, 100, 100);
         row.measure(spec, spec);
         check(row.calls == 1, "duplicate measure");
         row.requestLayout();
         row.measure(spec, spec);
+        row.measure(spec, spec);
+        check(row.calls == 3, "forced measurement on unchanged specs");
         row.forceLayout();
         row.measure(spec, spec);
         row.measure(spec + 1, spec);
-        check(row.calls == 4, "layout invalidation");
+        check(row.calls == 5, "layout invalidation");
         final int[] listeners = {0};
         row.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
             public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {

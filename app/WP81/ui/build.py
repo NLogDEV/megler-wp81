@@ -28,26 +28,25 @@ def replace_body(src, sig, body):
     return change(src, sig, lambda _: '.method ' + sig + '\n' + body + '\n')
 
 
+def gl_surface(src):
+    src = once(src, '.field private volatile surfaceH:I', '''.field private volatile surfaceH:I
+.field private volatile phoneScale:Landroid/graphics/Matrix;
+.field private volatile phoneTouch:Z''')
+    # Reserve bit 5 of the frame flags while a gesture owns the view.
+    src = change(src, 'public final meglerFrame()J', lambda s: once(s, '    :cond_86', '''    :cond_86
+    iget-boolean v4, p0, Landroid/opengl/GLSurfaceView;->phoneTouch:Z
+    if-eqz v4, :no_touch
+    or-int/lit8 v0, v0, 0x20
+    :no_touch'''))
+    src = change(src, 'public surfaceDestroyed(Landroid/view/SurfaceHolder;)V',
+                 lambda s: once(s, '    const/4 p1, 0x0', '''    const/4 p1, 0x0
+    iput-boolean p1, p0, Landroid/opengl/GLSurfaceView;->phoneTouch:Z'''))
+    return src + '\n' + (HERE / 'gl_touch.smali').read_text()
+
+
 def view(src):
-    # Reuse a leaf's repeated measure before layout. A group may have
-    # a child with a new request that stopped at the already forced parent.
-    # Keep FORCE_LAYOUT for the layout pass. requestLayout and
-    # forceLayout both reset mOldWidthSpec to MIN_VALUE (also a legal spec).
-    src = once(src, '    if-nez v0, :cond_18\n\n    if-eqz v1, :cond_2c', '''
-    if-nez v1, :cond_18
-    if-eqz v0, :cond_2c
-    instance-of v3, p0, Landroid/view/ViewGroup;
-    if-nez v3, :cond_18
-    const/high16 v3, -0x80000000
-    if-ne p1, v3, :cond_2c''')
-    # Remember the spec before the callback, so a new request from inside
-    # onMeasure still invalidates it. Never reuse an old display list for a
-    # rebound row whose contents changed but whose size stayed the same.
-    def measure(body):
-        stores = body[body.index('    iput p1, p0,'):body.index('    return-void')]
-        body = body.replace(stores, '')
-        return once(body, '    :cond_23\n', '    :cond_23\n' + stores)
-    src = change(src, 'public final measure(II)V', measure)
+    # A rebound row needs fresh drawing commands even if it keeps its size.
+    # Keep the framework's measure logic, including forced measurements.
     src = change(src, 'public requestLayout()V', lambda s: once(s, '    :try_start_1e', '''    :try_start_1e
     if-eqz v0, :phone_parent
     iget-boolean v3, p0, Landroid/view/View;->mMeglerListValid:Z
@@ -75,14 +74,43 @@ def view(src):
         return once(body, '    goto :goto_36', '    if-nez v15, :goto_36')
     src = change(src, 'public layout(IIII)V', dispatch)
 
-    def damage(body):
-        start = body.index('    new-instance p5, Landroid/graphics/RectF;')
-        end = body.index('    move-object p1, p0', start)
-        return body[:start] + '''    invoke-static {p1, p2, p3, p4}, Lmegler/PhoneLayout;->take(FFFF)Landroid/graphics/RectF;
-    move-result-object p5
-''' + body[end:].replace('    return-void', '''    invoke-static {p5}, Lmegler/PhoneLayout;->give(Landroid/graphics/RectF;)V
-    return-void''')
-    return change(src, 'final meglerDamage(FFFFZ)V', damage)
+    # A cached child still has to notify parents that record their own
+    # layers. Follow meglerDirty's recursion guard when a parent calls super.
+    return change(src, 'private meglerDefer()Z', lambda s: once(s,
+        '    invoke-static {}, Lmegler/ViewRoot;->scheduleFrame()V', '''    sget-boolean v1, Landroid/view/View;->sQuiet:Z
+    if-nez v1, :schedule
+    invoke-static {p0, p0}, Landroid/view/View;->meglerTellParents(Landroid/view/View;Landroid/view/View;)V
+    :schedule
+    invoke-static {}, Lmegler/ViewRoot;->scheduleFrame()V'''))
+
+
+def view_group(src):
+    # After interception, a MOVE with just pointer zero and one untransformed
+    # target needs neither a target list nor a split copy at each ancestor.
+    # Here v0/v1 are group/event, v2 is the action, v3 and v6 are zero and one.
+    return change(src, 'public dispatchTouchEvent(Landroid/view/MotionEvent;)Z',
+                  lambda s: once(s, '    :cond_54\n    new-instance v9, Ljava/util/ArrayList;', '''    :cond_54
+    const/4 v9, 0x2
+    if-ne v2, v9, :normal
+    iget v9, v0, Landroid/view/ViewGroup;->mTouchTargetBits:I
+    if-ne v9, v6, :normal
+    invoke-virtual {v1}, Landroid/view/MotionEvent;->getPointerCount()I
+    move-result v9
+    if-ne v9, v6, :normal
+    invoke-virtual {v1, v3}, Landroid/view/MotionEvent;->getPointerId(I)I
+    move-result v9
+    if-nez v9, :normal
+    iget-object v9, v0, Landroid/view/ViewGroup;->mTouchTarget:[Landroid/view/View;
+    aget-object v9, v9, v3
+    if-eqz v9, :normal
+    invoke-virtual {v9}, Landroid/view/View;->hasIdentityMatrix()Z
+    move-result v10
+    if-eqz v10, :normal
+    invoke-static {v0, v9, v1}, Lmegler/PhoneLayout;->dispatchMove(Landroid/view/View;Landroid/view/View;Landroid/view/MotionEvent;)Z
+    move-result v9
+    return v9
+    :normal
+    new-instance v9, Ljava/util/ArrayList;'''))
 
 
 def keyboard(src):
@@ -95,41 +123,6 @@ def keyboard(src):
     return src[:start] + """    const/high16 v0, 0x3f800000
     move v1, v0
 """ + src[end:]
-
-
-def decor(src):
-    # Keep the first invalidation per onLayout, including scheduling and
-    # damage tracking. Always reset the latch, also on a throwing child.
-    src = once(src, '.field private static sWholeAsked:I', '''.field private static sWholeAsked:I
-.field private phoneLayoutState:I''')
-    src = replace_body(src, 'public invalidate()V', '''    .locals 2
-    iget v0, p0, Lmegler/DecorView;->phoneLayoutState:I
-    if-eqz v0, :draw
-    const/4 v1, 0x2
-    if-eq v0, v1, :done
-    iput v1, p0, Lmegler/DecorView;->phoneLayoutState:I
-    :draw
-    invoke-super {p0}, Landroid/widget/FrameLayout;->invalidate()V
-    :done
-    return-void''')
-    return src + """
-.method protected onLayout(ZIIII)V
-    .locals 2
-    iget v0, p0, Lmegler/DecorView;->phoneLayoutState:I
-    const/4 v1, 0x1
-    iput v1, p0, Lmegler/DecorView;->phoneLayoutState:I
-    :begin
-    invoke-super/range {p0 .. p5}, Landroid/widget/FrameLayout;->onLayout(ZIIII)V
-    :end
-    .catchall {:begin .. :end} :failed
-    iput v0, p0, Lmegler/DecorView;->phoneLayoutState:I
-    return-void
-    :failed
-    move-exception v1
-    iput v0, p0, Lmegler/DecorView;->phoneLayoutState:I
-    throw v1
-.end method
-"""
 
 
 def layout(src):
@@ -275,11 +268,12 @@ def build(apk, cp, tmp):
         run(['java', '-cp', cp, 'org.jf.baksmali.Main', 'd', dex, '-o', src, *args], check=True)
     for suffix, digest, edits in [
         ('', '3b797e8ea76e19330a4224f0b51068e4e5aa5dfb18e15c1272033e50452f1b6b',
-         {'android/view/View': view, 'android/text/Layout': layout, 'android/text/BoringLayout': boring,
+         {'android/opengl/GLSurfaceView': gl_surface, 'android/view/View': view, 'android/view/ViewGroup': view_group,
+          'android/text/Layout': layout, 'android/text/BoringLayout': boring,
           'android/text/SpannableStringInternal': spans, 'android/content/res/Resources$Theme': theme,
           'android/graphics/Canvas': border, 'android/graphics/BaseRecordingCanvas': border}),
         ('-classes2', '8741b3233b23b9e26d888bc623dbc4d71b8255ac73eed1dbb53951653d3482e5',
-         {'megler/TextRuns': text_runs, 'megler/DecorView': decor, 'megler/ViewRoot$ImeAnimation': keyboard})
+         {'megler/TextRuns': text_runs, 'megler/ViewRoot$ImeAnimation': keyboard})
     ]:
         data = apk.read('android/framework/megler-framework' + suffix + '.dex')
         if sha256(data).hexdigest() != digest:

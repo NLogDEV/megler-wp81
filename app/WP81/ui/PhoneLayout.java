@@ -1,6 +1,8 @@
 package megler;
 
 import android.graphics.RectF;
+import android.view.MotionEvent;
+import android.view.View;
 import android.text.Layout;
 import android.text.Spanned;
 import android.text.TextPaint;
@@ -70,17 +72,20 @@ public final class PhoneLayout {
         canvas.drawPath(path, paint);
     }
 
-    // A damage walk may call back into a view. Lend the rectangle only
-    // until the walk returns, never sharing it with a nested invalidation.
-    private static final ThreadLocal<RectF> spare = new ThreadLocal<>();
-    public static RectF take(float l, float t, float r, float b) {
-        RectF box = spare.get();
-        if (box == null) return new RectF(l, t, r, b);
-        spare.set(null);
-        box.set(l, t, r, b);
-        return box;
+    // The caller has checked the pointer set and child matrix. As in Android,
+    // lend the event to the child in local coordinates, then put it back
+    // even if the listener throws or changes the action.
+    public static boolean dispatchMove(View parent, View child, MotionEvent event) {
+        float x = event.getX(), y = event.getY();
+        int action = event.getAction();
+        event.offsetLocation(parent.getScrollX() - child.getLeft(), parent.getScrollY() - child.getTop());
+        try {
+            return child.dispatchTouchEvent(event);
+        } finally {
+            event.setLocation(x, y);
+            event.setAction(action);
+        }
     }
-    public static void give(RectF box) { spare.set(box); }
 
     // Use one native width query per metric run. Calling getPrimaryHorizontal
     // for every character would measure each prefix again. Follow the pinned
