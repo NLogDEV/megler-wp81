@@ -190,15 +190,96 @@ def boring(src):
     return-object p0''')
 
 
+def theme(src):
+    sig = 'obtainStyledAttributes(Landroid/util/AttributeSet;[IIIZ)Landroid/content/res/TypedArray;'
+    def keys(body):
+        old = 'Ljava/lang/Integer;->valueOf(I)Ljava/lang/Integer;'
+        if body.count(old) != 2:
+            raise ValueError('Review theme attribute keys')
+        return body.replace(old, 'Lmegler/PhoneLayout;->attributeKey(I)Ljava/lang/Integer;')
+    return change(src, sig, keys)
+
+
+def spans(src):
+    # Preserve the generic signature. v0..v4 hold the parallel span
+    # arrays and count, v5..v7 are the original three query arguments.
+    def query(body):
+        return body[:body.index('    if-nez p3,')] + '''    iget-object v0, p0, Landroid/text/SpannableStringInternal;->mSpans:[Ljava/lang/Object;
+    iget-object v1, p0, Landroid/text/SpannableStringInternal;->mStarts:[I
+    iget-object v2, p0, Landroid/text/SpannableStringInternal;->mEnds:[I
+    iget-object v3, p0, Landroid/text/SpannableStringInternal;->mFlags:[I
+    iget v4, p0, Landroid/text/SpannableStringInternal;->mSpanCount:I
+    move v5, p1
+    move v6, p2
+    move-object v7, p3
+    invoke-static/range {v0 .. v7}, Lmegler/PhoneLayout;->spans([Ljava/lang/Object;[I[I[IIIILjava/lang/Class;)[Ljava/lang/Object;
+    move-result-object v0
+    return-object v0
+'''
+    return change(src, 'public getSpans(IILjava/lang/Class;)[Ljava/lang/Object;', query)
+
+
+def border(src):
+    args = 'Landroid/graphics/RectF;[FLandroid/graphics/RectF;[FLandroid/graphics/Paint;'
+    return replace_body(src, f'public drawDoubleRoundRect({args})V', f'''    .locals 0
+    invoke-static/range {{p0 .. p5}}, Lmegler/PhoneLayout;->border(Landroid/graphics/Canvas;{args})V
+    return-void''')
+
+
+def text_runs(src):
+    def draw(body):
+        # A colour or link may divide a single replacement (e.g. an emoji)
+        # into multiple runs. Only its first segment owns the advance,
+        # matching TextRuns.measure. Look up the attached wrapper's range.
+        body = once(body, '    aget-object v1, v2, v0', '''    aget-object v1, v2, v0
+    move-object/from16 v17, v1''')
+        body = once(body, '    move-object v5, v1\n\n    check-cast v5, Landroid/text/style/ReplacementSpan;',
+                    '''    move-object v5, v1
+    move-object/from16 v10, v17''')
+        start = body.index('    invoke-interface {v15, v5}')
+        end = body.index('    float-to-int v6, v13', start)
+        body = body[:start] + '''    invoke-interface {v15, v10}, Landroid/text/Spanned;->getSpanStart(Ljava/lang/Object;)I
+    move-result v3
+    if-eq v6, v3, :draw_replacement
+    if-eq v6, v11, :draw_replacement
+    move v10, v8
+    goto :goto_e6
+    :draw_replacement
+    invoke-interface {v15, v10}, Landroid/text/Spanned;->getSpanEnd(Ljava/lang/Object;)I
+    move-result v4
+    move-object v7, v5
+    check-cast v7, Landroid/text/style/ReplacementSpan;
+    move-object v0, v7
+    move-object v1, v9
+    move-object/from16 v2, p1
+    const/4 v5, 0x0
+    invoke-virtual/range {v0 .. v5}, Landroid/text/style/ReplacementSpan;->getSize(Landroid/graphics/Paint;Ljava/lang/CharSequence;IILandroid/graphics/Paint$FontMetricsInt;)I
+    move-result v0
+    int-to-float v5, v0
+
+''' + body[end:]
+        # No background and no following run means no width is needed.
+        return once(body, '    invoke-virtual {v7, v14, v6, v10}', '''    if-ne v10, v12, :measure
+    iget v0, v7, Landroid/text/TextPaint;->bgColor:I
+    if-nez v0, :measure
+    const/4 v8, 0x0
+    goto :cond_d1
+    :measure
+    invoke-virtual {v7, v14, v6, v10}''')
+    return change(src, 'public static draw(Landroid/graphics/Canvas;Ljava/lang/CharSequence;IIFFIILandroid/text/TextPaint;)V', draw)
+
+
 def build(apk, cp, tmp):
     src = tmp / 'smali'
     def unpack(dex, *args):
         run(['java', '-cp', cp, 'org.jf.baksmali.Main', 'd', dex, '-o', src, *args], check=True)
     for suffix, digest, edits in [
         ('', '3b797e8ea76e19330a4224f0b51068e4e5aa5dfb18e15c1272033e50452f1b6b',
-         {'android/view/View': view, 'android/text/Layout': layout, 'android/text/BoringLayout': boring}),
+         {'android/view/View': view, 'android/text/Layout': layout, 'android/text/BoringLayout': boring,
+          'android/text/SpannableStringInternal': spans, 'android/content/res/Resources$Theme': theme,
+          'android/graphics/Canvas': border, 'android/graphics/BaseRecordingCanvas': border}),
         ('-classes2', '8741b3233b23b9e26d888bc623dbc4d71b8255ac73eed1dbb53951653d3482e5',
-         {'megler/DecorView': decor, 'megler/ViewRoot$ImeAnimation': keyboard})
+         {'megler/TextRuns': text_runs, 'megler/DecorView': decor, 'megler/ViewRoot$ImeAnimation': keyboard})
     ]:
         data = apk.read('android/framework/megler-framework' + suffix + '.dex')
         if sha256(data).hexdigest() != digest:

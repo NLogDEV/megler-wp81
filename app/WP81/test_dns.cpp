@@ -13,9 +13,6 @@ static void settingsTests() {
         else assert(!providers[p].url);
         for (unsigned level = 0; level < PhoneSettings::levelCount; ++level) {
             PhoneSettings saved{p, level};
-            assert(!PhoneSettings::decode(saved.encode()).segoe);
-            saved.segoe = true;
-            assert(PhoneSettings::decode(saved.encode()).segoe);
             auto loaded = PhoneSettings::decode(saved.encode());
             assert(loaded.adaptive && !loaded.nativeResolution && !loaded.limitGL && !loaded.adaptiveGL);
             for (int bits = 0; bits < 16; ++bits) {
@@ -25,6 +22,7 @@ static void settingsTests() {
                 saved.adaptiveGL = bits & 8;
                 auto roundTrip = PhoneSettings::decode(saved.encode());
                 assert(roundTrip.encode() == saved.encode());
+                assert(PhoneSettings::decode(saved.encode() | 0x10000u).encode() == saved.encode());
             }
             assert(loaded.log == level && loaded.provider == p);
             for (int i = MEGLER_LOG_DEBUG; i <= MEGLER_LOG_ERROR; ++i)

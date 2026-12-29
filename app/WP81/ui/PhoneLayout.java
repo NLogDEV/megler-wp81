@@ -11,6 +11,65 @@ import android.text.style.ReplacementSpan;
 public final class PhoneLayout {
     private PhoneLayout() {}
 
+    // Reuse only immutable ID keys. Each lookup still reads the current
+    // theme map, including changes made by applyStyle or setTo.
+    private static final Integer[] keys = new Integer[512];
+    public static Integer attributeKey(int id) {
+        int slot = (id ^ (id >>> 16)) & (keys.length - 1);
+        Integer old = keys[slot];
+        if (old != null && old.intValue() == id) return old;
+        Integer key = Integer.valueOf(id);
+        keys[slot] = key;
+        return key;
+    }
+
+    // Scan once. The common zero/one-match queries need only the typed
+    // result array. For multiple matches keep indices, not boxed priorities.
+    public static Object[] spans(Object[] values, int[] starts, int[] ends, int[] flags,
+                                 int count, int from, int to, Class<?> type) {
+        if (type == null) type = Object.class;
+        int first = -1, size = 0;
+        int[] order = null;
+        for (int i = 0; i < count; i++) {
+            int a = starts[i], b = ends[i];
+            if (a > to || b < from ||
+                (a != b && from != to && (a == to || b == from)) ||
+                !type.isInstance(values[i])) continue;
+            if (size == 0) {
+                first = i;
+            } else {
+                if (order == null) {
+                    order = new int[Math.min(8, count)];
+                    order[0] = first;
+                } else if (size == order.length) {
+                    order = java.util.Arrays.copyOf(order, Math.min(count, size * 2));
+                }
+                int priority = flags[i] & Spanned.SPAN_PRIORITY;
+                int at = size;
+                while (at > 0 && (flags[order[at - 1]] & Spanned.SPAN_PRIORITY) < priority) {
+                    order[at] = order[at - 1];
+                    at--;
+                }
+                order[at] = i;
+            }
+            size++;
+        }
+        Object[] result = (Object[])java.lang.reflect.Array.newInstance(type, size);
+        if (size == 1) result[0] = values[first];
+        else for (int i = 0; i < size; i++) result[i] = values[order[i]];
+        return result;
+    }
+
+    public static void border(android.graphics.Canvas canvas, RectF outer, float[] outside,
+                              RectF inner, float[] inside, android.graphics.Paint paint) {
+        if (outside.length != 8 || inside.length != 8) throw new IllegalArgumentException();
+        android.graphics.Path path = new android.graphics.Path();
+        path.addRoundRect(outer, outside, android.graphics.Path.Direction.CW);
+        path.addRoundRect(inner, inside, android.graphics.Path.Direction.CCW);
+        path.setFillType(android.graphics.Path.FillType.EVEN_ODD);
+        canvas.drawPath(path, paint);
+    }
+
     // A damage walk may call back into a view. Lend the rectangle only
     // until the walk returns, never sharing it with a nested invalidation.
     private static final ThreadLocal<RectF> spare = new ThreadLocal<>();

@@ -20,7 +20,6 @@ inline constexpr const wchar_t* logLevels[] = {
 struct PhoneSettings {
     unsigned provider = 0;
     unsigned log = MEGLER_LOG_INFO;
-    bool segoe = false;
     // Store the opt-out bit so preferences from older versions stay adaptive.
     bool adaptive = true;
     bool nativeResolution = false;
@@ -31,10 +30,11 @@ struct PhoneSettings {
     bool writes(int level) const { return log <= MEGLER_LOG_ERROR && level >= int(log); }
     unsigned encode() const {
         return 0x01000000u | (unsigned(adaptiveGL) << 20) | (unsigned(limitGL) << 19) | (unsigned(nativeResolution) << 18) | (unsigned(!adaptive) << 17) |
-               (unsigned(segoe) << 16) | (provider << 8) | log;
+               (provider << 8) | log;
     }
     static PhoneSettings decode(unsigned value) {
-        PhoneSettings s{(value >> 8) & 255, value & 255, (value & 0x10000u) != 0,
+        value &= ~0x10000u; // Ignore the old optional Segoe preference.
+        PhoneSettings s{(value >> 8) & 255, value & 255,
                         !(value & 0x20000u), (value & 0x40000u) != 0, (value & 0x80000u) != 0, (value & 0x100000u) != 0};
         if (s.encode() != value || s.provider >= providerCount || s.log >= levelCount) return {};
         return s;

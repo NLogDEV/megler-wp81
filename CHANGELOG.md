@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Test build 0.2.0.12
+
+- Use Windows Phone system fonts for Android families. Removed the font picker and kept app-supplied icon fonts.
+- Fix text shifting after a styled inline image and draw rounded borders with per-corner radii.
+- Reduce temporary objects during styled text and theme lookups. Allow more space between collections when the phone has ample memory.
+
 ### Test build 0.2.0.11
 
 - Prefer native D3D11 event queries for shared OpenGL frames when ANGLE exposes its device.

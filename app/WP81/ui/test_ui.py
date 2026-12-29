@@ -50,4 +50,4 @@ public abstract class BoringLayout extends Layout {
                  errors='replace', timeout=100)
     if result.returncode or 'PhoneUIProbe: PASS' not in result.stdout:
         raise SystemExit(result.stdout + '\nUI probe failed')
-    print('ARM worker burst, measure reuse, invalidation, listener mutation, character bounds and text drawing passed')
+    print('ARM span priority, inline icon advance, theme lookup, worker burst, measure reuse, invalidation, listener mutation, character bounds and text drawing passed')

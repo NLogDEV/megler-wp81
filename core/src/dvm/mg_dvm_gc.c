@@ -1888,11 +1888,13 @@ static u64 budget_after(u64 live)
            concurrent pass sooner, while pixel decoders can still run. */
         if (g_min_budget == MIN_BUDGET && headroom <= (24ull << 20))
             return 4ull << 20;
-        /* Give allocation bursts an extra 4 MiB only with ample room for
-           both the app and the system. Keep explicit test budgets intact. */
-        if (g_min_budget == MIN_BUDGET && budget < (12ull << 20) &&
-            headroom >= (128ull << 20) && room >= (24ull << 20))
-            budget = 12ull << 20;
+        /* Space out concurrent collections during list binding on light
+           heaps. Keep the previous thresholds as process headroom falls. */
+        if (g_min_budget == MIN_BUDGET && headroom >= (128ull << 20) && room >= (24ull << 20)) {
+            const u64 burst = headroom >= (192ull << 20) && room >= (48ull << 20) ?
+                              (16ull << 20) : (12ull << 20);
+            if (budget < burst) budget = burst;
+        }
     }
 #endif
     if (budget > room) budget = room > g_min_budget ? room : g_min_budget;

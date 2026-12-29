@@ -15,7 +15,7 @@ Start in [App.cpp](../app/WP81/App.cpp) for the phone UI or [megler.h](../core/i
 | Android views and text | [UI overlay](../app/WP81/ui/build.py) adjusts the pinned framework. [PhoneLayout.java](../app/WP81/ui/PhoneLayout.java) handles damage rectangles and character bounds. |
 | Java speed and memory | [core/src/dvm](../core/src/dvm) contains the interpreter, JIT, heap and garbage collector. |
 | Native libraries | [elf](../core/src/elf) and [ld](../core/src/ld) load libraries. [arm](../core/src/arm) handles ARM code. [bionic](../core/src/bionic) and [ndk](../core/src/ndk) implement Android interfaces. |
-| Settings | [Settings.inl](../app/WP81/Settings.inl) saves [PhoneSettings.h](../app/WP81/PhoneSettings.h) values in LocalSettings, including the Segoe WP preference. [DnsOverHttps.inl](../app/WP81/DnsOverHttps.inl) sends HTTPS requests. [PhoneDns.h](../app/WP81/PhoneDns.h) checks DNS replies. |
+| Settings | [Settings.inl](../app/WP81/Settings.inl) saves [PhoneSettings.h](../app/WP81/PhoneSettings.h) values in LocalSettings. [DnsOverHttps.inl](../app/WP81/DnsOverHttps.inl) sends HTTPS requests. [PhoneDns.h](../app/WP81/PhoneDns.h) checks DNS replies. |
 | Device state | [DeviceState.inl](../app/WP81/DeviceState.inl) reads the calendar and battery. [PhoneBattery.h](../app/WP81/PhoneBattery.h) maps discharge estimates to Android status values. |
 | Windows services | [mg_host_win32.c](../core/src/host/mg_host_win32.c) implements memory, threads and files. [mg_host_win32_sockets.inc](../core/src/host/mg_host_win32_sockets.inc) handles sockets. |
 

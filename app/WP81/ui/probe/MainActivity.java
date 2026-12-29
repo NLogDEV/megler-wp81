@@ -24,8 +24,10 @@ public final class MainActivity extends Activity {
 
     private static final class Recorder extends Canvas {
         int calls;
+        float lastX;
         @Override public void drawText(String s, int start, int end, float x, float y, Paint p) {
             if (end > start) calls++;
+            lastX = x;
         }
     }
 
@@ -65,9 +67,52 @@ public final class MainActivity extends Activity {
         check(finished.get() == group.length, "worker launch or allocation failed");
     }
 
+    private void inlineIcon() {
+        android.text.SpannableString text = new android.text.SpannableString("abcX");
+        final int[] draws = {0};
+        text.setSpan(new android.text.style.ReplacementSpan() {
+            @Override public int getSize(Paint paint, CharSequence s, int a, int b, Paint.FontMetricsInt fm) {
+                return 24;
+            }
+            @Override public void draw(Canvas c, CharSequence s, int a, int b, float x,
+                                       int top, int y, int bottom, Paint p) {
+                draws[0]++;
+            }
+        }, 0, 3, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        text.setSpan(new android.text.style.ForegroundColorSpan(0xff009900), 1, 2,
+                     android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        Recorder recorder = new Recorder();
+        Layout line = new StaticLayout(text, new FixedPaint(), 300, Layout.Alignment.ALIGN_NORMAL, 1, 0, true);
+        line.drawText(recorder);
+        check(draws[0] == 1 && recorder.calls == 1 && recorder.lastX == 24, "inline icon advance");
+    }
+
+    private void styledRows() {
+        android.text.SpannableString text = new android.text.SpannableString("abcdef");
+        int flags = android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
+        String[] empty = text.getSpans(0, 6, String.class);
+        check(empty.length == 0, "typed empty result");
+        for (int i = 0; i < 12; i++)
+            text.setSpan(Integer.valueOf(i), 1, 3, flags | ((i % 3) << 16));
+        text.setSpan("other", 1, 4, flags);
+        Integer[] many = text.getSpans(1, 2, Integer.class);
+        check(many.length == 12 && many[0] == 2 && many[1] == 5 && many[11] == 9, "span priority");
+        check(text.getSpans(3, 4, Integer.class).length == 0 &&
+              text.getSpans(3, 3, Integer.class).length == 12, "span boundaries");
+        check(text.getSpans(1, 2, String.class).length == 1, "single span");
+        int[] ids = {android.R.attr.textColor, android.R.attr.textSize};
+        for (int i = 0; i < 2; i++) {
+            android.content.res.TypedArray attrs = getTheme().obtainStyledAttributes(ids);
+            check(attrs.length() == 2, "style attributes");
+            attrs.recycle();
+        }
+    }
+
     @Override public void onCreate(android.os.Bundle state) {
         super.onCreate(state);
         workers();
+        styledRows();
+        inlineIcon();
         Row row = new Row(this);
         int spec = View.MeasureSpec.makeMeasureSpec(100, View.MeasureSpec.EXACTLY);
         row.measure(spec, spec);

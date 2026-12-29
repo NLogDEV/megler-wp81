@@ -433,9 +433,6 @@ struct State {
     Ref<IDWriteFontCollection> systemFonts;
     std::wstring locale;
     Typeface* defaultFace = nullptr;
-#ifdef MG_WP81
-    Typeface* phoneFace = nullptr;
-#endif
     /// A render target of one pixel: brushes and bitmaps that several
     /// canvases use (a shader's) are made by it. Software render targets of
     /// one factory share what they make.
@@ -7297,9 +7294,6 @@ struct Typeface {
 Typeface* faceOf(void* handle) {
     Typeface* f = static_cast<Typeface*>(handle);
     if (f && f->magic == faceMagic) return f;
-#ifdef MG_WP81
-    if (G().phoneFace) return G().phoneFace;
-#endif
     return G().defaultFace;
 }
 
@@ -8647,15 +8641,19 @@ void textWidths(void*, const uint16_t* text, int count, const megler_gfx_paint* 
 /// Android's fonts has it, else the system's nearest.
 Typeface* faceByName(const char* family, int generic, int weight, bool italic) {
     const std::string name = family ? family : "";
-    const int index = androidFamilyIndex(name, generic);
 #ifdef MG_WP81
-    if (index == 0 && G().phoneFace) {
-        if (Typeface* made = makeFace(nullptr, G().phoneFace->family, weight, italic, DWRITE_FONT_STRETCH_NORMAL)) return made;
+    // Use the phone collection for named families, including condensed,
+    // serif and monospace. App-provided typefaces use a separate byte loader.
+    if (androidFamilyIndex(name, generic) <= 1 && familyExists(G().systemFonts.get(), L"Segoe WP")) {
+        const auto stretch = name.find("condensed") != std::string::npos ?
+            DWRITE_FONT_STRETCH_CONDENSED : DWRITE_FONT_STRETCH_NORMAL;
+        if (Typeface* made = makeFace(nullptr, L"Segoe WP", weight, italic, stretch)) return made;
     }
-#endif
-    if (const State::AndroidFamily* own = androidFamily(index)) {
+#else
+    if (const State::AndroidFamily* own = androidFamily(androidFamilyIndex(name, generic))) {
         if (Typeface* made = makeFace(own->collection.get(), own->family, weight, italic, own->stretch)) return made;
     }
+#endif
     const DWRITE_FONT_STRETCH stretch = name.find("condensed") != std::string::npos ? DWRITE_FONT_STRETCH_CONDENSED : DWRITE_FONT_STRETCH_NORMAL;
     return makeFace(nullptr, systemFamily(family, generic), weight, italic, stretch);
 }
@@ -9686,20 +9684,6 @@ void GfxHost::setProfiling(bool on) {
 }
 
 #ifdef MG_WP81
-// Called once, before any guest typefaces or shaped runs exist.
-void GfxHost::usePhoneFont(bool enabled) {
-    if (!enabled || !started() || G().phoneFace) return;
-    for (const wchar_t* family : {L"Segoe WP", L"Segoe UI"}) {
-        if (!familyExists(G().systemFonts.get(), family)) continue;
-        G().phoneFace = makeFace(nullptr, family, 400, false, DWRITE_FONT_STRETCH_NORMAL);
-        if (G().phoneFace) {
-            say("phone sans-serif: %s", family[6] == L'W' ? "Segoe WP" : "Segoe UI");
-            return;
-        }
-    }
-    say("Segoe unavailable, keeping the Android font");
-}
-
 // A one-time handoff to CPU composition. Read only the retained Android
 // plane, never the window (which would include the previous game frame).
 bool GfxHost::phoneViews(void* pixels, int w, int h) {
