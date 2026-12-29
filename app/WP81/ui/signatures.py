@@ -4,8 +4,12 @@
 def remaining_stubs(data):
     def implemented(line):
         owner, name, desc = line.split()
+        if owner == b'android/os/Message':
+            return name in (b'isAsynchronous', b'setAsynchronous')
+        if owner == b'android/os/MessageQueue':
+            return name == b'isPolling'
         if owner == b'android/text/Layout':
-            return name == b'fillCharacterBounds' or (name == b'drawText' and desc == b'(Landroid/graphics/Canvas;)V')
+            return name in (b'fillCharacterBounds', b'getLineRangeForDraw') or (name == b'drawText' and desc == b'(Landroid/graphics/Canvas;)V')
         if owner == b'android/text/BoringLayout':
             return name in (b'isBoring', b'make') or (name == b'replaceOrMake' and b';FF' not in desc)
         if owner in (b'android/graphics/Canvas', b'android/graphics/BaseRecordingCanvas'):
@@ -15,6 +19,6 @@ def remaining_stubs(data):
 
     lines = data.splitlines(keepends=True)
     kept = [line for line in lines if not implemented(line)]
-    if len(lines) - len(kept) != 9:
+    if len(lines) - len(kept) != 13:
         raise ValueError('Review phone UI stubs')
     return b''.join(kept)

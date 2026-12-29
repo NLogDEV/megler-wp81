@@ -23,6 +23,51 @@ public final class MainActivity extends Activity {
         }
     }
 
+    // Chat rows can finish binding in onLayout and invalidate just the
+    // window. A second draw must pick up their new text even at the same size.
+    private static final class MessageRow extends View {
+        String pending, text, recorded;
+        int draws;
+        MessageRow(Context c) { super(c); }
+        @Override protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            text = pending;
+            getRootView().invalidate();
+        }
+        @Override public void draw(Canvas canvas) {
+            draws++;
+            recorded = text;
+            canvas.drawText(text, 0, 14, new Paint());
+        }
+    }
+
+    private void retainedRows() {
+        android.widget.FrameLayout window = new android.widget.FrameLayout(this);
+        MessageRow row = new MessageRow(this);
+        window.addView(row);
+        int spec = View.MeasureSpec.makeMeasureSpec(100, View.MeasureSpec.EXACTLY);
+        window.measure(spec, spec);
+        row.pending = "";
+        window.layout(0, 0, 100, 100);
+        Canvas canvas = new Canvas();
+        window.draw(canvas);
+        window.draw(canvas);
+        check(row.draws == 1 && "".equals(row.recorded), "unchanged row was not cached");
+
+        row.pending = "hello";
+        row.forceLayout();
+        row.measure(spec, spec);
+        row.layout(0, 0, 100, 100);
+        window.draw(canvas);
+        check("hello".equals(row.recorded), "stale message after forced layout");
+        row.pending = "next";
+        row.layout(0, 10, 100, 110);
+        window.draw(canvas);
+        check("next".equals(row.recorded), "stale message after row moved");
+        window.invalidate();
+        window.draw(canvas);
+        check(row.draws == 3, "unrelated redraw re-recorded the row");
+    }
+
     private static final class Recorder extends Canvas {
         int calls;
         float lastX;
@@ -66,6 +111,61 @@ public final class MainActivity extends Activity {
             throw new AssertionError(e);
         }
         check(finished.get() == group.length, "worker launch or allocation failed");
+    }
+
+    // Exercise the exact member names queried by Facebook Lite, then
+    // check them against the order in which a real HandlerThread runs.
+    private static void queueState() {
+        android.os.HandlerThread worker = new android.os.HandlerThread("message-queue-probe");
+        worker.start();
+        try {
+            android.os.Handler handler = new android.os.Handler(worker.getLooper());
+            final android.os.MessageQueue queue = worker.getLooper().getQueue();
+            java.lang.reflect.Field head = android.os.MessageQueue.class.getDeclaredField("mMessages");
+            head.setAccessible(true);
+            java.lang.reflect.Field flags = android.os.Message.class.getDeclaredField("flags");
+            flags.setAccessible(true);
+            java.lang.reflect.Method mark = android.os.Message.class.getDeclaredMethod("markInUse");
+            mark.setAccessible(true);
+            java.lang.reflect.Method recycle = android.os.Message.class.getDeclaredMethod("recycleUnchecked");
+            recycle.setAccessible(true);
+            final java.lang.reflect.Method idle = android.os.MessageQueue.class.getDeclaredMethod("isIdling");
+            idle.setAccessible(true);
+            android.os.Message later = handler.obtainMessage(9, "payload");
+            android.os.Message first = handler.obtainMessage(8);
+            later.setAsynchronous(true);
+            handler.sendMessageDelayed(later, 60000);
+            handler.sendMessageDelayed(first, 30000);
+            synchronized (queue) {
+                check(head.get(queue) == first, "pending head");
+                handler.removeMessages(8);
+                check(head.get(queue) == later && flags.getInt(later) == 3, "async head");
+            }
+            android.os.Message copy = android.os.Message.obtain(later);
+            check(flags.getInt(copy) == 2 && copy.isAsynchronous(), "fresh copy flags");
+            mark.invoke(copy);
+            copy.setAsynchronous(false);
+            check(flags.getInt(copy) == 1, "in-use flag");
+            recycle.invoke(copy);
+            check(copy.obj == null && copy.what == 0 && copy.getTarget() == null, "recycled message");
+            for (int i = 0; i < 200 && !(Boolean)idle.invoke(queue); i++) Thread.sleep(5);
+            check((Boolean)idle.invoke(queue), "handler should be waiting");
+            final java.util.concurrent.CountDownLatch delivered = new java.util.concurrent.CountDownLatch(1);
+            handler.post(new Runnable() {
+                public void run() {
+                    try {
+                        if (!(Boolean)idle.invoke(queue)) delivered.countDown();
+                    } catch (Exception e) { throw new AssertionError(e); }
+                }
+            });
+            check(delivered.await(3, java.util.concurrent.TimeUnit.SECONDS), "handler did not wake");
+            handler.removeMessages(9);
+            synchronized (queue) { check(head.get(queue) == null, "pending list not empty"); }
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        } finally {
+            worker.quit();
+        }
     }
 
     private void gameTouch() {
@@ -203,6 +303,8 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(android.os.Bundle state) {
         super.onCreate(state);
         workers();
+        queueState();
+        retainedRows();
         gameTouch();
         scrollingTouch();
         styledRows();
@@ -248,7 +350,16 @@ public final class MainActivity extends Activity {
         l.fillCharacterBounds(1, 5, box, 1);
         check(box[0] == -1 && box[17] == -1 && box[1] == 8 && box[3] == 16 &&
               box[9] == 0 && box[11] == 8 && box[15] == 16, "wrapped bounds");
+        final int line = l.getLineTop(1);
+        Canvas clipped = new Canvas() {
+            @Override public boolean getClipBounds(android.graphics.Rect out) {
+                out.set(0, line, 300, line + 1);
+                return true;
+            }
+        };
+        check(l.getLineRangeForDraw(clipped) == 0x100000001L, "second line clip");
         Recorder recorder = new Recorder();
+        check(l.getLineRangeForDraw(recorder) == 0xffffffffL, "empty clip");
         l.drawText(recorder, 0, 0);
         check(recorder.calls == 1, "single line");
         l.drawText(recorder);

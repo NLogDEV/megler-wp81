@@ -28,6 +28,72 @@ def replace_body(src, sig, body):
     return change(src, sig, lambda _: '.method ' + sig + '\n' + body + '\n')
 
 
+def message(src):
+    src = once(src, '.field next:Landroid/os/Message;', '''.field next:Landroid/os/Message;
+.field flags:I''')
+    src = change(src, 'public copyFrom(Landroid/os/Message;)V',
+                 lambda s: once(s, '    .line 55', '''    iget v0, p1, Landroid/os/Message;->flags:I
+    and-int/lit8 v0, v0, -0x2
+    iput v0, p0, Landroid/os/Message;->flags:I
+    .line 55'''))
+    src = replace_body(src, 'public isAsynchronous()Z', '''    .locals 1
+    iget v0, p0, Landroid/os/Message;->flags:I
+    and-int/lit8 v0, v0, 0x2
+    ushr-int/lit8 v0, v0, 0x1
+    return v0''')
+    src = replace_body(src, 'public setAsynchronous(Z)V', '''    .locals 1
+    iget v0, p0, Landroid/os/Message;->flags:I
+    and-int/lit8 v0, v0, -0x3
+    shl-int/lit8 p1, p1, 0x1
+    or-int/2addr v0, p1
+    iput v0, p0, Landroid/os/Message;->flags:I
+    return-void''')
+    src = replace_body(src, 'public recycle()V', '''    .locals 1
+    invoke-virtual {p0}, Landroid/os/Message;->isInUse()Z
+    move-result v0
+    if-nez v0, :done
+    invoke-virtual {p0}, Landroid/os/Message;->recycleUnchecked()V
+    :done
+    return-void''')
+    return src + '\n' + (HERE / 'message.smali').read_text()
+
+
+def message_queue(src):
+    # Facebook Lite looks up the actual linked list through Android's field
+    # name. Keep a single head for enqueue, removal, polling and reflection.
+    src = once(src, '.field private head:Landroid/os/Message;', '''.field private mMessages:Landroid/os/Message;
+.field private volatile phonePolling:Z''')
+    src = src.replace('Landroid/os/MessageQueue;->head:', 'Landroid/os/MessageQueue;->mMessages:')
+    src = change(src, 'declared-synchronized enqueue(Landroid/os/Message;J)Z',
+                 lambda s: once(s, '    :try_start_8', '''    :try_start_8
+    invoke-virtual {p1}, Landroid/os/Message;->markInUse()V'''))
+
+    # Track the actual waits. Both timeout and interrupt return via goto_a5.
+    # Keep Object.wait in next so the core can still detect an idle looper.
+    def polling(body):
+        body = once(body, '    :goto_96', '''    :goto_96
+    const/4 v5, 0x1
+    iput-boolean v5, p0, Landroid/os/MessageQueue;->phonePolling:Z''')
+        return once(body, '    :try_start_a5', '''    :try_start_a5
+    iput-boolean v0, p0, Landroid/os/MessageQueue;->phonePolling:Z''')
+    src = change(src, 'next(Z)Landroid/os/Message;', polling)
+    src = replace_body(src, 'public isPolling()Z', '''    .locals 1
+    iget-boolean v0, p0, Landroid/os/MessageQueue;->phonePolling:Z
+    if-eqz v0, :done
+    iget-boolean v0, p0, Landroid/os/MessageQueue;->quitting:Z
+    xor-int/lit8 v0, v0, 0x1
+    :done
+    return v0''')
+    return src + '''
+.method private isIdling()Z
+    .locals 1
+    invoke-virtual {p0}, Landroid/os/MessageQueue;->isPolling()Z
+    move-result v0
+    return v0
+.end method
+'''
+
+
 def gl_surface(src):
     src = once(src, '.field private volatile surfaceH:I', '''.field private volatile surfaceH:I
 .field private volatile phoneScale:Landroid/graphics/Matrix;
@@ -45,14 +111,40 @@ def gl_surface(src):
 
 
 def view(src):
-    # A rebound row needs fresh drawing commands even if it keeps its size.
-    # Keep the framework's measure logic, including forced measurements.
+    # Mark the recorded commands AND the pixels they cover. Re-recording
+    # alone leaves the frame walk unaware of a change inside a stationary
+    # view. Let the walk compare old and new content without requesting a
+    # second frame during traversal. A valid list always has a RenderNode.
+    src += '''
+.method private phoneRefreshList()V
+    .locals 1
+    invoke-static {}, Lmegler/ViewRoot;->meglerNodeDamage()Z
+    move-result v0
+    if-eqz v0, :explicit
+    invoke-virtual {p0}, Landroid/view/View;->meglerListInvalid()V
+    iget-object v0, p0, Landroid/view/View;->mMeglerNode:Landroid/graphics/RenderNode;
+    invoke-virtual {v0}, Landroid/graphics/RenderNode;->meglerDefer()V
+    return-void
+    :explicit
+    invoke-direct {p0}, Landroid/view/View;->invalidateMegler()V
+    return-void
+.end method
+'''
     src = change(src, 'public requestLayout()V', lambda s: once(s, '    :try_start_1e', '''    :try_start_1e
     if-eqz v0, :phone_parent
     iget-boolean v3, p0, Landroid/view/View;->mMeglerListValid:Z
     if-eqz v3, :phone_parent
-    invoke-virtual {p0}, Landroid/view/View;->meglerListInvalid()V
+    invoke-direct {p0}, Landroid/view/View;->phoneRefreshList()V
     :phone_parent'''))
+
+    # A recycled view may bind in onLayout after forceLayout or a move
+    # with no change in size. A window invalidate alone won't update it.
+    layout_call = '    invoke-virtual/range {v0 .. v5}, Landroid/view/View;->onLayout(ZIIII)V'
+    src = change(src, 'public layout(IIII)V', lambda s: once(s, layout_call, layout_call + '''
+    iget-boolean v0, v10, Landroid/view/View;->mMeglerListValid:Z
+    if-eqz v0, :phone_layout_done
+    invoke-direct {v10}, Landroid/view/View;->phoneRefreshList()V
+    :phone_layout_done'''))
 
     # One listener needs no collection snapshot. Hold it in a register
     # during dispatch so it can remove itself or add another listener.
@@ -126,6 +218,10 @@ def keyboard(src):
 
 
 def layout(src):
+    src = replace_body(src, 'public getLineRangeForDraw(Landroid/graphics/Canvas;)J', """    .locals 2
+    invoke-static {p0, p1}, Lmegler/PhoneLayout;->visibleLines(Landroid/text/Layout;Landroid/graphics/Canvas;)J
+    move-result-wide v0
+    return-wide v0""")
     src = replace_body(src, 'public fillCharacterBounds(II[FI)V', '''    .locals 0
     invoke-static/range {p0 .. p4}, Lmegler/PhoneLayout;->bounds(Landroid/text/Layout;II[FI)V
     return-void''')
@@ -268,7 +364,8 @@ def build(apk, cp, tmp):
         run(['java', '-cp', cp, 'org.jf.baksmali.Main', 'd', dex, '-o', src, *args], check=True)
     for suffix, digest, edits in [
         ('', '3b797e8ea76e19330a4224f0b51068e4e5aa5dfb18e15c1272033e50452f1b6b',
-         {'android/opengl/GLSurfaceView': gl_surface, 'android/view/View': view, 'android/view/ViewGroup': view_group,
+         {'android/os/Message': message, 'android/os/MessageQueue': message_queue,
+          'android/opengl/GLSurfaceView': gl_surface, 'android/view/View': view, 'android/view/ViewGroup': view_group,
           'android/text/Layout': layout, 'android/text/BoringLayout': boring,
           'android/text/SpannableStringInternal': spans, 'android/content/res/Resources$Theme': theme,
           'android/graphics/Canvas': border, 'android/graphics/BaseRecordingCanvas': border}),

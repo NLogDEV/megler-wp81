@@ -87,6 +87,19 @@ public final class PhoneLayout {
         }
     }
 
+    // Android packs the first visible line in the high word and the
+    // inclusive last line in the low word. An empty range ends at -1.
+    public static long visibleLines(Layout layout, android.graphics.Canvas canvas) {
+        android.graphics.Rect clip = new android.graphics.Rect();
+        int count = layout.getLineCount();
+        if (count == 0 || !canvas.getClipBounds(clip)) return 0xffffffffL;
+        int top = Math.max(0, clip.top);
+        int bottom = Math.min(layout.getLineTop(count), clip.bottom);
+        if (top >= bottom) return 0xffffffffL;
+        return ((long)layout.getLineForVertical(top) << 32) |
+               (layout.getLineForVertical(bottom - 1) & 0xffffffffL);
+    }
+
     // Use one native width query per metric run. Calling getPrimaryHorizontal
     // for every character would measure each prefix again. Follow the pinned
     // Layout's left-to-right run positioning, including wrapped line ends.

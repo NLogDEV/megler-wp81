@@ -28,6 +28,8 @@ public class GLSurfaceView extends android.view.SurfaceView {
     (tmp / 'Layout.java').write_text("""package android.text;
 public abstract class Layout {
     public enum Alignment { ALIGN_NORMAL }
+    public native long getLineRangeForDraw(android.graphics.Canvas canvas);
+    public native int getLineTop(int line);
     public native void fillCharacterBounds(int start, int end, float[] out, int offset);
     public native void drawText(android.graphics.Canvas canvas, int first, int last);
     public native void drawText(android.graphics.Canvas canvas);
@@ -57,4 +59,4 @@ public abstract class BoringLayout extends Layout {
                  errors='replace', timeout=100)
     if result.returncode or 'PhoneUIProbe: PASS' not in result.stdout:
         raise SystemExit(result.stdout + '\nUI probe failed')
-    print('ARM scaled touch, nested scrolling, span priority, inline icon advance, theme lookup, worker burst, forced measurement, invalidation, listener mutation, character bounds and text drawing passed')
+    print('ARM message queue, line clips, scaled touch, nested scrolling, span priority, inline icon advance, theme lookup, worker burst, forced measurement, cached row rebinding, listener mutation, character bounds and text drawing passed')

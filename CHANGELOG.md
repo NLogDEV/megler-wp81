@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Test build 0.2.0.14
+
+- Refresh cached rows when layout changes their content without resizing them. This targets blank messages and stale channel names in Discord.
+- Return the visible line range for clipped Android text layouts.
+- Expose the queue head, idle state and message flags that Facebook Lite checks. Recycling a message clears its payload and callback.
+
 ### Test build 0.2.0.13
 
 - Correct touch positions in GLSurfaceView games with native Android resolution and fixed or adaptive OpenGL scaling. Pause adaptive changes during gestures.

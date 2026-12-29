@@ -71,7 +71,7 @@ For [Java EGL changes](../core/framework-overlay/javax/microedition/khronos/egl/
 
 ### Phone UI overlay
 
-The prebuilt [phone-ui.dex](../app/WP81/phone-ui.dex) loads before the pinned framework. Use the same exported `ECJ`, `R8` and `ANDROID_JAR` variables as the EGL overlay. Rebuild after editing [ui/build.py](../app/WP81/ui/build.py), [gl_touch.smali](../app/WP81/ui/gl_touch.smali) or [PhoneLayout.java](../app/WP81/ui/PhoneLayout.java).
+The prebuilt [phone-ui.dex](../app/WP81/phone-ui.dex) loads before the pinned framework. Use the same exported `ECJ`, `R8` and `ANDROID_JAR` variables as the EGL overlay. Rebuild after editing [ui/build.py](../app/WP81/ui/build.py), [gl_touch.smali](../app/WP81/ui/gl_touch.smali), [message.smali](../app/WP81/ui/message.smali) or [PhoneLayout.java](../app/WP81/ui/PhoneLayout.java).
 
 ```bash
 python app/WP81/ui/build.py build/wp81/Megler_0.1.0.957_ARM.appx '/path/to/smali-jars/*'
