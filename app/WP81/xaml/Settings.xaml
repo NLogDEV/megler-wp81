@@ -1,0 +1,23 @@
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+    <ScrollViewer VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="19,14,19,20">
+            <TextBlock Text="MEGLER" FontSize="15" FontWeight="SemiBold"/>
+            <TextBlock Text="settings" FontSize="48" FontWeight="Light" Margin="-3,0,0,22"/>
+            <ComboBox x:Name="Resolver" Header="DNS resolver" HorizontalAlignment="Stretch"/>
+            <TextBlock Text="Custom providers receive public names over HTTPS. Windows resolves local names and the provider’s name."
+                       FontSize="15" Opacity="0.7" TextWrapping="Wrap" Margin="0,2,0,18"/>
+            <ComboBox x:Name="Logging" Header="Log level" HorizontalAlignment="Stretch"/>
+            <TextBlock Text="Info includes performance reports. Debug records additional details."
+                       FontSize="15" Opacity="0.7" TextWrapping="Wrap" Margin="0,2,0,18"/>
+            <TextBlock Text="graphics" FontSize="31" FontWeight="Light" Margin="0,6,0,8"/>
+            <ToggleSwitch x:Name="Adaptive" Header="Adaptive composition"/>
+            <ToggleSwitch x:Name="Native" Header="Native resolution"/>
+            <ToggleSwitch x:Name="Limit" Header="Limit OpenGL resolution"/>
+            <TextBlock Text="Limits the short edge of games to 480 pixels." FontSize="15" Opacity="0.7" TextWrapping="Wrap"/>
+            <TextBlock x:Name="Notice" FontSize="17" Margin="0,10,0,0" TextWrapping="Wrap"/>
+            <Button x:Name="Back" Content="back" HorizontalAlignment="Stretch"/>
+        </StackPanel>
+    </ScrollViewer>
+</Grid>

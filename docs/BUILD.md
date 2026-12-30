@@ -32,6 +32,8 @@ python -m pip install pefile
 python app/WP81/verify.py build/wp81/Megler_WP81_ARM.appx
 ```
 
+The build script embeds the [XAML pages](../app/WP81/xaml) in the ARM executable as UTF-16. Windows Phone loads the controls with its native XAML reader. Recompile after editing markup. A package-only build reuses the previous executable.
+
 The [ANGLE builder](../tools/build-wp81-angle.py) checks the source hash for Microsoft’s WindowsStore 2.1.1 revision, applies the [Phone patch](../angle/wp81.patch) and builds both ARM DLLs. The first build takes longer. To rebuild just the graphics libraries, run `python tools/build-wp81-angle.py --force` and then `python tools/build-wp81.py --package-only`.
 
 The [packager](../app/WP81/package.py) checks the pinned Android runtime archive and writes `build/wp81/Megler_WP81_ARM.appx` unsigned.
@@ -54,10 +56,12 @@ build/wp81/test_start
 gcc -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections app/WP81/test_readback.c -o build/wp81/test_readback
 build/wp81/test_readback
 python -m pip install unicorn pefile
-for test in runtime start_runtime division dns_runtime 420o video_pool; do
+for test in runtime start_runtime launcher division dns_runtime 420o video_pool; do
   python "app/WP81/test_$test.py" build/wp81/Megler_WP81_ARM.appx build/wp81/Megler.map || exit 1
 done
 ```
+
+The launcher test runs compiled ARM code with simulated WinRT objects. To check control availability as well, install `dnfile` and pass a phone’s `Windows.WinMD` as its third argument. On a device, check cold launch, row recycling, Start tiles, file picker return, hardware Back, resume and a rotating game.
 
 ## Framework overlays
 

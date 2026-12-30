@@ -40,17 +40,19 @@ static wstring pkgOf(const string& line){
     auto pos=line.find('\t');
     return pos==string::npos?L"":wide(line.substr(0,pos).c_str());
 }
-static void describe(const wstring& dir,const wstring& pkg,const wstring& apk,const wstring& splits,const string& stamp){
-    if(!packageId(pkg))return;
+// A hit also identifies the same source for the launcher's package icon.
+static bool describe(const wstring& dir,const wstring& pkg,const wstring& apk,const wstring& splits,const string& stamp){
+    if(!packageId(pkg))return false;
     auto dst=dir+L"\\"+pkg;
     auto source=dst+L"\\source.txt";
     auto bytes=Entry::read(source,4096);
     auto path=utf8(apk);
     string value="description 4\n"+path+"\n"+stamp+"\n";
-    if(string(bytes.begin(),bytes.end())==value)return;
+    if(string(bytes.begin(),bytes.end())==value)return true;
     auto parts=utf8(splits);
     if(folder(dst)&&megler_apk_describe_activities(path.c_str(),parts.empty()?nullptr:parts.c_str(),utf8(dst).c_str()))
         replaceText(source,value);
+    return false;
 }
 static wstring storeBase(const wstring& root,const wstring& pkg){
     return root+L"\\store\\"+pkg+L"\\"+pkg+L".apk";
@@ -159,11 +161,21 @@ struct Store {
             auto pkg=pkgOf(e.line);
             if(e.demo||!packageId(pkg))continue;
             listing+=e.line;
-            describe(dir,pkg,e.path,e.splits(),utf8(e.id));
-            auto png=Entry::read(e.cache(L".png"),256<<10);
-            if(!png.empty())Entry::save(dir+L"\\"+pkg+L".png",png.data(),DWORD(png.size()));
+            bool cached = describe(dir,pkg,e.path,e.splits(),utf8(e.id));
+            if (!e.iconBytes) continue;
+            auto icon = dir + L"\\" + pkg + L".png";
+            WIN32_FILE_ATTRIBUTE_DATA file{};
+            if (cached && GetFileAttributesExW(icon.c_str(), GetFileExInfoStandard, &file)
+                && !file.nFileSizeHigh && file.nFileSizeLow == e.iconBytes) continue;
+            auto png = Entry::read(e.cache(L".png"), 256 << 10);
+            if (!png.empty()) Entry::save(icon, png.data(), DWORD(png.size()));
         }
-        if(!replaceText(dir+L"\\apps.txt",listing))apps.clear();
+        auto index = dir + L"\\apps.txt";
+        if (!listing.empty() && listing.size() <= (512u << 10)) {
+            auto previous = Entry::read(index, DWORD(listing.size()));
+            if (listing.size() == previous.size() && !memcmp(listing.data(), previous.data(), previous.size())) return;
+        }
+        if (!replaceText(index, listing)) apps.clear();
     }
     bool busy(){
         auto phase=state();

@@ -1,3 +1,13 @@
+    void block(float x, float y, float w, float h, UINT32 color) {
+        ui.brush->SetColor(D2D1::ColorF(color));
+        ui.target->FillRectangle(D2D1::RectF(x,y,x+w,y+h), ui.brush.Get());
+    }
+    void command(const wstring& label, float x, float y, float w, bool accent = false) {
+        if (accent) block(x,y,w,48,ui.accent);
+        ui.brush->SetColor(D2D1::ColorF(ui.ink()));
+        if (!accent) ui.target->DrawRectangle(D2D1::RectF(x+1,y+1,x+w-1,y+47),ui.brush.Get(),2);
+        ui.label(label,x+12,y+10,19,accent ? ui.onAccent() : ui.ink(),w-20);
+    }
     Watchdog watchdog;
     bool tileNotice = false;
     ComPtr<F::IAsyncOperation<W::UI::Popups::IUICommand*>> tileDialog;
@@ -84,10 +94,6 @@
     int promptHit(float x,float y)const{
         if(x<18||x>=342)return -1;
         if (tileNotice) return y>=ui.height-77 && y<ui.height-29 ? 0 : -1;
-        if(reviewing()&&y>=ui.height-137&&y<ui.height-89){
-            if(x<174)return 2;
-            if(x>=186)return 3;
-        }
         if(y<ui.height-77||y>=ui.height-29)return -1;
         if(lastStoreState==Store::Result)return 0;
         return x<174?0:x>=186?1:-1;
@@ -99,37 +105,8 @@
             if(button!=promptButton||phase==3)promptPress=false;
             if(phase!=2||!promptPress)return;
             promptPress=false;
-            if(button<2)promptAction(button==0);
-            else if(reviewing()){
-                auto n=session->store.batch.size();
-                reviewIndex=(reviewIndex+(button==2?n-1:1))%n;
-                ui.dirty=true;
-            }
+            promptAction(button==0);
         }
-    }
-    void drawBatch(){
-        const auto& s=session->store;
-        const auto& item=s.batch[reviewIndex];
-        bool confirm=lastStoreState==Store::Confirm;
-        auto count=std::to_wstring(s.batch.size());
-        auto summary=std::to_wstring(s.readyCount)+L" of "+count+L" ready";
-        if(s.updateCount)summary+=L"  ·  "+std::to_wstring(s.updateCount)+L" to update";
-        ui.label(confirm?L"install apps?":L"app installer",15,42,39,ui.ink(),334);
-        ui.label(confirm?summary:s.notice,18,102,17,ui.ink(),324,2);
-        auto status=!item.ready?L"skipped":confirm?(item.update?L"update":L"install"):L"result";
-        ui.label(std::to_wstring(reviewIndex+1)+L" of "+count+L"  ·  "+status,18,161,16,ui.muted(),324);
-        const auto& pkg=item.report.package;
-        ui.label(pkg.empty()?L"Unknown package":pkg,18,190,16,ui.highlight(),324,5);
-        auto detail=item.detail;
-        if(detail.empty()&&confirm)detail=item.report.title;
-        ui.label(detail,18,305,16,ui.ink(),324,confirm?3:6);
-        if(confirm){
-            ui.label(L"Only install trusted apps. Apps share files and permissions. Update signers are not checked.",18,ui.height-222,15,ui.muted(),324,4);
-            command(L"install all",18,ui.height-77,156,true);
-            command(L"cancel",186,ui.height-77,156);
-        }else command(L"done",18,ui.height-77,324);
-        command(L"previous",18,ui.height-137,156);
-        command(L"next",186,ui.height-137,156);
     }
     void drawPrompt(){
         auto& s=session->store;
@@ -145,8 +122,6 @@
                      L"The app hasn’t drawn its first screen yet. Wait a little longer or close Megler.",18,198,20,ui.ink(),322,7);
             command(L"wait",18,ui.height-77,156);
             command(L"close",186,ui.height-77,156);
-        }else if(reviewing()){
-            drawBatch();
         }else if(lastStoreState==Store::Confirm){
             ui.label(s.update?L"update app?":L"install app?",15,45,43,ui.ink());
             ui.label(s.candidate.package,18,116,18,ui.highlight(),324,5);

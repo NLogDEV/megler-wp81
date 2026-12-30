@@ -7,8 +7,7 @@ extern "C" bool mg_png_decode_bgra(const void*, size_t, void*, int, int, int);
 extern "C" uint8_t* mg_png_encode(const uint8_t*, int, int, size_t*);
 struct Entry {
     wstring path, id, title, subtitle;
-    std::vector<BYTE> pixels;
-    ComPtr<ID2D1Bitmap> icon;
+    DWORD iconBytes = 0;
     bool demo = false,store=false;
     string line;
     wstring splits() const {return store?path+L".splits":L"";}
@@ -49,7 +48,13 @@ struct Entry {
     }
     void load() {
         auto label = read(cache(L".name"), 2048);
-        auto png = read(cache(L".png"), 128 << 10);
+        // Only the visible XAML rows request decoded images. The tile
+        // and Android package index still use the same cached PNG files.
+        WIN32_FILE_ATTRIBUTE_DATA icon{};
+        if (GetFileAttributesExW(cache(L".png").c_str(), GetFileExInfoStandard, &icon)
+            && !(icon.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+            && !icon.nFileSizeHigh && icon.nFileSizeLow && icon.nFileSizeLow <= (128u << 10))
+            iconBytes = icon.nFileSizeLow;
         auto metadata=read(cache(L".pkg"),8192);
         if(!metadata.empty())line.assign(metadata.begin(),metadata.end());
         if (label.empty()||line.empty()) {
@@ -77,7 +82,7 @@ struct Entry {
                     size_t length = 0;
                     auto encoded = mg_png_encode(rgba.data(),150,150,&length);
                     if (encoded && save(cache(L".png"), encoded, DWORD(length)))
-                        png.assign(encoded,encoded+length);
+                        iconBytes = DWORD(length);
                     megler_free(encoded);
                 }
             }
@@ -88,10 +93,6 @@ struct Entry {
             label.push_back(0);
             auto name = wide((char*)label.data());
             if (!name.empty()) title = name;
-        }
-        if (!png.empty()) {
-            pixels.resize(64*64*4);
-            if (!mg_png_decode_bgra(png.data(), png.size(), pixels.data(), 64,64,256)) pixels.clear();
         }
     }
 };
@@ -125,6 +126,22 @@ struct Catalog {
         if (!catalog.startupRoot.empty()) {
             clearDexFiles(catalog.startupRoot, L"");
             catalog.startupRoot.clear();
+        }
+        WIN32_FIND_DATAW info{};
+        HANDLE it = FindFirstFileExW((catalog.storeRoot + L"\\*.apk").c_str(), FindExInfoBasic, &info, FindExSearchNameMatch, nullptr, 0);
+        if (it != INVALID_HANDLE_VALUE) {
+            do {
+                if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+                wstring name = info.cFileName;
+                if (name.size() < 5 || _wcsicmp(name.c_str()+name.size()-4, L".apk")) continue;
+                Entry e;
+                e.id = Entry::tileId(name, info);
+                e.path = catalog.storeRoot + L"\\" + name;
+                e.title = name.substr(0, name.size()-4);
+                e.subtitle = name;
+                items.push_back(std::move(e));
+            } while (FindNextFileW(it, &info));
+            FindClose(it);
         }
         scanStore(catalog.storeRoot,items);
         HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);

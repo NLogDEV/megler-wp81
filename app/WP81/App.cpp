@@ -1,5 +1,5 @@
-// A Windows Phone 8.1 CoreApplication. Keep WinRT at the ABI boundary so the
-// launcher does not depend on the Windows 10 C++/WinRT projection or XAML.
+// Native Windows Phone 8.1 XAML at the WinRT ABI. The Android session
+// renders directly into a SwapChainPanel and never builds a XAML view tree.
 #include "Keyboard.h"
 #include "PhoneSession.h"
 extern "C" unsigned mg_wp81_input_polls(void);
@@ -56,6 +56,11 @@ using std::string;
 
 #define CHECK(call) do { HRESULT hr_ = (call); if (FAILED(hr_)) return hr_; } while (0)
 #define HS(literal) HStringReference(literal).Get()
+}
+
+#include "Xaml.h"
+
+namespace phone {
 
 static string utf8(const wstring& in) {
     int n = WideCharToMultiByte(CP_UTF8, 0, in.data(), int(in.size()), nullptr, 0, nullptr, nullptr);
@@ -358,9 +363,27 @@ struct Session {
     }
 };
 
-class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOriginateError>, C::IFrameworkView> {
-    InspectableClass(L"Megler.Phone.View", BaseTrust)
+class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOriginateError>, X::IApplicationOverrides, ComposableBase<X::IApplicationFactory>> {
+    InspectableClass(L"Megler.Phone.App", BaseTrust)
+    // During CreateInstance, the XAML factory may probe the outer object.
+    // WRL's ComposableBase would forward unknown IIDs through a null inner.
+    bool composed = false;
+    HRESULT CustomQueryInterface(REFIID iid, void** result, bool* handled) {
+        *handled = false;
+        if (composed || iid == __uuidof(IUnknown) || iid == __uuidof(IInspectable) ||
+            iid == __uuidof(IWeakReferenceSource) || iid == __uuidof(X::IApplicationOverrides))
+            return S_OK;
+        *result = nullptr;
+        *handled = true;
+        return E_NOINTERFACE;
+    }
     ComPtr<U::ICoreWindow> window;
+    ComPtr<X::IWindow> xamlWindow;
+    ComPtr<X::IDispatcherTimer> timer;
+    ComPtr<ISwapChainPanelNative> panel;
+    bool tracking = false;
+    UINT32 finger = 0;
+    float downX = 0, downY = 0;
     ComPtr<C::ICoreApplication> app;
     ComPtr<S::IStorageFolder> local;
     ComPtr<B::IHardwareButtonsStatics> buttons;
@@ -464,8 +487,9 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         }
     }
 #include "Import.inl"
+#include "NativeLauncher.inl"
     HRESULT activation(A::Activation::IActivatedEventArgs* args) {
-        CHECK(window->Activate());
+        CHECK(xamlWindow->Activate());
         visible = true;
         ui.dirty = true;
         ComPtr<A::Activation::IFileOpenPickerContinuationEventArgs> picked;
@@ -554,14 +578,14 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 if(d.removed)catalog.items.erase(catalog.items.begin()+d.index);
                 state=Ready;details=confirming=false;
                 message=d.result;noticeUntil=GetTickCount64()+5500;
-                scroll=std::min(scroll,limitScroll());ui.dirty=true;
+                invalidateLibrary();ui.dirty=true;
                 openTile();return;
             }
             if (state == Scanning) {
                 state = Ready;
                 for (size_t i=3; i<catalog.items.size(); ++i)
                     if (catalog.items[i].path == imported) {
-                        scroll = std::min(float(i-3)*row, limitScroll());
+                        scrollTo = i;
                         message = L"Added " + catalog.items[i].title;
                     }
                 imported.clear();
@@ -588,16 +612,12 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                     return;
                 }
                 if (!pendingTile.empty()){openTile();return;}
-                if (ui.widthPx != renderWidth) {
-                    for (auto& entry : catalog.items) entry.icon.Reset();
-                    ui.widthPx = renderWidth;
-                    if (FAILED(ui.create(window.Get()))) {
-                        ui.widthPx = 480;
-                        if (FAILED(ui.create(window.Get()))) { closed = true; return; }
-                        message = L"Native resolution unavailable. Turn it off in Graphics.";
-                        ui.dirty = true;
-                        return;
-                    }
+                HRESULT hr = attachPlayer();
+                if (FAILED(hr)) {
+                    nativeError("attach player", hr);
+                    message = L"Could not prepare the display. Try standard resolution.";
+                    ui.dirty = true;
+                    return;
                 }
                 session->width = ui.widthPx;
                 session->height = ui.heightPx;
@@ -607,7 +627,12 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 start(Starting, Session::launch);
                 // The guest owns its APK path and report. There is no return to
                 // the library in this process once launching has succeeded.
-                if (state == Starting) std::vector<Entry>().swap(catalog.items);
+                if (state == Starting) {
+                    releaseLauncher();
+                    std::vector<Entry>().swap(catalog.items);
+                } else {
+                    detachPlayer();
+                }
                 return;
             }
             if (state == Starting) {
@@ -750,10 +775,9 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
     void rebuildDisplay(HRESULT failure) {
         if (FAILED(failure) && ui.deviceLock)
             megler::app::GfxHost::shared().deviceFailed("phone present", failure, ui.device.Get());
-        if (state == Ready) for (auto& e : catalog.items) e.icon.Reset();
-        HRESULT hr = ui.create(window.Get());
+        HRESULT hr = ui.create(window.Get(), panel.Get());
         if (FAILED(hr)) {
-            // A CoreWindow may still be releasing the retired chain.
+            // The XAML compositor may still be releasing the retired chain.
             logLine(MEGLER_LOG_WARN, "phone: retrying display creation", nullptr);
             if (++rebuildFailures >= 5) closed = true;
             rebuildAt = GetTickCount64() + 50 * rebuildFailures;
@@ -811,10 +835,9 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         }
         ui.target->BeginDraw();
         ui.target->Clear(D2D1::ColorF(ui.paper()));
-        if (state == Ready) drawLibrary();
-        else {
+        {
             ui.label(L"MEGLER",18,24,15,ui.ink());
-            ui.label(L"0.2.0.17",253,24,14,ui.muted(),90);
+            ui.label(L"0.2.0.18",253,24,14,ui.muted(),90);
             if(modal())drawPrompt();
             else if(active()&&watchdog.seen&&!ui.frames)ui.label(L"Waiting for the app…",18,140,24,ui.ink());
             else if (state == Finished || showingStartup) {
@@ -831,9 +854,6 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 if (network.access == MEGLER_NETWORK_NONE) ui.label(L"Offline",250,210,17,ui.muted(),90);
                 if (elapsed >= 10 && method[0]) ui.label(wide(method),18,252,16,ui.muted(),324,12);
                 if (sampled) command(L"startup details",18,ui.height-77,324);
-            } else {
-                ui.label(state==Deleting ? L"Removing app…" : state == Scanning ? L"Loading apps…" : state == Copying ? copyProgress() : (state == Checking || state == Inspecting) ? L"Reading APK…" :
-                         L"Starting app…", 20, 160, 20, ui.ink());
             }
         }
         HRESULT hr = ui.present();
@@ -916,6 +936,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         if (phase >= 2) f.active = false;
     }
     HRESULT pointer(U::IPointerEventArgs* args, int phase) {
+        if (!panel) return S_OK;
         ComPtr<W::UI::Input::IPointerPoint> p;
         CHECK(args->get_CurrentPoint(&p));
         F::Point pos{};
@@ -934,8 +955,6 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             p->get_Timestamp(&stamp);
             if(phase==0&&!session->keyboard.visible)watchdog.input(GetTickCount64(),mg_wp81_input_polls());
             input(args, phase, id, stamp, pos, bounds);
-        } else if (state == Ready) {
-            libraryInput(phase,id,x,y);
         }
         return S_OK;
     }
@@ -954,6 +973,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 boolean shown = false;
                 e->get_Visible(&shown);
                 visible = shown;
+                schedule(shown ? 1 : 0);
                 watchdog.reset(GetTickCount64());
                 if (shown && canRun) ui.readTheme();
                 if (!shown) { tracking = false; ui.retries = 0; }
@@ -966,10 +986,11 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 return S_OK;
             }).Get(), &t));
         CHECK(window->add_Closed(Callback<F::ITypedEventHandler<U::CoreWindow*, U::CoreWindowEventArgs*>>(
-            [this](U::ICoreWindow*, U::ICoreWindowEventArgs*) -> HRESULT { closed = true; return S_OK; }).Get(), &t));
+            [this](U::ICoreWindow*, U::ICoreWindowEventArgs*) -> HRESULT { closed = true; shutdown(); return S_OK; }).Get(), &t));
         CHECK(RoGetActivationFactory(HS(L"Windows.Phone.UI.Input.HardwareButtons"), IID_PPV_ARGS(&buttons)));
         CHECK(buttons->add_BackPressed(Callback<F::IEventHandler<B::BackPressedEventArgs*>>(
             [this](IInspectable*, B::IBackPressedEventArgs* e) -> HRESULT {
+                schedule(1);
                 if (tileOp||state==Deleting) return e->put_Handled(true);
                 if(modal()){promptAction(watchdog.alert);return e->put_Handled(true);}
                 if (showingStartup) {
@@ -977,7 +998,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                     return e->put_Handled(true);
                 }
                 if (state == Ready && page != Page::Library) {
-                    settingsBack();
+                    leaveSettings();
                     return e->put_Handled(true);
                 }
                 if (state == Ready && details) {
@@ -1002,18 +1023,13 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             }).Get(), &t));
         return S_OK;
     }
-public:
-    HRESULT STDMETHODCALLTYPE Initialize(C::ICoreApplicationView* view) override {
+    HRESULT listenApp() {
         EventRegistrationToken t{};
         CHECK(RoGetActivationFactory(HS(L"Windows.ApplicationModel.Core.CoreApplication"), IID_PPV_ARGS(&app)));
-        CHECK(view->add_Activated(Callback<F::ITypedEventHandler<C::CoreApplicationView*, A::Activation::IActivatedEventArgs*>>(
-            [this](C::ICoreApplicationView*, A::Activation::IActivatedEventArgs* args) -> HRESULT {
-                if (FAILED(activation(args))) { message = L"Could not open that APK."; ui.dirty = true; }
-                return S_OK;
-            }).Get(), &t));
         CHECK(app->add_Suspending(Callback<F::IEventHandler<A::SuspendingEventArgs*>>(
             [this](IInspectable*, A::ISuspendingEventArgs*) -> HRESULT {
                 suspended = true;
+                schedule(0);
                 if (state == Playing) {
                     cancelTouches();
                     megler_set_paused(true);
@@ -1028,6 +1044,7 @@ public:
         return app->add_Resuming(Callback<F::IEventHandler<IInspectable*>>(
             [this](IInspectable*, IInspectable*) -> HRESULT {
                 suspended = false;
+                schedule(1);
                 watchdog.reset(GetTickCount64());
                 if (canRun) ui.readTheme();
                 if (active()) device.sample();
@@ -1041,63 +1058,18 @@ public:
                 return S_OK;
             }).Get(), &t);
     }
-    HRESULT STDMETHODCALLTYPE SetWindow(U::ICoreWindow* w) override {
-        window = w;
-        CHECK(ui.create(w));
-        CHECK(listen());
-        return setup();
-    }
-    HRESULT STDMETHODCALLTYPE Load(HSTRING) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE Run() override {
-        ComPtr<U::ICoreDispatcher> dispatcher;
-        CHECK(window->get_Dispatcher(&dispatcher));
-        while (!closed) {
-            CHECK(dispatcher->ProcessEvents(visible && !suspended ? U::CoreProcessEventsOption_ProcessAllIfPresent :
-                                                      U::CoreProcessEventsOption_ProcessOneAndAllPending));
-            if (!visible || suspended || closed) continue;
-            if (rebuildAt || ui.needsRebuild()) {
-                if (GetTickCount64() < rebuildAt) Sleep(10);
-                else rebuildDisplay(S_OK);
-                continue;
-            }
-            if (ui.retries) {
-                Sleep(presentDelay(ui.retries));
-                // The last flip was not accepted. Replace it only with a
-                // complete game picture. Keep menu and dialog draws intact.
-                if (state == Playing && ui.frames && !modal() && !showingStartup && Output::frameReady()) {
-                    tick();
-                    paint();
-                    continue;
-                }
-                HRESULT hr = state == Playing ? presentGame(true) : ui.submit();
-                if (FAILED(hr)) rebuildDisplay(hr);
-                continue;
-            }
-            tick();
-            if (ui.dirty) paint();
-            else if (state == Playing) Output::waitFrame();
-            else Sleep(25);
-        }
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE Uninitialize() override {
-        network.stop();
-        if (initialized && megler_running()) megler_stop();
-        if (logFile != INVALID_HANDLE_VALUE) FlushFileBuffers(logFile);
-        return S_OK;
-    }
+#include "XamlHost.inl"
 };
-class Source final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOriginateError>, C::IFrameworkViewSource> {
-    InspectableClass(L"Megler.Phone.App", BaseTrust)
-public:
-    HRESULT STDMETHODCALLTYPE CreateView(C::IFrameworkView** view) override {
-        return Make<View>().CopyTo(view);
-    }
-};
+
 int run() {
-    ComPtr<C::ICoreApplication> app;
-    CHECK(RoGetActivationFactory(HS(L"Windows.ApplicationModel.Core.CoreApplication"), IID_PPV_ARGS(&app)));
-    return app->Run(Make<Source>().Get());
+    ComPtr<X::IApplicationStatics> application;
+    CHECK(RoGetActivationFactory(HS(L"Windows.UI.Xaml.Application"), IID_PPV_ARGS(&application)));
+    ComPtr<View> view;
+    return application->Start(Callback<X::IApplicationInitializationCallback>(
+        [&view](X::IApplicationInitializationCallbackParams*) -> HRESULT {
+            view = Make<View>();
+            return view ? view->initialize() : E_OUTOFMEMORY;
+        }).Get());
 }
 }
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {

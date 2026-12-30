@@ -14,6 +14,8 @@
 #include "megler.h"
 #include "PhoneDisplay.h"
 
+struct ISwapChainPanelNative;
+
 namespace phone {
 using Microsoft::WRL::ComPtr;
 using ABI::Windows::UI::Core::ICoreWindow;
@@ -42,14 +44,15 @@ struct Output {
     HRESULT submit();
     void uploadFrame();
     static bool frameReady();
-    static void waitFrame();
+    static void notify(ABI::Windows::UI::Core::ICoreDispatcher*, ABI::Windows::UI::Core::IDispatchedHandler*);
     static void connect(megler_gfx_host& gfx, unsigned (*trim)(unsigned));
-    HRESULT createDevice(ICoreWindow*, bool shared);
+    HRESULT createDevice(ICoreWindow*, ISwapChainPanelNative*, bool shared);
     static void turnTo(int rotation);
     float height = 600;
     int widthPx = 480, heightPx = 800;
     bool dirty = true;
-    HRESULT create(ICoreWindow*);
+    HRESULT create(ICoreWindow*, ISwapChainPanelNative*);
+    HRESULT sizePanel(float width, float height);
     void trim();
     void label(const wstring&, float x, float y, float size, UINT32 rgb, float width = 320, float lines = 1.5f);
     bool night = true;

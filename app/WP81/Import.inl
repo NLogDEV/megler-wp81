@@ -57,7 +57,8 @@
         selection.swap(next);
         importExtensions.swap(extensions);
         state=Copying;
-        tracking=details=confirming=false;
+        page=Page::Library;
+        details=confirming=false;
         ui.dirty=true;
         return S_OK;
     }

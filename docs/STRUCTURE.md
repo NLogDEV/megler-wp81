@@ -8,7 +8,8 @@ Start in [App.cpp](../app/WP81/App.cpp) for the phone UI or [megler.h](../core/i
 
 | Area | Start here |
 | --- | --- |
-| Launcher, installs and updates | [Launcher.inl](../app/WP81/Launcher.inl) draws the library. [Import.inl](../app/WP81/Import.inl) handles the file picker. [ImportCopy.h](../app/WP81/ImportCopy.h) streams selections to private storage. [Store.h](../app/WP81/Store.h) stages and installs packages. |
+| Native launcher | [XAML pages](../app/WP81/xaml) define the controls. [NativeLauncher.inl](../app/WP81/NativeLauncher.inl) handles row recycling and actions. [XamlHost.inl](../app/WP81/XamlHost.inl) owns activation, dispatcher scheduling and the switch to the player. |
+| Library and installs | [Library.h](../app/WP81/Library.h) scans on a worker. [Launcher.inl](../app/WP81/Launcher.inl) handles app and tile actions. [Import.inl](../app/WP81/Import.inl) handles the file picker. [ImportCopy.h](../app/WP81/ImportCopy.h) streams selections to private storage. [Store.h](../app/WP81/Store.h) stages and installs packages. |
 | APKs, splits and bundles | [core/src/apk](../core/src/apk) reads manifests, resources, icons and archives. |
 | Session and Start tiles | [PhoneSession.h](../app/WP81/PhoneSession.h) holds session rules. [SessionUI.inl](../app/WP81/SessionUI.inl) shows the manual close prompt when another app is already running. |
 | Android startup | [mg_run.c](../core/src/run/mg_run.c) selects the driver. [mg_java.c](../core/src/drivers/mg_java.c) loads the phone overrides and starts Java apps. |
@@ -27,7 +28,7 @@ Start in [App.cpp](../app/WP81/App.cpp) for the phone UI or [megler.h](../core/i
 - **Canvas and text** pass through [mg_java_gfx.c](../core/src/drivers/mg_java_gfx.c) to [GfxHost.cpp](../app/Megler/player/GfxHost.cpp) for Direct2D and DirectWrite. Recorded glyphs share small immutable bitmap pages.
 - **OpenGL ES** uses [mg_java_gl.c](../core/src/drivers/mg_java_gl.c) and [mg_egl.c](../core/src/ndk/mg_egl.c). TextureView and SurfaceView can share ANGLE textures. For SurfaceView, the shell combines the last GL frame and Android views on the GPU. Without sharing, [the phone upload callback](../core/include/megler_wp81_graphics.h) copies the completed layer into a reusable GPU bitmap. Managed ES2 can use up to three readback buffers. The core can switch to CPU blending after timing uploads and saving the Android view layer.
 - **Video** uses [MediaHost.cpp](../app/Megler/player/MediaHost.cpp) for MediaPlayer files and [CodecHost.cpp](../app/Megler/player/CodecHost.cpp) for MediaCodec packets. [PhoneVideoBudget.h](../app/WP81/PhoneVideoBudget.h) sets the converted texture limit. [PhoneAvc.h](../app/WP81/PhoneAvc.h) provides the software H.264 fallback. [PhoneAvcRecovery.h](../app/WP81/PhoneAvcRecovery.h) bounds the compressed data retained for recovery if GPU conversion fails.
-- **Display** ends in [Output.cpp](../app/WP81/Output.cpp). Only the view thread presents the swap chain. [PhoneDisplay.h](../app/WP81/PhoneDisplay.h) handles rotation and repairs partial CPU frames. Never assume a newly flipped buffer holds the previous screen.
+- **Display** ends in [Output.cpp](../app/WP81/Output.cpp). A completed picture wakes the XAML dispatcher. Only the view thread presents the SwapChainPanel’s DXGI swap chain. [PhoneDisplay.h](../app/WP81/PhoneDisplay.h) handles rotation and repairs partial CPU frames. Never assume a newly flipped buffer holds the previous screen.
 
 ## What ships
 

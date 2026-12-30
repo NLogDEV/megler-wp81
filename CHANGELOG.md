@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Test build 0.2.0.18
+
+- Use native Windows Phone XAML for the app list, demos, settings, app options and installer.
+- Scan APKs in the background and load icons when their rows appear. Skip unchanged package lists and cached icon copies at launch.
+- Stop polling an idle library. Create the Direct3D display only when an app opens, then release the launcher views. Android frames use a SwapChainPanel.
+
 ### Test build 0.2.0.17
 
 - Keep OpenGL games on shared GPU textures after a late frame query when the device is healthy.

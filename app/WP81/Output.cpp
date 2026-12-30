@@ -1,4 +1,5 @@
 #include "Output.h"
+#include <windows.ui.xaml.media.dxinterop.h>
 #include "../../core/include/megler_wp81_graphics.h"
 #include "player/GfxHost.h"
 #include "PhoneDisplay.h"
@@ -29,18 +30,45 @@ struct DeviceGuard {
     ~DeviceGuard() { if (guard) guard->Leave(); }
 };
 
+// The presenter runs on the XAML dispatcher. Schedule one callback on
+// the empty-to-ready transition. All subsequent frames replace the pending
+// picture until the UI consumes it. The housekeeping timer covers a refused
+// dispatch (for example while suspending).
+namespace Core = ABI::Windows::UI::Core;
+static ComPtr<Core::ICoreDispatcher> dispatcher;
+static ComPtr<Core::IDispatchedHandler> wake;
+
+void Output::notify(Core::ICoreDispatcher* queue, Core::IDispatchedHandler* handler) {
+    AcquireSRWLockExclusive(&lock);
+    dispatcher = queue;
+    wake = handler;
+    ReleaseSRWLockExclusive(&lock);
+}
+
+// Record a complete frame while the producer owns the picture lock.
+// Post only after returning from GfxHost and dropping the lock. RunAsync
+// must never hold up the UI while it is trying to consume this picture.
+static bool postFrame;
 static void publish() {
-    InterlockedExchange(&ready, 1);
-    WakeByAddressSingle((void*)&ready);
+    if (!InterlockedExchange(&ready, 1)) postFrame = true;
+}
+
+static void unlockProducer() {
+    if (!postFrame) {
+        ReleaseSRWLockExclusive(&lock);
+        return;
+    }
+    postFrame = false;
+    auto queue = dispatcher;
+    auto callback = wake;
+    ReleaseSRWLockExclusive(&lock);
+    if (queue && callback) {
+        ComPtr<ABI::Windows::Foundation::IAsyncAction> task;
+        queue->RunAsync(Core::CoreDispatcherPriority_Normal, callback.Get(), &task);
+    }
 }
 
 bool Output::frameReady() { return InterlockedCompareExchange(&ready, 0, 0) != 0; }
-
-void Output::waitFrame() {
-    LONG idle = 0;
-    // Wake immediately on a picture. Bound time away from the input dispatcher.
-    WaitOnAddress(&ready, &idle, sizeof(idle), 5);
-}
 
 // Called by both canvas and GL producers while the frame lock is held.
 // Preserve the complete picture between updates, including across skipped
@@ -64,7 +92,7 @@ static bool canvas(void* user, void* source, int x, int y, int w, int h) {
     AcquireSRWLockExclusive(&lock);
     bool shown = picture && (refresh ? drawCanvas(user,source,0,0,0,0) : drawCanvas(user,source,x,y,w,h));
     if (!shown) refresh = true;
-    ReleaseSRWLockExclusive(&lock);
+    unlockProducer();
     return shown;
 }
 
@@ -74,7 +102,7 @@ static bool layer(void* user, int index, void* handle, int w, int h) {
     AcquireSRWLockExclusive(&lock);
     bool taken = picture && drawLayer(user, index, handle, w, h);
     if (!taken) refresh = true;
-    ReleaseSRWLockExclusive(&lock);
+    unlockProducer();
     return taken;
 }
 
@@ -82,7 +110,7 @@ static bool uploadLayer(int index, const void* pixels, int w, int h, bool bgra) 
     AcquireSRWLockExclusive(&lock);
     bool taken = picture && GfxHost::shared().phoneLayer(index, pixels, w, h, bgra);
     if (!taken) refresh = true;
-    ReleaseSRWLockExclusive(&lock);
+    unlockProducer();
     return taken;
 }
 
@@ -144,21 +172,21 @@ void Output::pixelsPart(void*, const void* src, int w, int h, int stride, int x,
     gpuPending = false;
     refresh = true;
     publish();
-    ReleaseSRWLockExclusive(&lock);
+    unlockProducer();
 }
 
 #define CHECK(call) do { HRESULT hr_ = (call); if (FAILED(hr_)) return hr_; } while (0)
-HRESULT Output::create(ICoreWindow* window) {
+HRESULT Output::create(ICoreWindow* window, ISwapChainPanelNative* panel) {
     // Some Phone drivers can render offscreen but cannot create a
-    // CoreWindow chain on the video device. Retain the dedicated path.
+    // composition chain on the video device. Retain the dedicated path.
     AcquireSRWLockExclusive(&lock);
     picture.Reset();
     resetFrames();
     ReleaseSRWLockExclusive(&lock);
     // A driver may have recovered on the render thread before Present
     // reported a loss. Never bind a new picture to the previous chain.
-    HRESULT result = createDevice(window, true);
-    return SUCCEEDED(result) ? result : createDevice(window, false);
+    HRESULT result = createDevice(window, panel, true);
+    return SUCCEEDED(result) ? result : createDevice(window, panel, false);
 }
 
 bool Output::needsRebuild() const {
@@ -169,7 +197,7 @@ bool Output::needsRebuild() const {
     return gfx.device() && canvasGeneration != gfx.deviceGeneration();
 }
 
-HRESULT Output::createDevice(ICoreWindow* window, bool shared) {
+HRESULT Output::createDevice(ICoreWindow* window, ISwapChainPanelNative* panel, bool shared) {
     const bool previousNight = night;
     const UINT32 previousAccent = accent;
     const int renderWidth = widthPx;
@@ -212,7 +240,7 @@ HRESULT Output::createDevice(ICoreWindow* window, bool shared) {
     desc.Scaling = DXGI_SCALING_STRETCH;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    CHECK(dx->CreateSwapChainForCoreWindow(device.Get(), window, &desc, nullptr, &chain));
+    CHECK(dx->CreateSwapChainForComposition(device.Get(), &desc, nullptr, &chain));
     // Bound queued frames so a swipe is not replayed several refreshes late.
     ComPtr<IDXGIDevice1> pacing;
     if (SUCCEEDED(device.As(&pacing))) pacing->SetMaximumFrameLatency(1);
@@ -246,7 +274,21 @@ HRESULT Output::createDevice(ICoreWindow* window, bool shared) {
             ReleaseSRWLockExclusive(&lock);
         }
     }
-    return S_OK;
+    CHECK(panel->SetSwapChain(chain.Get()));
+    return sizePanel(bounds.Width, bounds.Height);
+}
+
+// A composition chain uses XAML layout units. Its buffer is either 480 px
+// wide or the phone's raw pixel width. The same normalized coordinates are
+// used by View::input, including after rotating the Android surface.
+HRESULT Output::sizePanel(float width, float height) {
+    if (!chain || width <= 0 || height <= 0) return S_FALSE;
+    ComPtr<IDXGISwapChain2> transform;
+    CHECK(chain.As(&transform));
+    DXGI_MATRIX_3X2_F scale{};
+    scale._11 = width / widthPx;
+    scale._22 = height / heightPx;
+    return transform->SetMatrixTransform(&scale);
 }
 
 void Output::trim() {
