@@ -20,50 +20,13 @@ static mg_phone_views phone_views;
 static bool phone_adaptive = true, phone_limit_gl;
 void mg_wp81_limit_gl(bool enabled) { phone_limit_gl = enabled; }
 
-static bool phone_adaptive_gl;
-void mg_wp81_adaptive_gl(bool enabled) { phone_adaptive_gl = enabled; }
-
-/* Keep the controller on the renderer thread across pbuffer changes.
- * Sample work before pacing so a fast frame still shows spare capacity.
- * Ignore isolated stalls and deliberately low-rate renderers. */
-typedef struct {
-    i32 step;
-    unsigned samples, slow, fast, spare_windows;
-} phone_scale;
-
-static void phone_scale_sample(phone_scale *scale, u64 work, i32 short_side)
-{
-    if (!phone_adaptive_gl || phone_limit_gl || short_side <= 480) return;
-    if (!work || work >= 100000000ull) {
-        scale->samples = scale->slow = scale->fast = scale->spare_windows = 0;
-        return;
-    }
-    /* An occasional long frame should not erase a whole sample window.
-       Keep the common 30 fps limiter out of the overload vote. */
-    scale->slow += work > 18000000ull && (work < 31000000ull || work > 36000000ull);
-    scale->fast += work < 14000000ull;
-    if (++scale->samples < 120) return;
-    /* Three eighth-size reductions at most. Require six seconds of
-       headroom to increase quality so borderline scenes don't oscillate. */
-    if (scale->slow >= 84 && scale->step < 3 && short_side * (8 - scale->step) > 480 * 8)
-        ++scale->step;
-    if (scale->step && scale->fast >= 108) {
-        if (++scale->spare_windows == 3) {
-            --scale->step;
-            scale->spare_windows = 0;
-        }
-    } else scale->spare_windows = 0;
-    scale->samples = scale->slow = scale->fast = 0;
-}
-
 /* Only GLSurfaceView has a separate renderer size callback. Preserve
  * Android view coordinates, native EGL windows, video and density. */
-static void phone_render_size(i32 *width, i32 *height, i32 step)
+static void phone_render_size(i32 *width, i32 *height)
 {
     i32 short_side = *width < *height ? *width : *height;
-    if (short_side <= 480 || (!phone_limit_gl && !step)) return;
-    i32 target = phone_limit_gl ? 480 : (short_side * (8 - step) + 4) / 8;
-    if (target < 480) target = 480;
+    if (!phone_limit_gl || short_side <= 480) return;
+    const i32 target = 480;
     *width = (i32)(((i64)*width * target + short_side / 2) / short_side);
     *height = (i32)(((i64)*height * target + short_side / 2) / short_side);
 }
@@ -806,7 +769,7 @@ typedef struct gl_surf {
     bool pbo_disabled;
     int slots, pending;
     u32 fences[3], pbo[3];
-    u64 work_ns, sync_ns, handoff_ns, wake_bias;
+    u64 sync_ns, handoff_ns, wake_bias;
     u64 last_return, pace_start, gap_max, sleep_ns, late_ns, map_ns, submit_ns;
     u32 pace_samples, delayed, deferred, reads, stall_reports;
 #else
@@ -2137,13 +2100,14 @@ u64 mg_java_gl_pace(u64 *due, u64 now)
 #ifdef MG_WP81
     /* The phone presents the latest picture. Bursts after a long frame
        only displace pictures before the UI can present them. Keep the
-       phase through small scheduling jitter. Recover at most a quarter
-       frame on the next turn, and discard a whole missed interval. */
+       phase through timer jitter. Catch up at most one timer tick per
+       turn so a late handoff won't trigger a short frame right after it. */
+    const u64 catchup = 1000000ull;
     if (!*due || now >= *due + 2 * period) {
         *due = now;
     } else {
         *due += period;
-        if (now > *due + period / 4) *due = now - period / 4;
+        if (now > *due + catchup) *due = now - catchup;
     }
 #else
     const u64 late = 100000000ull;
@@ -2170,7 +2134,6 @@ static void pace(gl_surf *s)
 #ifdef MG_WP81
     /* Win32 Sleep rounds up to a millisecond. Target the nearest tick,
        accounting for the time spent releasing EGL. No busy waiting. */
-    s->work_ns = s->last_return ? now - s->last_return : 0;
     if (wait >= 500000 + s->wake_bias) {
         void *paused = mg_egl_turn_pause();
         u64 released = mg_time_monotonic_ns();
@@ -3238,7 +3201,7 @@ void mg_java_gl_window_destroy(void *surface)
  * overlay's): docs/ARCHITECTURE.md, "OpenGL ES from an app's Java".
  */
 #define MAX_GL_THREADS 8
-enum { FRAME_DRAW = 1, FRAME_EXIT = 2, FRAME_NO_SURFACE = 4, FRAME_PAUSED = 8, FRAME_PRESERVE = 16, FRAME_TOUCH = 32 };
+enum { FRAME_DRAW = 1, FRAME_EXIT = 2, FRAME_NO_SURFACE = 4, FRAME_PAUSED = 8, FRAME_PRESERVE = 16 };
 
 typedef struct gl_view {
     mg_jobj *view, *renderer, *gl10, *config;      /* roots of the collector's while the thread runs */
@@ -3312,7 +3275,6 @@ static MG_HOSTCB void gl_main(void *arg)
     /* When a surface that could not be made is asked for again; 0 while there is no such failure. */
     u64 bad_until = 0;
 #ifdef MG_WP81
-    phone_scale scale = {0};
     i32 input_w = 0, input_h = 0;
 #endif
     /* The context was let go of for a surface that could not be made beside it: the one made next flushes what it held away. */
@@ -3377,14 +3339,7 @@ static MG_HOSTCB void gl_main(void *arg)
         sh = (i32)((state >> 16) & 0xFFFF);
 #ifdef MG_WP81
         const i32 source_w = sw, source_h = sh;
-        if (s && (state & FRAME_DRAW) && !(state & FRAME_TOUCH)) {
-            i32 before = scale.step;
-            phone_scale_sample(&scale, s->work_ns, sw < sh ? sw : sh);
-            s->work_ns = 0;
-            if (before != scale.step)
-                mg_info("java: adaptive GL step %d for %dx%d", scale.step, sw, sh);
-        }
-        phone_render_size(&sw, &sh, scale.step);
+        phone_render_size(&sw, &sh);
 #endif
         /* (A renderer that draws when asked is asked once: the frame is owed until it is drawn, on a surface made later too.) */
         if (state & FRAME_DRAW) owed = true;
@@ -3500,7 +3455,7 @@ static MG_HOSTCB void gl_main(void *arg)
         /* The GL callback uses buffer pixels. Android still dispatches
            touch in view coordinates, even if a fixed cap makes two
            successive layouts produce the very same buffer size. */
-        if ((phone_limit_gl || phone_adaptive_gl) &&
+        if (phone_limit_gl &&
             (changed || source_w != input_w || source_h != input_h)) {
             mg_jvalue size[4] = {0};
             size[0].i = source_w;

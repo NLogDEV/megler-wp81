@@ -416,7 +416,13 @@ struct State {
     std::atomic<int> textOutlines{0};
     // Addresses short (trimGraphicsCaches): whether to cut what is kept, and whether it is cut now.
     std::atomic<bool> addressTrim{true};
-    unsigned trimmed = 0;
+    std::atomic<unsigned> trimmed{0};
+    uint32_t largestMb = 0; // statsMutex, refreshed only with the full address scan
+#ifdef MG_WP81
+    uint64_t nextBudgetCheck = 0; // statsMutex
+    std::atomic<uint64_t> oomUntil{0};
+    bool releasedLostCaches = false; // recoverMutex
+#endif
     std::atomic<DWORD> presentThread{0};
     /// Clips found to be one rounded rectangle (clipPath), and the drawings under such clips: with the box alone, filled
     /// through the rectangle (fillThroughRound), with a layer.
@@ -1108,6 +1114,12 @@ bool gpuFailed(const char* what, HRESULT hr, const GpuDevice* on = nullptr) {
         failed(what, hr);
         return false;
     }
+#ifdef MG_WP81
+    // A bitmap allocation may be inside keptMutex. Evict at the next
+    // frame boundary, never recursively from the failing allocation.
+    if (hr == E_OUTOFMEMORY || hr == HRESULT_FROM_WIN32(ERROR_COMMITMENT_LIMIT))
+        G().oomUntil = ticksNow() + msToTicks(3000);
+#endif
     const HRESULT reason = d && d->d3d ? d->d3d->GetDeviceRemovedReason() : S_OK;
     // (Without `on` a result that says a device is gone may be of one lost before: only the device itself says it of itself.)
     if (FAILED(reason) || (on && lossResult(hr))) {
@@ -1309,7 +1321,7 @@ void giveContext(GpuContext* c) {
             if (e)
                 for (UINT32 i = 0, n = e->GetInputCount(); i < n; i++) e->SetInput(i, nullptr);
         std::lock_guard<std::mutex> lock(s.gpuMutex);
-        if (s.freeDev == c->dev && s.freeContexts.size() < 8) {
+        if (s.freeDev == c->dev && s.freeContexts.size() < (phone81 && s.trimmed >= 2 ? 1u : 8u)) {
             s.freeContexts.push_back(c);
             return;
         }
@@ -2052,6 +2064,7 @@ Ref<ID2D1GradientStopCollection> gradientStops(ID2D1RenderTarget* maker, const s
     if (FAILED(*hr)) return Ref<ID2D1GradientStopCollection>();
     std::lock_guard<std::mutex> lock(s.gradientMutex);
     // (An app can make any number of them: the table is not let grow for ever. One in use is held by its brushes.)
+    if (phone81 && s.trimmed >= 2) return made;
     if (s.gradients.size() >= 256) s.gradients.clear();
     s.gradients.emplace(key, made);
     return made;
@@ -3307,6 +3320,7 @@ bool gpuShadowKept(Canvas& cv, Surface& target, const Ink& ink, uint32_t colour,
     std::vector<uint8_t> key;
     int ix = 0, iy = 0, ox = 0, oy = 0, w = 0, h = 0;
     Ref<ID2D1Bitmap1> bm;
+    if (phone81 && s.trimmed) return false;
     if (!cv.gc || !gpuCurrent(cv.gc->dev) || !shadowKey(ink, cv.matrix, colour, sigma, dx, dy, &key, &ix, &iy)) return false;
     const GpuDevice* const dev = cv.gc->dev;
     const uint64_t hash = keyHash(key);
@@ -3369,7 +3383,7 @@ bool gpuShadowKept(Canvas& cv, Surface& target, const Ink& ink, uint32_t colour,
         const uint64_t bytes = uint64_t(w) * uint64_t(h) * 4;
         std::lock_guard<std::mutex> lock(s.shadowMutex);
         // (Kept while its device is the one drawn with: what a loss let go of is not filled again with the lost device's.)
-        if (!gpuCurrent(dev)) return false;
+        if (!gpuCurrent(dev) || (phone81 && s.trimmed)) return false;
         auto old = s.shadows.find(hash);
         if (old != s.shadows.end()) {
             s.shadowBytes -= uint64_t(old->second.w) * uint64_t(old->second.h) * 4;
@@ -3869,7 +3883,7 @@ void sayProfile(double seconds) {
 }
 
 /// Addresses short: what the graphics processor keeps cut, or kept again (below, after the kept bitmaps).
-void trimGraphicsCaches();
+void trimGraphicsCaches(bool scanAddresses);
 
 /// Every 5 s while canvases are flushed: where the drawing's time went since the last line. Direct2D's own drawing
 /// is what remains of the core's "the shell's drawing" after these.
@@ -3877,7 +3891,14 @@ void noteDrawing() {
     State& s = G();
     const uint64_t now = ticksNow();
     std::lock_guard<std::mutex> lock(s.statsMutex);
-    if (s.statsAt && ticksToMs(now - s.statsAt) < 5000.0) return;
+    const bool report = !s.statsAt || ticksToMs(now - s.statsAt) >= 5000.0;
+#ifdef MG_WP81
+    if (now >= s.nextBudgetCheck || (s.trimmed < 3 && now < s.oomUntil)) {
+        s.nextBudgetCheck = now + msToTicks(250);
+        if (!report) trimGraphicsCaches(false);
+    }
+#endif
+    if (!report) return;
     State::Totals t;
     t.sessions = s.sessions;
     t.direct = s.direct;
@@ -4031,7 +4052,7 @@ void noteDrawing() {
     s.statsLast = t;
     s.statsAt = now;
     // (And whether what the graphics processor keeps is to be cut for the addresses, or kept again.)
-    trimGraphicsCaches();
+    trimGraphicsCaches(true);
 }
 
 void flush(void*, void* canvas) {
@@ -4210,6 +4231,8 @@ struct Composition {
         void* last = nullptr;        // the handle of the frame before
 #ifdef MG_WP81
         bool sampling = false;
+        Ref<ID3D11Query> sampled;
+        bool fenced = false;
 #endif
         bool noDirect = false;       // a texture could not be drawn from as it is: copied from then on
     };
@@ -4827,6 +4850,33 @@ bool showStraight(const GfxHost::Window& window) {
     return true;
 }
 
+#ifdef MG_WP81
+// End the read immediately after composition, before the UI queues its
+// copy and Present. A retained overlay can sample the same texture again.
+// Mark every such read under the composition lock, even without a GL swap.
+void fenceSamples(Composition& c) {
+    Ref<ID3D11DeviceContext> context;
+    GfxHost& host = GfxHost::shared();
+    for (auto& layer : c.layers) {
+        if (!layer.sampling) continue;
+        if (!layer.sampled) {
+            D3D11_QUERY_DESC query = {D3D11_QUERY_EVENT, 0};
+            if (FAILED(c.dev->d3d->CreateQuery(&query, layer.sampled.put()))) continue;
+        }
+        if (!context) {
+            c.dev->d3d->GetImmediateContext(context.put());
+            host.lockDevice();
+        }
+        context->End(layer.sampled.get());
+        layer.fenced = true;
+    }
+    if (context) {
+        context->Flush();
+        host.unlockDevice();
+    }
+}
+#endif
+
 /// With the composition's lock held: the window shown again, `part` of it
 /// composed (all of it on a texture or a canvas not composed into before).
 bool showComposed(Box part, bool fresh) {
@@ -4838,6 +4888,10 @@ bool showComposed(Box part, bool fresh) {
         window = s.window;
     }
     if (!window.target || !window.show || !c.views || !c.dev) return false;
+#ifdef MG_WP81
+    // Fall back to a fresh fence at handoff if composition fails.
+    for (auto& layer : c.layers) layer.fenced = false;
+#endif
     if (showStraight(window)) return true;
     if (c.straight) {
         c.straight = false;
@@ -4872,6 +4926,9 @@ bool showComposed(Box part, bool fresh) {
     part.include(c.pending);
     c.pending = Box();
     if (!composeWindow(onto.get(), part, window)) return false;
+#ifdef MG_WP81
+    fenceSamples(c);
+#endif
 #if MG_MOBILE_GRAPHICS
     window.show(window.user);
 #else
@@ -4997,19 +5054,26 @@ bool takeFrame(const GpuDevice* d, Composition::Layer& l, void* handle, int widt
         Ref<ID3D11DeviceContext> context;
         d->d3d->GetImmediateContext(context.put());
         GfxHost& host = GfxHost::shared();
-        host.lockDevice();
-        context->End(copied.get());
-        context->Flush();
-        host.unlockDevice();
+        ID3D11Query* done = l.fenced ? l.sampled.get() : copied.get();
+        if (!done) return false;
+        if (!l.fenced) {
+            host.lockDevice();
+            context->End(done);
+            context->Flush();
+            host.unlockDevice();
+        }
         const auto start = ticksNow();
         for (;;) {
             host.lockDevice();
-            HRESULT status = context->GetData(copied.get(), nullptr, 0, 0);
+            HRESULT status = context->GetData(done, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
             host.unlockDevice();
             if (status == S_OK) break;
-            if (status != S_FALSE || ticksToMs(ticksNow() - start) > 100) return false;
-            SwitchToThread();
+            const double elapsed = ticksToMs(ticksNow() - start);
+            if (status != S_FALSE || elapsed > 100) return false;
+            if (elapsed < 0.25) SwitchToThread();
+            else Sleep(1);
         }
+        l.fenced = false;
         l.sampling = false;
         // The last direct handle need not match the cached copy source.
         // Force selection of a fresh source if we go back to copying.
@@ -6595,6 +6659,24 @@ uint32_t largestFreeMb() {
     return uint32_t(largest >> 20);
 }
 
+uint64_t textureBudget(unsigned pressure) {
+    if (pressure >= 3) return 256u << 10;
+    if (pressure == 2) return 1u << 20;
+    return pressure ? trimmedTextures : keptBudget;
+}
+
+#ifdef MG_WP81
+unsigned phonePressure(State& s) {
+    if (ticksNow() < s.oomUntil) return 3;
+    unsigned (*measure)(unsigned);
+    {
+        std::lock_guard<std::mutex> lock(s.windowMutex);
+        measure = s.window.phoneTrim;
+    }
+    return measure ? measure(s.trimmed.load()) : 0;
+}
+#endif
+
 /*
  * Addresses short. Qualcomm's Direct3D driver maps the graphics processor's memory into the process, write-combined, in
  * blocks of 32 MB that it makes as the memory in use grows and never gives back: Facebook on the HP Elite x3 (0.1.0.950)
@@ -6608,28 +6690,28 @@ uint32_t largestFreeMb() {
  * (noteDrawing). On WP8.1 the process budget can be tighter than the address
  * space, so the phone can also request a trim. The flag no-gpu-trim disables both.
  */
-void trimGraphicsCaches() {
+void trimGraphicsCaches(bool scanAddresses) {
     State& s = G();
     if (sizeof(void*) != 4 || !s.addressTrim.load(std::memory_order_relaxed)) return;
     GpuDevice* d = gpuDev();
     if (!d || gpuGone()) return;
-    const uint32_t largest = largestFreeMb();
+    if (scanAddresses) s.largestMb = largestFreeMb();
+    const uint32_t largest = s.largestMb;
     unsigned pressure = largest < (s.trimmed ? 128u : 32u);
 #ifdef MG_WP81
-    unsigned (*phoneTrim)(unsigned);
-    {
-        std::lock_guard<std::mutex> lock(s.windowMutex);
-        phoneTrim = s.window.phoneTrim;
-    }
-    if (phoneTrim) pressure = std::max(pressure, phoneTrim(s.trimmed));
+    pressure = std::max(pressure, phonePressure(s));
 #endif
     if (pressure && pressure != s.trimmed) {
-        const uint64_t bitmapLimit = pressure == 2 ? (2ull << 20) : trimmedBudget;
-        const uint64_t textureLimit = pressure == 2 ? (1ull << 20) : trimmedTextures;
+        const uint64_t bitmapLimit = pressure >= 3 ? 0 : pressure == 2 ? (2ull << 20) : trimmedBudget;
+        const uint64_t textureLimit = textureBudget(pressure);
         uint64_t keptWas, spare;
         {
             std::lock_guard<std::mutex> lock(s.gpuMutex);
             s.trimmed = pressure;
+            if (pressure >= 2) {
+                for (GpuContext* c : s.freeContexts) delete c;
+                s.freeContexts.clear();
+            }
             spare = s.freeBytes;
             s.freeTargets.clear();
             s.freeReadables.clear();
@@ -6641,13 +6723,22 @@ void trimGraphicsCaches() {
             keptBudgetNow.store(bitmapLimit, std::memory_order_relaxed);
             makeRoomForKept(0);
         }
+        if (phone81) {
+            std::lock_guard<std::mutex> lock(s.shadowMutex);
+            s.shadows.clear();
+            s.shadowBytes = 0;
+        }
+        if (pressure >= 2) {
+            std::lock_guard<std::mutex> lock(s.gradientMutex);
+            s.gradients.clear();
+        }
         if (d->d2dDevice) {
             d->d2dDevice->SetMaximumTextureMemory(textureLimit);
             d->d2dDevice->ClearResources(0);
         }
         say("memory pressure (the largest free stretch %u MB): what the graphics processor keeps for use again is cut -- the kept bitmaps "
-            "%.1f MB to %u at most, Direct2D's own textures to %u MB, %.1f MB of spare canvases' bitmaps let go of "
-            "(the flag no-gpu-trim keeps them)", unsigned(largest), double(keptWas) / 1048576.0, unsigned(bitmapLimit >> 20), unsigned(textureLimit >> 20),
+            "%.1f MB to %u at most, Direct2D's own textures to %u KB, %.1f MB of spare canvases' bitmaps let go of "
+            "(the flag no-gpu-trim keeps them)", unsigned(largest), double(keptWas) / 1048576.0, unsigned(bitmapLimit >> 20), unsigned(textureLimit >> 10),
             double(spare) / 1048576.0);
     } else if (s.trimmed && !pressure) {
         {
@@ -6676,7 +6767,7 @@ Ref<ID2D1Bitmap1> keptTinted(const GpuDevice* d, const megler_gfx_image& image, 
     State::TintKey key = {image.id, paint.filter_color, paint.filter_mode, paint.color >> 24};
     std::lock_guard<std::mutex> lock(s.keptMutex);
     // (Kept, and found, while `d` is the device drawn with: what a loss let go of is not filled again with the lost device's.)
-    if (!gpuCurrent(d)) return out;
+    if (!gpuCurrent(d) || (phone81 && bytes > keptBudgetNow.load() / 8)) return out;
     auto found = s.tinted.find(key);
     if (found != s.tinted.end()) {
         if (found->second.version == image.version && found->second.dev == d) {
@@ -6732,7 +6823,7 @@ Ref<ID2D1Bitmap1> keptBitmap(const GpuDevice* d, const megler_gfx_image& image) 
         return out;
     std::lock_guard<std::mutex> lock(s.keptMutex);
     // (Kept, and found, while `d` is the device drawn with: what a loss let go of is not filled again with the lost device's.)
-    if (!gpuCurrent(d)) return out;
+    if (!gpuCurrent(d) || (phone81 && bytes > keptBudgetNow.load() / 2)) return out;
     auto found = s.kept.find(image.id);
     if (found != s.kept.end()) {
         if (found->second.version == image.version && found->second.dev == d) {
@@ -9204,7 +9295,7 @@ GpuDevice* makeGpuDevice(std::string* why) {
     // of it in use and no 16 MB stretch of addresses left (package 540). 48 MB is a screen of 1440x2560 three times over.
     const UINT64 kept = d->d2dDevice->GetMaximumTextureMemory();
     // (A device made again after a loss while the addresses run short keeps as little as the one before: trimGraphicsCaches.)
-    const uint64_t textureLimit = s.trimmed == 2 ? (1ull << 20) : s.trimmed ? trimmedTextures : keptBudget;
+    const uint64_t textureLimit = textureBudget(s.trimmed.load());
     d->d2dDevice->SetMaximumTextureMemory(textureLimit);
     if (!s.dev.load()) {
         const uint32_t combinedMbAfter = combinedMb(&combinedAfter);
@@ -9247,43 +9338,14 @@ bool startGpu() {
     return true;
 }
 
-/// With recoverMutex held, the device lost and its wait over: a new device
-/// made and drawn with, what was kept of the lost one let go of; or, where
-/// none can be made, the next try put off as a loss in a row is (deviceLost).
-void recoverGpu() {
+void replaceGpuCaches(GpuDevice* d) {
     State& s = G();
-    GpuDevice* old = s.dev.load();
-    const uint64_t from = ticksNow();
-    std::string why;
-    GpuDevice* d = makeGpuDevice(&why);
-    if (!d) {
-        // (Counted as a loss in a row: the waits grow, and the tries end.)
-        std::lock_guard<std::mutex> lock(s.lossMutex);
-        s.lostInRow++;
-        const int tries = int(sizeof(recoveryWaits) / sizeof(recoveryWaits[0]));
-        if (s.lostInRow > tries) {
-            s.gaveUp = true;
-            say("%s, the %s try in a row: from now on everything is drawn in memory, for the rest of the app's run", why.c_str(), ordinal(s.lostInRow - 1).c_str());
-            return;
-        }
-        const uint64_t waitMs = uint64_t(recoveryWaits[s.lostInRow - 1]) * s.recoveryUnitMs;
-        s.recoverAt = ticksNow() + msToTicks(waitMs);
-        say("%s: everything is still drawn in memory; a new device is tried again in %.1f s", why.c_str(), double(waitMs) / 1000.0);
-        return;
-    }
-    d->generation = (old ? old->generation : 0) + 1;
-    double afterLoss = 0;
-    {
-        std::lock_guard<std::mutex> lock(s.lossMutex);
-        s.recoveries++;
-        afterLoss = s.lostAtTicks ? ticksToMs(from - s.lostAtTicks) / 1000.0 : 0.0;
-    }
     // The new device is drawn with from now on; what was kept on the lost one goes, each table under its own lock, so that
     // nothing of the lost device's is put back after (each puts in only what is of the device drawn with: gpuCurrent).
     // The composition, the native window and the pictures kept for views let go of theirs as they are next used (compositionOn).
     {
         std::lock_guard<std::mutex> lock(s.gpuMutex);
-        s.dev.store(d, std::memory_order_release);
+        if (d) s.dev.store(d, std::memory_order_release);
         for (GpuContext* c : s.freeContexts) delete c;
         s.freeContexts.clear();
         s.freeTargets.clear();
@@ -9316,6 +9378,40 @@ void recoverGpu() {
         s.backDev = nullptr;
         s.windowCanvas = 0;
     }
+}
+
+/// With recoverMutex held, the device lost and its wait over: a new device
+/// made and drawn with, what was kept of the lost one let go of; or, where
+/// none can be made, the next try put off as a loss in a row is (deviceLost).
+void recoverGpu() {
+    State& s = G();
+    GpuDevice* old = s.dev.load();
+    const uint64_t from = ticksNow();
+    std::string why;
+    GpuDevice* d = makeGpuDevice(&why);
+    if (!d) {
+        // (Counted as a loss in a row: the waits grow, and the tries end.)
+        std::lock_guard<std::mutex> lock(s.lossMutex);
+        s.lostInRow++;
+        const int tries = int(sizeof(recoveryWaits) / sizeof(recoveryWaits[0]));
+        if (s.lostInRow > tries) {
+            s.gaveUp = true;
+            say("%s, the %s try in a row: from now on everything is drawn in memory, for the rest of the app's run", why.c_str(), ordinal(s.lostInRow - 1).c_str());
+            return;
+        }
+        const uint64_t waitMs = uint64_t(recoveryWaits[s.lostInRow - 1]) * s.recoveryUnitMs;
+        s.recoverAt = ticksNow() + msToTicks(waitMs);
+        say("%s: everything is still drawn in memory; a new device is tried again in %.1f s", why.c_str(), double(waitMs) / 1000.0);
+        return;
+    }
+    d->generation = (old ? old->generation : 0) + 1;
+    double afterLoss = 0;
+    {
+        std::lock_guard<std::mutex> lock(s.lossMutex);
+        s.recoveries++;
+        afterLoss = s.lostAtTicks ? ticksToMs(from - s.lostAtTicks) / 1000.0 : 0.0;
+    }
+    replaceGpuCaches(d);
     // The lost one is kept (a thread may be in a call with it), Direct2D's own textures of it let go of.
     if (old) {
         if (old->d2dDevice) old->d2dDevice->ClearResources(0);
@@ -9335,7 +9431,24 @@ void maybeRecover() {
     if (!lock.owns_lock()) return;
     if (!s.gpuLost.load() || s.gaveUp.load() || ticksNow() < s.recoverAt.load()) return;
     GFX_TRY {
+#ifdef MG_WP81
+        // A replacement can cost another screenful of textures. Reclaim
+        // the old cache first and don't spend a retry while commit is low.
+        if (!s.releasedLostCaches) {
+            replaceGpuCaches(nullptr);
+            GpuDevice* old = gpuDev();
+            if (old && old->d2dDevice) old->d2dDevice->ClearResources(0);
+            s.releasedLostCaches = true;
+        }
+        if (phonePressure(s) >= 3) {
+            s.recoverAt = ticksNow() + msToTicks(2000);
+            return;
+        }
+#endif
         recoverGpu();
+#ifdef MG_WP81
+        if (!s.gpuLost.load()) s.releasedLostCaches = false;
+#endif
     } GFX_CATCH(...) {
         note("recover-exception", "making a new device of the graphics processor's ended in an exception: everything is drawn in memory (said once)");
         s.gaveUp = true;

@@ -97,17 +97,7 @@ def message_queue(src):
 
 def gl_surface(src):
     src = once(src, '.field private volatile surfaceH:I', '''.field private volatile surfaceH:I
-.field private volatile phoneScale:Landroid/graphics/Matrix;
-.field private volatile phoneTouch:Z''')
-    # Reserve bit 5 of the frame flags while a gesture owns the view.
-    src = change(src, 'public final meglerFrame()J', lambda s: once(s, '    :cond_86', '''    :cond_86
-    iget-boolean v4, p0, Landroid/opengl/GLSurfaceView;->phoneTouch:Z
-    if-eqz v4, :no_touch
-    or-int/lit8 v0, v0, 0x20
-    :no_touch'''))
-    src = change(src, 'public surfaceDestroyed(Landroid/view/SurfaceHolder;)V',
-                 lambda s: once(s, '    const/4 p1, 0x0', '''    const/4 p1, 0x0
-    iput-boolean p1, p0, Landroid/opengl/GLSurfaceView;->phoneTouch:Z'''))
+.field private volatile phoneScale:Landroid/graphics/Matrix;''')
     return src + '\n' + (HERE / 'gl_touch.smali').read_text()
 
 
@@ -191,6 +181,41 @@ def draw_children(body):
 
 def view(src):
     src = change(src, 'final meglerDamage(FFFFZ)V', damage)
+    # Coalesce repeated whole-group invalidations until recording. A
+    # changed child can be blank in the old list, so looking only for
+    # existing text commands would miss the first bind.
+    src = once(src, '.field private mMeglerListValid:Z', """.field private mMeglerListValid:Z
+.field private phoneGroupDirty:Z""")
+    src = change(src, 'private invalidateMegler()V', lambda s: once(s,
+        '    .line 1261', """    instance-of v0, p0, Landroid/view/ViewGroup;
+    if-eqz v0, :invalidate
+    iput-boolean v0, p0, Landroid/view/View;->phoneGroupDirty:Z
+    :invalidate
+    .line 1261"""))
+    src = change(src, 'private meglerRecord(Landroid/graphics/RenderNode;II)V', lambda s: once(s,
+        '    .line 1624', """    iget-boolean v1, p0, Landroid/view/View;->phoneGroupDirty:Z
+    if-eqz v1, :record
+    iput-boolean v0, p0, Landroid/view/View;->phoneGroupDirty:Z
+    invoke-static {}, Lmegler/ViewRoot;->meglerNodeDamage()Z
+    move-result v1
+    if-eqz v1, :record
+    move-object v1, p0
+    check-cast v1, Landroid/view/ViewGroup;
+    invoke-static {v1}, Lmegler/PhoneLayout;->refreshMessages(Landroid/view/ViewGroup;)V
+    :record
+    .line 1624"""))
+    src += """
+.method public final phoneRefreshMessage()V
+    .locals 1
+    const/4 v0, 0x0
+    iput-boolean v0, p0, Landroid/view/View;->phoneGroupDirty:Z
+    iget-boolean v0, p0, Landroid/view/View;->mMeglerListValid:Z
+    if-eqz v0, :done
+    invoke-direct {p0}, Landroid/view/View;->phoneRefreshList()V
+    :done
+    return-void
+.end method
+"""
     # Clean, identical measure requests have no work. Keep every forced
     # measure, including unchanged specs on a rebound chat row.
     src = change(src, 'public final measure(II)V', lambda s: once(s,
@@ -402,6 +427,14 @@ def boring(src):
     return-object p0''')
     base = args + 'ILandroid/text/Layout$Alignment;'
     tail = metrics + 'ZLandroid/text/TextUtils$TruncateAt;I'
+    # API 33 also exposes a direct constructor (used by RedReader).
+    src += f'''
+.method public constructor <init>({base}FF{tail}Z)V
+    .locals 0
+    invoke-direct/range {{p0 .. p10}}, {BORING}-><init>({base}FF{tail})V
+    return-void
+.end method
+'''
     sig = f'public static make({base}{tail}Z){BORING}'
     src = replace_body(src, sig, f'''    .locals 2
     move-object v0, p0
@@ -607,6 +640,13 @@ def build(apk, cp, tmp):
          *sorted((tmp / 'android/graphics').glob('HardwareRenderer*.class'))], check=True)
     pinned = {key: (src / (key + '.smali')).read_text() for key in renderers}
     unpack(tmp / 'classes.dex')
+    helper = src / 'megler/PhoneLayout.smali'
+    helper.write_text(once(helper.read_text(),
+        '.method private static native refreshMessage(Landroid/view/View;)V',
+        """.method private static refreshMessage(Landroid/view/View;)V
+    .locals 0
+    invoke-virtual {p0}, Landroid/view/View;->phoneRefreshMessage()V
+    return-void"""))
     for key, original in pinned.items():
         path = src / (key + '.smali')
         path.write_text(renderer(original, path.read_text()))

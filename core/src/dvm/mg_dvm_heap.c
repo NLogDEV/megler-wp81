@@ -360,9 +360,9 @@ static void spare_list_made(void)
 #ifdef MG_WP81
     // Keep fewer spare blocks as the app approaches its process limit.
     const u64 cap = mg_mem_limit(), used = cap ? mg_mem_usage() : 0;
-    if (cap && used + (24ull << 20) >= cap) warm = 0;
-    else if (cap && used + (48ull << 20) >= cap) warm = 8;
-    else if (cap && used + (80ull << 20) >= cap) warm = 24;
+    if (cap && used + (48ull << 20) >= cap) warm = 0;
+    else if (cap && used + (80ull << 20) >= cap) warm = 8;
+    else if (cap && used + (104ull << 20) >= cap) warm = 24;
 #endif
     spare_list_listed();
     block *lists[] = {g_spare,
@@ -390,7 +390,8 @@ u32 mg_dvm_heap_trim(u64 keep)
     const u64 cap = mg_mem_limit();
     if (cap && cap <= (512ull << 20)) {
         const u64 used = mg_mem_usage();
-        if (used + (48ull << 20) >= cap) keep_blocks = ARENA_BLOCKS;
+        if (used + (48ull << 20) >= cap) keep_blocks = 0;
+        else if (used + (80ull << 20) >= cap) keep_blocks = ARENA_BLOCKS;
         else if (used + (96ull << 20) >= cap && keep_blocks > 4 * ARENA_BLOCKS)
             keep_blocks = 4 * ARENA_BLOCKS;
         else if (keep_blocks > 12 * ARENA_BLOCKS) keep_blocks = 12 * ARENA_BLOCKS;

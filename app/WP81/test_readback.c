@@ -50,6 +50,15 @@ static void test_pacing(void) {
         u64 ideal = start + i * 16666667ull;
         assert(clock_ns + 501000 >= ideal && clock_ns <= ideal + 501000);
     }
+    // One expensive compositor handoff should not be followed by a
+    // burst. Allow one tick of catch-up and half a tick of rounding.
+    clock_ns += 25000000;
+    pace(&s);
+    const u64 after_handoff = clock_ns;
+    clock_ns += 2000000;
+    pace(&s);
+    assert(clock_ns - after_handoff >= 15166000 && clock_ns - after_handoff < 17000000);
+    s.delayed = 0;
     clock_ns += 90000000;
     pace(&s);
     assert(s.delayed == 1 && s.gap_max >= 90000000);
@@ -172,48 +181,20 @@ static void test_ring(void) {
     puts("Shared producer rotation, query reuse, timeout, bind rollback and memory fallback passed");
 }
 
-static void test_resolution(void) {
-    phone_scale scale = {0};
-    mg_wp81_limit_gl(false);
-    for (int i = 0; i < 120; ++i) phone_scale_sample(&scale, 19000000, 768);
-    assert(scale.step == 0);
-    mg_wp81_adaptive_gl(true);
-    for (int i = 0; i < 119; ++i) phone_scale_sample(&scale, 19000000, 768);
-    phone_scale_sample(&scale, 350000000, 768);
-    assert(!scale.samples && !scale.step);
-    for (int i = 0; i < 120; ++i) phone_scale_sample(&scale, 33333333, 768);
-    assert(!scale.step);
-    for (int i = 0; i < 480; ++i) phone_scale_sample(&scale, 19000000, 768);
-    assert(scale.step == 3);
-    i32 w = 768, h = 1365;
-    phone_render_size(&w, &h, scale.step);
-    assert(w == 480 && h == 853);
-    for (int i = 0; i < 359; ++i) phone_scale_sample(&scale, 12000000, 768);
-    assert(scale.step == 3);
-    phone_scale_sample(&scale, 12000000, 768);
-    assert(scale.step == 2);
-    w = 1280;
-    h = 768;
-    phone_render_size(&w, &h, scale.step);
-    assert(w == 960 && h == 576);
-    puts("Adaptive resolution, idle reset, quality recovery and aspect ratio passed");
-}
-
 int main(void) {
     i32 w = 768, h = 1280;
-    phone_render_size(&w, &h, 0);
+    phone_render_size(&w, &h);
     assert(w == 768 && h == 1280);
     mg_wp81_limit_gl(true);
-    phone_render_size(&w, &h, 0);
+    phone_render_size(&w, &h);
     assert(w == 480 && h == 800);
     w = 1920;
     h = 1080;
-    phone_render_size(&w, &h, 0);
+    phone_render_size(&w, &h);
     assert(w == 853 && h == 480);
     w = 320;
-    phone_render_size(&w, &h, 0);
+    phone_render_size(&w, &h);
     assert(w == 320 && h == 480);
-    test_resolution();
     test_sharing();
     test_ring();
     test_pacing();

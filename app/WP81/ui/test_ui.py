@@ -23,7 +23,6 @@ public class GLSurfaceView extends android.view.SurfaceView {
     public GLSurfaceView(android.content.Context c) { super(c); }
     public native void surfaceChanged(android.view.SurfaceHolder holder, int format, int w, int h);
     public native void meglerRenderSize(int width, int height, int renderWidth, int renderHeight);
-    public native long meglerFrame();
 }""")
     (tmp / 'Layout.java').write_text("""package android.text;
 public abstract class Layout {
@@ -35,7 +34,11 @@ public abstract class Layout {
     public native void drawText(android.graphics.Canvas canvas);
 }""")
     (tmp / 'BoringLayout.java').write_text("""package android.text;
-public abstract class BoringLayout extends Layout {
+public class BoringLayout extends Layout {
+    public BoringLayout(CharSequence s, TextPaint p, int w, Alignment a, float mult, float extra,
+                        Metrics m, boolean pad, TextUtils.TruncateAt t, int width, boolean fallback) {}
+    public native CharSequence getText();
+    public native int getLineCount();
     public static class Metrics {}
     public static native Metrics isBoring(CharSequence s, TextPaint p, TextDirectionHeuristic d,
                                           boolean fallback, Metrics m);
@@ -45,10 +48,10 @@ public abstract class BoringLayout extends Layout {
     (tmp / 'App.java').write_text('package megler.test.hello; public class App extends android.app.Application {}')
     sdk = os.environ['ANDROID_JAR']
     run(['java', '-jar', os.environ['ECJ'], '-8', '-g:none', '-proc:none', '-cp', sdk, '-d', tmp,
-         here / 'probe/MainActivity.java', here / 'HardwareRenderer.java',
+         *sorted((here / 'probe').glob('*.java')), here / 'HardwareRenderer.java',
          *sorted((here / 'stubs').glob('*.java')), *tmp.glob('*.java')], check=True)
     run(['java', '-cp', os.environ['R8'], 'com.android.tools.r8.D8', '--min-api', '21',
-         '--lib', sdk, '--output', tmp, *tmp.glob('megler/test/hello/*.class')], check=True)
+         '--lib', sdk, '--output', tmp, *tmp.glob('megler/test/hello/*.class'), *tmp.glob('com/discord/nativeapp/leyline/*.class')], check=True)
     apk = tmp / 'probe.apk'
     with ZipFile(args.hello) as hello, ZipFile(apk, 'w') as out:
         for name in hello.namelist():
@@ -60,4 +63,4 @@ public abstract class BoringLayout extends Layout {
                  errors='replace', timeout=100)
     if result.returncode or 'PhoneUIProbe: PASS' not in result.stdout:
         raise SystemExit(result.stdout + '\nUI probe failed')
-    print('ARM message queue, line clips, scaled touch, nested scrolling, span priority, inline icon advance, theme lookup, worker burst, forced measurement, cached row rebinding, listener mutation, character bounds, text alignment, changed and unchanged frames, HardwareRenderer, RGBA readback and YUV planes passed')
+    print('ARM message queue, line clips, scaled touch, nested scrolling, span priority, inline icon advance, theme lookup, worker burst, forced measurement, cached row rebinding, container-only message updates, API 33 BoringLayout, listener mutation, character bounds, text alignment, changed and unchanged frames, HardwareRenderer, RGBA readback and YUV planes passed')

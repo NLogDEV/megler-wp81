@@ -9,12 +9,22 @@ inline int androidDensity(int width) { return (width * 160 + 180) / 360; }
 // A phone can have contiguous address space left but very little of its
 // process allowance. Leave room for a decoder and avoid cycling the caches
 // every time the working set fluctuates across the high watermark.
-// 0 normal, 1 trimmed, 2 critical. Use a lower threshold on recovery.
+// 0 normal, 1 trimmed, 2 low, 3 emergency eviction.
 inline unsigned trimGraphics(unsigned trimmed, uint64_t used, uint64_t limit) {
     if (!limit || !used) return 0;
-    if (limit <= (512ull << 20) && used * 100 >= limit * (trimmed == 2 ? 81 : 87)) return 2;
+    // Commit climbs in bursts when a feed starts several image decoders.
+    // Use separate exit thresholds to avoid rebuilding caches on every scroll.
+    const bool smallBudget = limit <= (512ull << 20);
+    if (used + ((trimmed >= 3 ? 48ull : 32ull) << 20) >= limit ||
+        (smallBudget && used * 100 >= limit * (trimmed >= 3 ? 82 : 88))) return 3;
+    if (smallBudget && used * 100 >= limit * (trimmed >= 2 ? 76 : 81)) return 2;
     const uint64_t reserve = (trimmed ? 96ull : 64ull) << 20;
-    return used + reserve >= limit || (limit <= (512ull << 20) && used * 100 >= limit * (trimmed ? 68 : 77));
+    return used + reserve >= limit || (smallBudget && used * 100 >= limit * (trimmed ? 67 : 72));
+}
+
+// Keep retries below a refresh period while leaving the device lock free.
+inline unsigned presentDelay(unsigned retries) {
+    return retries < 3 ? 1 : retries < 8 ? 2 : 4;
 }
 
 // The shell stays upright. Android's rotation 1 puts the guest's top

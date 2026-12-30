@@ -1018,7 +1018,7 @@ N(Thread_nativeCreate)
         if (mg_dvm_get_field(peer, "name", &name) && name.l && name.l->kind == MG_J_STRING &&
             name.l->u.str.len16 >= 10 && name.l->u.str.u16 && name.l->u.str.u16[0] == 'w')
             worker = mg_dvm_string_utf8(name.l);
-        least = wp_java_stack(least, worker);
+        least = wp_java_stack(MG_GUEST_LP64 ? least : 0, worker);
         if (least > (160u << 10))
             mg_info("dvm: WebAssembly guest worker gets at least %u KB of native stack", (unsigned)(least >> 10));
         mg_atomic_add(&g_java_starting, 1);

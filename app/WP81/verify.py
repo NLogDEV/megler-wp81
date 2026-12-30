@@ -126,7 +126,7 @@ def verify(package, directories):
                     'framework/core-oj.dex', 'framework/framework-res.apk'):
             require(z.getinfo('android/' + rel).file_size > 0, rel)
         overlays = {
-            'ui': 'bfc8d54f139657088d7d9dfeb1d96bbb32f771822adc7265776badb0a1367777',
+            'ui': 'eb7d4bb99fd1c9fd9320cdd51e8c4b7255027bcdc517f004e443e200f090cc1d',
             'egl': 'bf83e4c96d456414e7e4f31d9ab1e81aaffd693002606a4c6b49ea28341eca75',
             'motion': '373eac3201703b1705f183f66176420d541d71c665d9a2f2764e1e4e5476b003',
             'reader': '87f5d03c68e6f0ef07a2bf52a80bc618462529669f1209e9445f403679f14fb0',

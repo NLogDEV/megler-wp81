@@ -3,6 +3,7 @@ package megler;
 import android.graphics.RectF;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.text.Layout;
 import android.text.Spanned;
 import android.text.TextPaint;
@@ -12,6 +13,43 @@ import android.text.style.ReplacementSpan;
 /** Helpers for the pinned framework's view and text classes. */
 public final class PhoneLayout {
     private PhoneLayout() {}
+
+    // The UI overlay binds this to View's internal list invalidation. Do
+    // not call invalidate() during recording, which requests another frame.
+    private static native void refreshMessage(View view);
+
+    private static boolean leyline(View view) {
+        return view.getClass().getName().startsWith("com.discord.nativeapp.leyline.");
+    }
+
+    // Phoenix can publish message contents after layout, invalidating
+    // only the container. Refresh its text and custom drawing nodes once
+    // per recording. Ordinary windows keep the normal child-list cache.
+    public static void refreshMessages(ViewGroup host) {
+        if (!leyline(host) && !("megler.DecorView".equals(host.getClass().getName()) &&
+                "com.discord.phoenix".equals(host.getContext().getPackageName()))) return;
+        refreshChildren(host, !host.isAttachedToWindow());
+    }
+
+    private static boolean refreshChildren(ViewGroup group, boolean detached) {
+        boolean changed = false;
+        for (int i = 0, n = group.getChildCount(); i < n; i++) {
+            View child = group.getChildAt(i);
+            if (child == null || child.getVisibility() != View.VISIBLE) continue;
+            if (child instanceof android.webkit.WebView || child instanceof android.view.SurfaceView ||
+                    child instanceof android.view.TextureView) continue;
+            boolean message = child instanceof android.widget.TextView || leyline(child);
+            // Without a ViewRoot there is no second update pass. Refresh
+            // the intervening wrappers only along a detached message path.
+            if (child instanceof ViewGroup && refreshChildren((ViewGroup)child, detached) && detached)
+                message = true;
+            if (message) {
+                refreshMessage(child);
+                changed = true;
+            }
+        }
+        return changed;
+    }
 
     private static final RectF scratch = new RectF();
     private static boolean borrowed;

@@ -25,13 +25,7 @@
 # position. Transform only the local coordinates on a private event,
 # including all pointers and historical samples. Raw coordinates stay global.
 .method public dispatchTouchEvent(Landroid/view/MotionEvent;)Z
-    .locals 3
-    invoke-virtual {p1}, Landroid/view/MotionEvent;->getActionMasked()I
-    move-result v0
-    if-nez v0, :dispatch
-    const/4 v1, 0x1
-    iput-boolean v1, p0, Landroid/opengl/GLSurfaceView;->phoneTouch:Z
-    :dispatch
+    .locals 2
     iget-object v1, p0, Landroid/opengl/GLSurfaceView;->phoneScale:Landroid/graphics/Matrix;
     if-nez v1, :scaled
     invoke-super {p0, p1}, Landroid/view/SurfaceView;->dispatchTouchEvent(Landroid/view/MotionEvent;)Z
@@ -39,23 +33,11 @@
     goto :done
     :scaled
     invoke-static {p1}, Landroid/view/MotionEvent;->obtain(Landroid/view/MotionEvent;)Landroid/view/MotionEvent;
-    move-result-object v2
-    invoke-virtual {v2, v1}, Landroid/view/MotionEvent;->transform(Landroid/graphics/Matrix;)V
-    invoke-super {p0, v2}, Landroid/view/SurfaceView;->dispatchTouchEvent(Landroid/view/MotionEvent;)Z
+    move-result-object v0
+    invoke-virtual {v0, v1}, Landroid/view/MotionEvent;->transform(Landroid/graphics/Matrix;)V
+    invoke-super {p0, v0}, Landroid/view/SurfaceView;->dispatchTouchEvent(Landroid/view/MotionEvent;)Z
     move-result v1
-    invoke-virtual {v2}, Landroid/view/MotionEvent;->recycle()V
+    invoke-virtual {v0}, Landroid/view/MotionEvent;->recycle()V
     :done
-    if-nez v0, :end_action
-    if-nez v1, :return
-    goto :clear
-    :end_action
-    const/4 v2, 0x1
-    if-eq v0, v2, :clear
-    const/4 v2, 0x3
-    if-ne v0, v2, :return
-    :clear
-    const/4 v2, 0x0
-    iput-boolean v2, p0, Landroid/opengl/GLSurfaceView;->phoneTouch:Z
-    :return
     return v1
 .end method

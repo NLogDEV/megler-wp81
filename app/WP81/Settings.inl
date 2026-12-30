@@ -94,8 +94,7 @@
             settingRow(L"Adaptive composition",settings.adaptive ? L"On" : L"Off",112);
             settingRow(L"Native resolution",settings.nativeResolution ? L"On" : L"Off",200);
             settingRow(L"Limit OpenGL resolution",settings.limitGL ? L"On" : L"Off",288);
-            settingRow(L"Adaptive OpenGL resolution",settings.adaptiveGL ? L"On" : L"Off",376);
-            ui.label(L"Limit fixes the cap at 480 px. Adaptive adjusts game resolution as load changes.",18,457,15,ui.muted(),324,3);
+            ui.label(L"Limit OpenGL resolution caps the short edge of the game at 480 pixels.",18,376,15,ui.muted(),324,3);
         } else {
             bool dnsPage = page == Page::Dns;
             ui.label(dnsPage ? L"DNS resolver" : L"log level",15,40,43,ui.ink(),340);
@@ -131,13 +130,8 @@
             PhoneSettings next = settings;
             if (y>=142 && y<190) next.adaptive = !next.adaptive;
             else if (y>=230 && y<278) next.nativeResolution = !next.nativeResolution;
-            else if (y>=318 && y<366) {
-                next.limitGL = !next.limitGL;
-                if (next.limitGL) next.adaptiveGL = false;
-            } else if (y>=406 && y<454) {
-                next.adaptiveGL = !next.adaptiveGL;
-                if (next.adaptiveGL) next.limitGL = false;
-            } else return;
+            else if (y>=318 && y<366) next.limitGL = !next.limitGL;
+            else return;
             message = FAILED(saveSettings(next)) ? L"Could not save settings. Try again." : L"";
             ui.dirty = true;
         } else if (y>=117) {

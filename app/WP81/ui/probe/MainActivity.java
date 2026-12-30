@@ -66,6 +66,16 @@ public final class MainActivity extends Activity {
         window.invalidate();
         window.draw(canvas);
         check(row.draws == 3, "unrelated redraw re-recorded the row");
+
+        com.discord.nativeapp.leyline.MessageHost detached = new com.discord.nativeapp.leyline.MessageHost(this);
+        window.addView(detached);
+        window.measure(spec, spec);
+        window.layout(0, 0, 100, 100);
+        window.draw(canvas);
+        detached.message = "loaded";
+        detached.invalidate();
+        window.draw(canvas);
+        check(detached.draws == 2 && "loaded".equals(detached.recorded), "detached message bind");
     }
 
     private static final class Recorder extends Canvas {
@@ -186,16 +196,15 @@ public final class MainActivity extends Activity {
         view.surfaceChanged(null, 0, 768, 1365);
         view.meglerRenderSize(768, 1365, 480, 853);
         MotionEvent tap = MotionEvent.obtain(1, 1, MotionEvent.ACTION_DOWN, 384, 640.5f, 0);
-        check(screen.dispatchTouchEvent(tap) && (view.meglerFrame() & 32) != 0, "scaled down");
+        check(screen.dispatchTouchEvent(tap), "scaled down");
         check(seen[0].getX() == 240 && Math.abs(seen[0].getY() - 426.5f) < .01f, "fixed cap");
         check(tap.getX() == 384 && tap.getY() == 640.5f && seen[0].getRawY() == 640.5f, "raw position");
         tap.setAction(MotionEvent.ACTION_MOVE);
         check(screen.dispatchTouchEvent(tap) && tap.getY() == 640.5f &&
               Math.abs(seen[0].getY() - 426.5f) < .01f, "scaled move through parent");
         tap.setAction(MotionEvent.ACTION_UP);
-        check(screen.dispatchTouchEvent(tap) && (view.meglerFrame() & 32) == 0, "gesture ended");
+        check(screen.dispatchTouchEvent(tap), "gesture ended");
 
-        view.meglerRenderSize(768, 1365, 672, 1194);
         MotionEvent.PointerCoords a = new MotionEvent.PointerCoords(), b = new MotionEvent.PointerCoords();
         a.x = 384; a.y = 682.5f; b.x = 192; b.y = 341.25f;
         MotionEvent.PointerCoords[] coords = {a, b};
@@ -204,16 +213,15 @@ public final class MainActivity extends Activity {
         b.x = 576;
         move.addBatch(3, coords, 0);
         view.dispatchTouchEvent(move);
-        check(seen[0].getPointerId(1) == 4 && seen[0].getX(1) == 504 &&
-              Math.abs(seen[0].getY(0) - 597) < .01f && seen[0].getHistoricalX(1, 0) == 168,
-              "adaptive pointers and history");
-        view.meglerRenderSize(768, 1365, 576, 1024);
+        check(seen[0].getPointerId(1) == 4 && seen[0].getX(1) == 360 &&
+              Math.abs(seen[0].getY(0) - 426.5f) < .01f && seen[0].getHistoricalX(1, 0) == 120,
+              "scaled pointers and history");
+        view.meglerRenderSize(768, 1365, 480, 853);
         tap.setAction(MotionEvent.ACTION_DOWN);
-        check(screen.dispatchTouchEvent(tap) && seen[0].getX() == 288 &&
-              Math.abs(seen[0].getY() - 512) < .01f, "second adaptive step");
+        check(screen.dispatchTouchEvent(tap) && seen[0].getX() == 240 &&
+              Math.abs(seen[0].getY() - 426.5f) < .01f, "repeated fixed cap");
         tap.setAction(MotionEvent.ACTION_CANCEL);
         screen.dispatchTouchEvent(tap);
-        check((view.meglerFrame() & 32) == 0, "cancel releases scaling");
         view.meglerRenderSize(768, 1365, 768, 1365);
         view.dispatchTouchEvent(move);
         check(seen[0].getX(1) == 576, "native scale restored");
@@ -369,6 +377,7 @@ public final class MainActivity extends Activity {
     }
 
     private View testRow;
+    private com.discord.nativeapp.leyline.MessageHost host;
 
     private void checkWindow() {
         View decor = getWindow().getDecorView();
@@ -383,16 +392,31 @@ public final class MainActivity extends Activity {
             check(!valid.getBoolean(decor), "window invalidation dropped");
             final android.view.ViewTreeObserver observer = decor.getViewTreeObserver();
             observer.addOnDrawListener(new android.view.ViewTreeObserver.OnDrawListener() {
-                boolean changed;
+                int step, draws;
                 public void onDraw() {
-                    checkRedraw(changed);
-                    if (changed) {
-                        observer.removeOnDrawListener(this);
-                        Log.i("PhoneUIProbe", "PASS");
-                    } else {
-                        changed = true;
+                    if (step < 2) checkRedraw(step == 1);
+                    switch (step++) {
+                    case 0:
                         testRow.setBackgroundColor(0xff00ff00);
                         getWindow().getDecorView().invalidate();
+                        break;
+                    case 1:
+                        check("".equals(host.recorded), "initial blank message");
+                        draws = host.draws;
+                        host.message = "arrived";
+                        host.invalidate();
+                        host.invalidate();
+                        break;
+                    case 2:
+                        check(host.draws == draws + 1 && "arrived".equals(host.recorded),
+                              "stale or repeated container-only bind: " + host.recorded + " " + host.draws);
+                        host.message = "";
+                        host.invalidate();
+                        break;
+                    default:
+                        check(host.draws == draws + 2 && "".equals(host.recorded), "recycled message still visible");
+                        observer.removeOnDrawListener(this);
+                        Log.i("PhoneUIProbe", "PASS");
                     }
                 }
             });
@@ -478,6 +502,8 @@ public final class MainActivity extends Activity {
         group.measure(spec, spec);
         check(row.calls > before, "changed child of forced group");
         testRow = row;
+        host = new com.discord.nativeapp.leyline.MessageHost(this);
+        group.addView(host);
         setContentView(group);
 
         TextPaint paint = new FixedPaint();
@@ -504,6 +530,9 @@ public final class MainActivity extends Activity {
         check(recorder.calls == 3, "paragraph");
         BoringLayout.Metrics m = BoringLayout.isBoring("hello", paint, TextDirectionHeuristics.LTR, false, null);
         check(m != null, "missing metrics");
+        BoringLayout direct = new BoringLayout("hello", paint, 300, Layout.Alignment.ALIGN_NORMAL,
+                1f, 0f, m, true, android.text.TextUtils.TruncateAt.END, 300, true);
+        check(direct.getLineCount() == 1 && "hello".contentEquals(direct.getText()), "API 33 constructor");
         check(BoringLayout.make("hello", paint, 300, Layout.Alignment.ALIGN_NORMAL, m, true, null, 300, false) != null, "missing layout");
         Layout center = new StaticLayout("ab", paint, 300, Layout.Alignment.ALIGN_CENTER, 1, 0, true);
         center.drawText(recorder);

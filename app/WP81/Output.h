@@ -41,6 +41,7 @@ struct Output {
     bool needsRebuild() const;
     HRESULT submit();
     void uploadFrame();
+    static bool frameReady();
     static void waitFrame();
     static void connect(megler_gfx_host& gfx, unsigned (*trim)(unsigned));
     HRESULT createDevice(ICoreWindow*, bool shared);

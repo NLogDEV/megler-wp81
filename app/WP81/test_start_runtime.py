@@ -1,6 +1,6 @@
 """Exercise the packaged ARM ELF relocator and D3D11 producer queries."""
 import struct
-from arm_host import cpu, symbols, words, hook, stop, stack
+from arm_host import cpu, symbol, symbols, words, hook, stop, stack
 from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_SP, UC_ARM_REG_LR, UC_ARM_REG_PC
 
 
@@ -108,3 +108,61 @@ assert events.count('release') == 6
 call('mg_phone_fence_free', query)
 assert events[-1] == 'free'
 print('Packaged D3D11 event submission, reuse, completion, timeout and device removal passed')
+
+# Exercise the actual ARM Output::submit with a busy DXGI chain. The
+# device lock must be released after every attempt, including failures.
+output, chain, guard = (stop+i for i in (0x9000, 0xa000, 0xb000))
+submit = next(name for name in symbols if name.startswith('?submit@Output@phone@@'))
+words(output+4, chain)
+words(output+56, guard, 1, 0)  # ARM32 Output.deviceLock, nonblocking, retries
+for obj in chain, guard:
+    words(obj, obj+0x100)
+method(guard, 4, lambda *_: events.append('enter'))
+method(guard, 5, lambda *_: events.append('leave'))
+
+
+def present(obj, interval, flags, unused):
+    assert obj == chain and interval == 1
+    events.append(flags)
+    return status.pop(0)
+
+
+method(chain, 8, present)
+for attempt in range(1, 501):
+    status = [0x887a000a]  # DXGI_ERROR_WAS_STILL_DRAWING
+    assert call(submit, output) == (1 if attempt < 500 else 0x800705b4)
+    assert events[-3:] == ['enter', 8, 'leave'] and not status
+assert read(output+64) == 0
+for hr in (0, 0x887a0005):
+    status = [hr]
+    assert call(submit, output) == hr and events[-3:] == ['enter', 8, 'leave']
+status = [0x887a0004, 0]  # present flags unsupported on this device
+assert call(submit, output) == 0 and events[-4:] == ['enter', 8, 0, 'leave']
+status = [0]
+assert call(submit, output) == 0 and events[-3:] == ['enter', 0, 'leave']
+print('Packaged nonblocking Present, lock release, stuck-chain timeout and driver fallback passed')
+
+# Mock two direct layers and the shared device lock. The real compositor
+# must re-signal after an overlay redraw, flushing just once per picture.
+composition, gpu = stop+0xc000, stop+0xd000
+words(composition+0x4a0, gpu)  # ARM32 Composition.dev
+words(gpu+4, device)
+hook(symbol('?shared@GfxHost@'), lambda *_: 0)
+hook(symbol('?lockDevice@GfxHost@'), lambda *_: events.append('lock'))
+hook(symbol('?unlockDevice@GfxHost@'), lambda *_: events.append('unlock'))
+sample = next(name for name in symbols if name.startswith('?fenceSamples@'))
+first = composition+0xac  # Layer.sampling, sampled, fenced
+second = first+0x84
+events.clear()
+call(sample, composition)
+assert events == []
+words(first, 1)
+words(second, 1, query+0x800)
+for redraw in range(2):
+    words(first+8, 0)
+    words(second+8, 0)
+    call(sample, composition)
+    assert read(first+8) == read(second+8) == 1
+    assert events[-6:] == ['lock', ('end', query), ('end', query+0x800), 'flush', 'unlock', 'release']
+assert events.count('create') == 1
+print('Direct layer read completion, retained redraws and one flush per composition passed')

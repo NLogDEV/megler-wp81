@@ -7,7 +7,9 @@
  * host stacks only for workers running an embedded native runtime. */
 static inline size_t wp_java_stack(size_t requested, const char *name)
 {
-    size_t minimum = 160u << 10;
+    // Windows rounds reservations up to 64 KiB. Two units still leave
+    // 80 KiB above the VM's stack guard. Honor explicit larger requests.
+    size_t minimum = 128u << 10;
     if (name && (!strcmp(name, "wasm-guest") || !strncmp(name, "wasm-guest-", 11)))
         minimum = 1024u << 10;
     return requested > minimum ? requested : minimum;

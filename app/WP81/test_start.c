@@ -5,8 +5,9 @@
 
 int main(void)
 {
-    assert(wp_java_stack(0, NULL) == (160u << 10));
-    assert(wp_java_stack(0, "pool-1-thread-1") == (160u << 10));
+    assert(wp_java_stack(0, NULL) == (128u << 10));
+    assert(wp_java_stack(0, "pool-1-thread-1") == (128u << 10));
+    assert(wp_java_stack(192u << 10, NULL) == (192u << 10));
     assert(wp_java_stack(0, "wasm-guest") == (1u << 20));
     assert(wp_java_stack(0, "wasm-guest-1") == (1u << 20));
     assert(wp_java_stack(2u << 20, "wasm-guest") == (2u << 20));

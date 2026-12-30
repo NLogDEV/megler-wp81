@@ -34,6 +34,8 @@ static void publish() {
     WakeByAddressSingle((void*)&ready);
 }
 
+bool Output::frameReady() { return InterlockedCompareExchange(&ready, 0, 0) != 0; }
+
 void Output::waitFrame() {
     LONG idle = 0;
     // Wake immediately on a picture. Bound time away from the input dispatcher.
@@ -390,8 +392,10 @@ HRESULT Output::submit() {
         hr = chain->Present(1, 0);
     }
     if (hr == DXGI_ERROR_WAS_STILL_DRAWING && nonblocking) {
-        if (++retries <= 4) return S_FALSE;
-        hr = chain->Present(1, 0);
+        // Never turn back-pressure into a blocking Present while the
+        // device lock is held. Rebuild a persistently stuck chain.
+        if (++retries < 500) return S_FALSE;
+        hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     }
     retries = 0;
     return hr;

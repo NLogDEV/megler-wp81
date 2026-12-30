@@ -1877,16 +1877,16 @@ static u64 budget_after(u64 live)
     }
 #ifdef MG_WP81
     /* Free system RAM can be plentiful even at the Phone app limit.
-       Leave 32 MiB for native/graphics growth during a collection. */
+       Leave 40 MiB for native/graphics growth during a collection. */
     const u64 cap = mg_mem_limit();
     if (cap && cap <= (512ull << 20)) {
-        const u64 used = mg_mem_usage(), reserve = 32ull << 20;
+        const u64 used = mg_mem_usage(), reserve = 40ull << 20;
         const u64 headroom = used < cap ? cap - used : 0;
         const u64 share = headroom > reserve ? (headroom - reserve) / 3 : 0;
         if (share < room) room = share;
-        /* At most three normal budgets left in the process. Start the
-           concurrent pass sooner, while pixel decoders can still run. */
-        if (g_min_budget == MIN_BUDGET && headroom <= (24ull << 20))
+        /* A decoder burst can outpace a concurrent pass. Halve the
+           ordinary budget before the last few allocations exhaust commit. */
+        if (g_min_budget == MIN_BUDGET && headroom <= reserve)
             return 4ull << 20;
         /* Space out concurrent collections during list binding on light
            heaps. Keep the previous thresholds as process headroom falls. */

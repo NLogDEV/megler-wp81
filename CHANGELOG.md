@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Test build 0.2.0.16
+
+- Refresh Discord Phoenix messages when the app updates a container without redoing text layout.
+- Add the Android 13 `BoringLayout` constructor used by RedReader’s gallery.
+- Reduce default Java worker stack reservations, return unused heap blocks sooner and evict GPU caches before the phone runs out of memory. Pause GPU recovery during critical memory pressure.
+- Signal completion of shared texture reads before presentation. Retry busy flips with the latest complete game frame and limit catch-up after a slow frame.
+- Remove adaptive OpenGL resolution. Keep the fixed OpenGL limit, native resolution and adaptive composition.
+
 ### Test build 0.2.0.15
 
 - Compare recorded window content before repainting. Repeated layout requests can leave unchanged pixels alone while rebound chat rows still refresh.

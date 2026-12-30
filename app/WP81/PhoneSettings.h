@@ -24,18 +24,17 @@ struct PhoneSettings {
     bool adaptive = true;
     bool nativeResolution = false;
     bool limitGL = false;
-    bool adaptiveGL = false;
     static constexpr unsigned providerCount = sizeof(providers)/sizeof(providers[0]);
     static constexpr unsigned levelCount = sizeof(logLevels)/sizeof(logLevels[0]);
     bool writes(int level) const { return log <= MEGLER_LOG_ERROR && level >= int(log); }
     unsigned encode() const {
-        return 0x01000000u | (unsigned(adaptiveGL) << 20) | (unsigned(limitGL) << 19) | (unsigned(nativeResolution) << 18) | (unsigned(!adaptive) << 17) |
+        return 0x01000000u | (unsigned(limitGL) << 19) | (unsigned(nativeResolution) << 18) | (unsigned(!adaptive) << 17) |
                (provider << 8) | log;
     }
     static PhoneSettings decode(unsigned value) {
-        value &= ~0x10000u; // Ignore the old optional Segoe preference.
+        value &= ~0x110000u; // Ignore retired font and adaptive resolution flags.
         PhoneSettings s{(value >> 8) & 255, value & 255,
-                        !(value & 0x20000u), (value & 0x40000u) != 0, (value & 0x80000u) != 0, (value & 0x100000u) != 0};
+                        !(value & 0x20000u), (value & 0x40000u) != 0, (value & 0x80000u) != 0};
         if (s.encode() != value || s.provider >= providerCount || s.log >= levelCount) return {};
         return s;
     }

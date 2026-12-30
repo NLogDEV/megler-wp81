@@ -320,7 +320,6 @@ struct Session {
         cfg.density_dpi = s->store.density;
         mg_wp81_set_adaptive(settings.adaptive);
         mg_wp81_limit_gl(settings.limitGL);
-        mg_wp81_adaptive_gl(settings.adaptiveGL);
         cfg.user = s;
         cfg.on_exit = exited;
         cfg.display.user = s;
@@ -815,7 +814,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         if (state == Ready) drawLibrary();
         else {
             ui.label(L"MEGLER",18,24,15,ui.ink());
-            ui.label(L"0.2.0.15",253,24,14,ui.muted(),90);
+            ui.label(L"0.2.0.16",253,24,14,ui.muted(),90);
             if(modal())drawPrompt();
             else if(active()&&watchdog.seen&&!ui.frames)ui.label(L"Waiting for the app…",18,140,24,ui.ink());
             else if (state == Finished || showingStartup) {
@@ -1062,7 +1061,14 @@ public:
                 continue;
             }
             if (ui.retries) {
-                Sleep(1);
+                Sleep(presentDelay(ui.retries));
+                // The last flip was not accepted. Replace it only with a
+                // complete game picture. Keep menu and dialog draws intact.
+                if (state == Playing && ui.frames && !modal() && !showingStartup && Output::frameReady()) {
+                    tick();
+                    paint();
+                    continue;
+                }
                 HRESULT hr = state == Playing ? presentGame(true) : ui.submit();
                 if (FAILED(hr)) rebuildDisplay(hr);
                 continue;
