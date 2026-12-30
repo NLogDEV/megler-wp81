@@ -8316,7 +8316,7 @@ bool mg_host_probe_breakpoints(char *out, size_t size)
 /* The Phone ANGLE build has no EGL_KHR_fence_sync. Native D3D11
  * event queries order the same immediate context without glFinish.
  * Reuse one per texture while the ring lives. */
-bool mg_phone_fence_submit(void *device, void **event)
+bool mg_phone_fence_submit(void *device, void **event, void *previous)
 {
     ID3D11Device *d = (ID3D11Device *)device;
     ID3D11DeviceContext *ctx;
@@ -8330,28 +8330,25 @@ bool mg_phone_fence_submit(void *device, void **event)
     ID3D11Device_GetImmediateContext(d, &ctx);
     ID3D11DeviceContext_End(ctx, (ID3D11Asynchronous *)*event);
     ID3D11DeviceContext_Flush(ctx);
-    ID3D11DeviceContext_Release(ctx);
-    return true;
-}
 
-bool mg_phone_fence_ready(void *device, void *event)
-{
-    ID3D11DeviceContext *ctx;
-    HRESULT hr;
-    if (!device || !event) return false;
-    ID3D11Device_GetImmediateContext((ID3D11Device *)device, &ctx);
-    const u64 start = mg_time_monotonic_ns();
-    UINT flags = D3D11_ASYNC_GETDATA_DONOTFLUSH;
-    for (;;) {
-        hr = ID3D11DeviceContext_GetData(ctx, (ID3D11Asynchronous *)event, NULL, 0, flags);
-        if (hr != S_FALSE) break;
-        const u64 elapsed = mg_time_monotonic_ns() - start;
-        if (elapsed >= 100000000ull) break;
-        // A busy phone driver may need a progress check that permits a
-        // flush. Keep the common, already complete path free of flushes.
-        flags = 0;
-        if (elapsed < 1000000ull) SwitchToThread();
-        else Sleep(1);
+    // Both queries belong to this context. Most frames need just one
+    // probe and no clock reads. Permit one progress flush if still busy.
+    HRESULT hr = S_OK;
+    if (previous) {
+        ID3D11Asynchronous *prior = (ID3D11Asynchronous *)previous;
+        hr = ID3D11DeviceContext_GetData(ctx, prior, NULL, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (hr == S_FALSE) {
+            const u64 start = mg_time_monotonic_ns();
+            UINT flags = 0;
+            do {
+                const u64 elapsed = mg_time_monotonic_ns() - start;
+                if (elapsed >= 100000000ull) break;
+                if (elapsed < 1000000ull) SwitchToThread();
+                else Sleep(1);
+                hr = ID3D11DeviceContext_GetData(ctx, prior, NULL, 0, flags);
+                flags = D3D11_ASYNC_GETDATA_DONOTFLUSH;
+            } while (hr == S_FALSE);
+        }
     }
     ID3D11DeviceContext_Release(ctx);
     return hr == S_OK;

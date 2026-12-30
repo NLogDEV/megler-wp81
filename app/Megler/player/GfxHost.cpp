@@ -5063,9 +5063,13 @@ bool takeFrame(const GpuDevice* d, Composition::Layer& l, void* handle, int widt
             host.unlockDevice();
         }
         const auto start = ticksNow();
+        // End was explicitly flushed. Allow one driver progress flush
+        // on the second probe, then only check the query's completion.
+        unsigned probe = 0;
         for (;;) {
             host.lockDevice();
-            HRESULT status = context->GetData(done, nullptr, 0, 0);
+            UINT flags = probe++ == 1 ? 0 : D3D11_ASYNC_GETDATA_DONOTFLUSH;
+            HRESULT status = context->GetData(done, nullptr, 0, flags);
             host.unlockDevice();
             if (status == S_OK) break;
             const double elapsed = ticksToMs(ticksNow() - start);

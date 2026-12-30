@@ -61,7 +61,7 @@ for test in runtime start_runtime launcher division dns_runtime 420o video_pool;
 done
 ```
 
-The launcher test runs compiled ARM code with simulated WinRT objects. To check control availability as well, install `dnfile` and pass a phone’s `Windows.WinMD` as its third argument. On a device, check cold launch, row recycling, Start tiles, file picker return, hardware Back, resume and a rotating game.
+The launcher test runs compiled ARM code with simulated WinRT and DXGI objects. It checks delayed presentation, UI handoff, GPU failure and separate counts for produced and submitted frames. To check control availability as well, install `dnfile` and pass a phone’s `Windows.WinMD` as its third argument. On a device, check cold launch, row recycling, Start tiles, file picker return, hardware Back, resume and a rotating game.
 
 ## Framework overlays
 

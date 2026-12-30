@@ -1,7 +1,10 @@
     // XAML owns the UI loop. A stopped timer costs nothing on an idle
-    // library. Guest frames wake the dispatcher independently of this timer.
+    // library. Guest frames wake the presenter independently of this timer.
     unsigned interval = 0;
     bool pumping = false, stopped = false;
+    FramePresenter presenter;
+    F::Size pendingSize{};
+    bool resizePending = false, trimPending = false, resetTiming = false;
 
     void schedule(unsigned ms) {
         if (!timer || interval == ms || stopped) return;
@@ -14,9 +17,13 @@
     }
     void shutdown() {
         if (stopped) return;
+        if (!presenter.park()) {
+            schedule(1);
+            return;
+        }
         schedule(0);
         stopped = true;
-        Output::notify(nullptr, nullptr);
+        presenter.stop();
         network.stop();
         if (initialized && megler_running()) megler_stop();
         if (logFile != INVALID_HANDLE_VALUE) FlushFileBuffers(logFile);
@@ -39,12 +46,13 @@
         pumping = false;
         if (closed) {
             shutdown();
+            if (!stopped) return;
             ComPtr<X::IApplication> current;
             if (SUCCEEDED(QueryInterface(IID_PPV_ARGS(&current)))) current->Exit();
         } else if (suspended || !visible) {
             schedule(0);
         } else if (panel) {
-            schedule(ui.retries ? presentDelay(ui.retries) : state == Finished ? 50 : 16);
+            schedule(!presenter.assigned && ui.retries ? presentDelay(ui.retries) : state == Finished ? 50 : 16);
         } else if (state != Ready || tileOp || ui.dirty) {
             schedule(25);
         } else if (noticeUntil && !details) {
@@ -55,18 +63,54 @@
         }
     }
     void playerTick() {
+        ui.frames += presenter.drain();
         if (rebuildAt || ui.needsRebuild()) {
-            if (GetTickCount64() >= rebuildAt) rebuildDisplay(S_OK);
+            if (!presenter.park() || GetTickCount64() < rebuildAt) return;
+            rebuildDisplay(presenter.error());
             return;
         }
-        if (ui.retries && !(state == Playing && ui.frames && !modal() &&
-                            !showingStartup && Output::frameReady())) {
-            HRESULT hr = state == Playing ? presentGame(true) : ui.submit();
-            if (FAILED(hr)) rebuildDisplay(hr);
-            return;
-        }
+
         tick();
-        if (ui.dirty) paint();
+        if (!panel) return;
+        // Leave the worker alone on normal game ticks. UI state, input,
+        // the watchdog and the keyboard always stay on the window thread.
+        bool game = state == Playing && !modal() && !session->keyboard.visible;
+        if (presenter.active() && game && !ui.dirty && !resizePending && !showingStartup) return;
+        if (!presenter.park()) return;
+        HRESULT failed = presenter.error();
+        if (FAILED(failed)) {
+            rebuildDisplay(failed);
+            return;
+        }
+        if (resetTiming) {
+            presenter.stats = {};
+            presenter.stats.frames.last = ui.frameSerial;
+            presenter.stats.produced = Output::producedCount();
+            resetTiming = false;
+        }
+        if (trimPending) {
+            ui.trim();
+            trimPending = false;
+        }
+        if (resizePending) {
+            resizePending = false;
+            HRESULT hr = ui.sizePanel(pendingSize.Width, pendingSize.Height);
+            if (FAILED(hr)) nativeError("panel resize", hr);
+        }
+        if (state == Playing && ui.takeFrame(false)) {
+            ++ui.frames;
+            ui.dirty = true;
+        }
+        if (ui.frames && showingStartup) closeStartup();
+        if (ui.dirty) {
+            paint();
+        } else if (ui.retries) {
+            HRESULT hr = state == Playing && ui.frames && !modal() ? presentGame(true) : ui.submit();
+            if (FAILED(hr)) rebuildDisplay(hr);
+        }
+        if (game && ui.frames && !showingStartup && !session->safeStart &&
+            !rebuildAt && !ui.dirty && !ui.retries && ui.nonblocking)
+            presenter.resume(ui);
     }
     void fullWindow(bool full) {
         namespace VM = W::UI::ViewManagement;
@@ -85,8 +129,6 @@
         ComPtr<IInspectable> inner;
         ComPtr<X::IUIElement> element;
         ComPtr<ISwapChainPanelNative> target;
-        ComPtr<U::ICoreDispatcher> queue;
-        CHECK(xamlWindow->get_Dispatcher(&queue));
         CHECK(RoGetActivationFactory(HS(L"Windows.UI.Xaml.Controls.SwapChainPanel"), IID_PPV_ARGS(&factory)));
         CHECK(factory->CreateInstance(nullptr, &inner, &surface));
         CHECK(surface.As(&element));
@@ -98,15 +140,15 @@
             [this](IInspectable*, X::ISizeChangedEventArgs* args) -> HRESULT {
                 F::Size size{};
                 if (SUCCEEDED(args->get_NewSize(&size))) {
-                    HRESULT hr = ui.sizePanel(size.Width, size.Height);
-                    if (FAILED(hr)) nativeError("panel resize", hr);
+                    pendingSize = size;
+                    resizePending = true;
                     ui.dirty = true;
                 }
                 return S_OK;
             }).Get(), &token));
         fullWindow(true);
         ui.widthPx = renderWidth;
-        HRESULT hr = ui.create(window.Get(), target.Get());
+        HRESULT hr = ui.create(window.Get(), target.Get(), session->safeStart);
         if (SUCCEEDED(hr)) hr = xamlWindow->put_Content(element.Get());
         if (FAILED(hr)) {
             fullWindow(false);
@@ -115,14 +157,11 @@
             return hr;
         }
         panel = target;
-        Output::notify(queue.Get(), Callback<U::IDispatchedHandler>([this]() -> HRESULT {
-            if (panel && Output::frameReady()) pump();
-            return S_OK;
-        }).Get());
+        presenter.stats = {};
         return S_OK;
     }
     void detachPlayer() {
-        Output::notify(nullptr, nullptr);
+        presenter.stop();
         panel->SetSwapChain(nullptr);
         panel.Reset();
         fullWindow(false);

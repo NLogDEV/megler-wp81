@@ -8,7 +8,7 @@
 #include <wrl/wrappers/corewrappers.h>
 
 namespace phone {
-// Only the view thread uses DXGI. Keep the newest frame while off screen.
+// Producers share a single latest picture with the current swap chain owner.
 static SRWLOCK lock = SRWLOCK_INIT;
 static std::vector<unsigned char> pending, front, scaled;
 static std::vector<int> from;
@@ -30,49 +30,27 @@ struct DeviceGuard {
     ~DeviceGuard() { if (guard) guard->Leave(); }
 };
 
-// The presenter runs on the XAML dispatcher. Schedule one callback on
-// the empty-to-ready transition. All subsequent frames replace the pending
-// picture until the UI consumes it. The housekeeping timer covers a refused
-// dispatch (for example while suspending).
-namespace Core = ABI::Windows::UI::Core;
-static ComPtr<Core::ICoreDispatcher> dispatcher;
-static ComPtr<Core::IDispatchedHandler> wake;
-
-void Output::notify(Core::ICoreDispatcher* queue, Core::IDispatchedHandler* handler) {
+// Signal only the empty-to-ready transition. Detaching under the same
+// lock as publication prevents SetEvent racing the handle's destruction.
+static HANDLE frameEvent;
+static volatile LONG produced;
+void Output::signalFrames(HANDLE event) {
     AcquireSRWLockExclusive(&lock);
-    dispatcher = queue;
-    wake = handler;
+    frameEvent = event;
     ReleaseSRWLockExclusive(&lock);
 }
 
-// Record a complete frame while the producer owns the picture lock.
-// Post only after returning from GfxHost and dropping the lock. RunAsync
-// must never hold up the UI while it is trying to consume this picture.
-static bool postFrame;
 static void publish() {
-    if (!InterlockedExchange(&ready, 1)) postFrame = true;
+    InterlockedIncrement(&produced);
+    if (!InterlockedExchange(&ready, 1) && frameEvent) SetEvent(frameEvent);
 }
 
-static void unlockProducer() {
-    if (!postFrame) {
-        ReleaseSRWLockExclusive(&lock);
-        return;
-    }
-    postFrame = false;
-    auto queue = dispatcher;
-    auto callback = wake;
-    ReleaseSRWLockExclusive(&lock);
-    if (queue && callback) {
-        ComPtr<ABI::Windows::Foundation::IAsyncAction> task;
-        queue->RunAsync(Core::CoreDispatcherPriority_Normal, callback.Get(), &task);
-    }
-}
-
+unsigned Output::producedCount() { return InterlockedCompareExchange(&produced, 0, 0); }
 bool Output::frameReady() { return InterlockedCompareExchange(&ready, 0, 0) != 0; }
 
 // Called by both canvas and GL producers while the frame lock is held.
 // Preserve the complete picture between updates, including across skipped
-// frames. Only the view thread touches the swap chain.
+// frames. The producer never touches the swap chain.
 static ID3D11Texture2D* canvasTarget(void*, int w, int h) {
     if ((turn & 1 ? h : w) != screenW || (turn & 1 ? w : h) != screenH) return nullptr;
     return picture.Get();
@@ -92,7 +70,7 @@ static bool canvas(void* user, void* source, int x, int y, int w, int h) {
     AcquireSRWLockExclusive(&lock);
     bool shown = picture && (refresh ? drawCanvas(user,source,0,0,0,0) : drawCanvas(user,source,x,y,w,h));
     if (!shown) refresh = true;
-    unlockProducer();
+    ReleaseSRWLockExclusive(&lock);
     return shown;
 }
 
@@ -102,7 +80,7 @@ static bool layer(void* user, int index, void* handle, int w, int h) {
     AcquireSRWLockExclusive(&lock);
     bool taken = picture && drawLayer(user, index, handle, w, h);
     if (!taken) refresh = true;
-    unlockProducer();
+    ReleaseSRWLockExclusive(&lock);
     return taken;
 }
 
@@ -110,7 +88,7 @@ static bool uploadLayer(int index, const void* pixels, int w, int h, bool bgra) 
     AcquireSRWLockExclusive(&lock);
     bool taken = picture && GfxHost::shared().phoneLayer(index, pixels, w, h, bgra);
     if (!taken) refresh = true;
-    unlockProducer();
+    ReleaseSRWLockExclusive(&lock);
     return taken;
 }
 
@@ -172,21 +150,23 @@ void Output::pixelsPart(void*, const void* src, int w, int h, int stride, int x,
     gpuPending = false;
     refresh = true;
     publish();
-    unlockProducer();
+    ReleaseSRWLockExclusive(&lock);
 }
 
 #define CHECK(call) do { HRESULT hr_ = (call); if (FAILED(hr_)) return hr_; } while (0)
-HRESULT Output::create(ICoreWindow* window, ISwapChainPanelNative* panel) {
+HRESULT Output::create(ICoreWindow* window, ISwapChainPanelNative* panel, bool safeStart) {
     // Some Phone drivers can render offscreen but cannot create a
     // composition chain on the video device. Retain the dedicated path.
     AcquireSRWLockExclusive(&lock);
     picture.Reset();
+    InterlockedExchange(&produced, 0);
     resetFrames();
     ReleaseSRWLockExclusive(&lock);
     // A driver may have recovered on the render thread before Present
     // reported a loss. Never bind a new picture to the previous chain.
-    HRESULT result = createDevice(window, panel, true);
-    return SUCCEEDED(result) ? result : createDevice(window, panel, false);
+    if (!safeStart && SUCCEEDED(createDevice(window, panel, true, true))) return S_OK;
+    HRESULT result = createDevice(window, panel, true, false);
+    return SUCCEEDED(result) ? result : createDevice(window, panel, false, false);
 }
 
 bool Output::needsRebuild() const {
@@ -197,7 +177,7 @@ bool Output::needsRebuild() const {
     return gfx.device() && canvasGeneration != gfx.deviceGeneration();
 }
 
-HRESULT Output::createDevice(ICoreWindow* window, ISwapChainPanelNative* panel, bool shared) {
+HRESULT Output::createDevice(ICoreWindow* window, ISwapChainPanelNative* panel, bool shared, bool waitable) {
     const bool previousNight = night;
     const UINT32 previousAccent = accent;
     const int renderWidth = widthPx;
@@ -240,10 +220,19 @@ HRESULT Output::createDevice(ICoreWindow* window, ISwapChainPanelNative* panel, 
     desc.Scaling = DXGI_SCALING_STRETCH;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    if (waitable) desc.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
     CHECK(dx->CreateSwapChainForComposition(device.Get(), &desc, nullptr, &chain));
     // Bound queued frames so a swipe is not replayed several refreshes late.
-    ComPtr<IDXGIDevice1> pacing;
-    if (SUCCEEDED(device.As(&pacing))) pacing->SetMaximumFrameLatency(1);
+    if (waitable) {
+        ComPtr<IDXGISwapChain2> pacing;
+        CHECK(chain.As(&pacing));
+        CHECK(pacing->SetMaximumFrameLatency(1));
+        latency.reset(pacing->GetFrameLatencyWaitableObject());
+        if (!latency) return E_FAIL;
+    } else {
+        ComPtr<IDXGIDevice1> pacing;
+        if (SUCCEEDED(device.As(&pacing))) pacing->SetMaximumFrameLatency(1);
+    }
     device->GetImmediateContext(&context);
     CHECK(chain->GetBuffer(0, IID_PPV_ARGS(&backBuffer)));
     ComPtr<IDXGISurface> surface;
@@ -255,6 +244,8 @@ HRESULT Output::createDevice(ICoreWindow* window, ISwapChainPanelNative* panel, 
         D2D1::PixelFormat(desc.Format, D2D1_ALPHA_MODE_IGNORE), widthPx * 96.f / 360, widthPx * 96.f / 360);
     CHECK(factory->CreateDxgiSurfaceRenderTarget(surface.Get(), &props, &target));
     CHECK(target->CreateSolidColorBrush(D2D1::ColorF(0xffffff), &brush));
+    CHECK(panel->SetSwapChain(chain.Get()));
+    CHECK(sizePanel(bounds.Width, bounds.Height));
     if (shared) {
         if (device.Get() != gfx.device()) return DXGI_ERROR_DEVICE_REMOVED;
         D3D11_TEXTURE2D_DESC image{};
@@ -274,8 +265,7 @@ HRESULT Output::createDevice(ICoreWindow* window, ISwapChainPanelNative* panel, 
             ReleaseSRWLockExclusive(&lock);
         }
     }
-    CHECK(panel->SetSwapChain(chain.Get()));
-    return sizePanel(bounds.Width, bounds.Height);
+    return S_OK;
 }
 
 // A composition chain uses XAML layout units. Its buffer is either 480 px
@@ -341,15 +331,20 @@ void Output::readTheme() {
     dirty = true;
 }
 
-void Output::frame() {
-    if (!ready) return;
+bool Output::takeFrame(bool upload) {
+    if (!frameReady()) return false;
     AcquireSRWLockExclusive(&lock);
     InterlockedExchange(&ready, 0);
     std::vector<BYTE> retired;
+    frameSerial = produced;
     int w = pw, h = ph;
     if (gpuPending) {
         gpuPending = false;
         gpuFront = picture;
+        if (upload) {
+            DeviceGuard guard(deviceLock.Get());
+            context->CopyResource(backBuffer.Get(), gpuFront.Get());
+        }
         w = screenW;
         h = screenH;
         // Avoid churning buffers on short transitions. After a sustained
@@ -375,9 +370,9 @@ void Output::frame() {
     if (w) {
         frameWidth = w;
         frameHeight = h;
-        ++frames;
-        dirty = true;
+        if (upload && !gpuFront) uploadFrame();
     }
+    return w != 0;
 }
 
 void Output::uploadFrame() {
@@ -387,6 +382,7 @@ void Output::uploadFrame() {
         // Copy the complete picture while the producer cannot update it.
         AcquireSRWLockExclusive(&lock);
         if (gpuPending) {
+            frameSerial = produced;
             gpuPending = false;
             InterlockedExchange(&ready, 0);
         }
@@ -424,13 +420,45 @@ HRESULT Output::present(bool drawing) {
     return submit();
 }
 
-HRESULT Output::submit() {
+// A latency slot is permission to submit, not proof of scanout. Wait
+// without holding the frame or device lock, before sampling the picture.
+// Some Phone drivers expose the interface but never signal the event.
+bool Output::awaitSlot(unsigned ms) {
+    if (!latency || slotReady) return true;
+    DWORD result = WaitForSingleObjectEx(latency.get(), ms, FALSE);
+    if (result == WAIT_OBJECT_0) {
+        timeouts = 0;
+        slotReady = true;
+    } else if (result == WAIT_TIMEOUT && ++timeouts < 6) {
+        return false;
+    } else {
+        latency.reset();
+    }
+    return true;
+}
+
+HRESULT Output::displayStats(DXGI_FRAME_STATISTICS& stats) {
+    DeviceGuard guard(deviceLock.Get());
+    return chain->GetFrameStatistics(&stats);
+}
+
+HRESULT Output::submit(bool worker) {
+    if (!awaitSlot(0)) {
+        ++retries;
+        return S_FALSE;
+    }
     // A busy swap chain must not hold the render thread's D2D lock for
     // the whole refresh. Retry the prepared buffer after pumping input.
     DeviceGuard guard(deviceLock.Get());
     HRESULT hr = chain->Present(1, nonblocking ? DXGI_PRESENT_DO_NOT_WAIT : 0);
     if (nonblocking && (hr == DXGI_ERROR_INVALID_CALL || hr == DXGI_ERROR_UNSUPPORTED || hr == E_INVALIDARG)) {
         nonblocking = false;
+        // A driver can stop accepting nonblocking flips after startup.
+        // Hand the prepared buffer back to XAML before a blocking retry.
+        if (worker) {
+            ++retries;
+            return S_FALSE;
+        }
         hr = chain->Present(1, 0);
     }
     if (hr == DXGI_ERROR_WAS_STILL_DRAWING && nonblocking) {
@@ -439,6 +467,7 @@ HRESULT Output::submit() {
         if (++retries < 500) return S_FALSE;
         hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     }
+    slotReady = false;
     retries = 0;
     return hr;
 }

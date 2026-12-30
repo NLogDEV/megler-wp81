@@ -1380,8 +1380,7 @@ MG_HOSTAPI bool mg_host_probe_breakpoints(char *out, size_t size);
 /* The feature level of a Direct3D 11 device (an ID3D11Device *), as D3D_FEATURE_LEVEL numbers it (0x9300, 0xb100); 0 where there is no Direct3D. */
 MG_HOSTAPI int mg_host_d3d11_feature_level(void *device);
 #ifdef MG_WP81
-MG_HOSTAPI bool mg_phone_fence_submit(void *device, void **event);
-MG_HOSTAPI bool mg_phone_fence_ready(void *device, void *event);
+MG_HOSTAPI bool mg_phone_fence_submit(void *device, void **event, void *previous);
 MG_HOSTAPI void mg_phone_fence_free(void *event);
 #endif
 /*

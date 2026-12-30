@@ -88,6 +88,18 @@ static void retainedFrameTest() {
 }
 
 int main() {
+    FrameCounts sample;
+    sample.accepted(1);
+    sample.accepted(4);
+    sample.accepted(4); // overlay only
+    assert(sample.submitted == 3 && sample.repeated == 1 && sample.replaced == 2);
+    sample = {sample.last};
+    sample.accepted(6);
+    assert(sample.submitted == 1 && sample.replaced == 1);
+    sample = {~0u};
+    sample.accepted(0);
+    assert(!sample.replaced && !sample.repeated);
+
     assert(androidDensity(480)==213 && androidDensity(720)==320);
     assert(androidDensity(768)==341 && androidDensity(1080)==480);
     const uint64_t mb = 1ull << 20;

@@ -98,6 +98,7 @@ poll_flags = []
 
 
 def poll(ctx, event, data, size):
+    assert event == query + 0x1000 and ctx == context
     poll_flags.append(read(cpu.reg_read(UC_ARM_REG_SP)))
     return status.pop(0) if len(status) > 1 else status[0]
 
@@ -105,19 +106,20 @@ def poll(ctx, event, data, size):
 words(symbols['__imp_Sleep'], hook(slot+0x400, lambda *_: 0))
 method(context, 29, poll)
 method(query, 2, lambda *_: events.append('free'))
+previous = query + 0x1000
+assert call('mg_phone_fence_submit', device, slot, 0) and not poll_flags
 for i in range(2):
-    assert call('mg_phone_fence_submit', device, slot) and read(slot) == query
+    assert call('mg_phone_fence_submit', device, slot, previous) and read(slot) == query
     assert events[-3:] == [('end', query), 'flush', 'release']
-    assert call('mg_phone_fence_ready', device, query)
 assert events.count('create') == 1
 assert poll_flags == [1, 1]  # immediate completions never force submission
 status = [1, 1, 0]
-assert call('mg_phone_fence_ready', device, query)
-assert poll_flags[-3:] == [1, 0, 0]  # permit driver progress while busy
+assert call('mg_phone_fence_submit', device, slot, previous)
+assert poll_flags[-3:] == [1, 0, 1]  # allow just one progress flush
 for failure in (1, 0x887a0005):  # busy until timeout, device removed
     status[0] = failure
-    assert not call('mg_phone_fence_ready', device, query)
-assert events.count('release') == 7
+    assert not call('mg_phone_fence_submit', device, slot, previous)
+assert events.count('release') == events.count('flush') == 6
 call('mg_phone_fence_free', query)
 assert events[-1] == 'free'
 print('Packaged D3D11 event submission, reuse, completion, timeout and device removal passed')
@@ -143,16 +145,16 @@ def present(obj, interval, flags, unused):
 method(chain, 8, present)
 for attempt in range(1, 501):
     status = [0x887a000a]  # DXGI_ERROR_WAS_STILL_DRAWING
-    assert call(submit, output) == (1 if attempt < 500 else 0x800705b4)
+    assert call(submit, output, 0) == (1 if attempt < 500 else 0x800705b4)
     assert events[-3:] == ['enter', 8, 'leave'] and not status
 assert read(output+64) == 0
 for hr in (0, 0x887a0005):
     status = [hr]
-    assert call(submit, output) == hr and events[-3:] == ['enter', 8, 'leave']
+    assert call(submit, output, 0) == hr and events[-3:] == ['enter', 8, 'leave']
 status = [0x887a0004, 0]  # present flags unsupported on this device
-assert call(submit, output) == 0 and events[-4:] == ['enter', 8, 0, 'leave']
+assert call(submit, output, 0) == 0 and events[-4:] == ['enter', 8, 0, 'leave']
 status = [0]
-assert call(submit, output) == 0 and events[-3:] == ['enter', 0, 'leave']
+assert call(submit, output, 0) == 0 and events[-3:] == ['enter', 0, 'leave']
 print('Packaged nonblocking Present, lock release, stuck-chain timeout and driver fallback passed')
 
 # Mock two direct layers and the shared device lock. The real compositor

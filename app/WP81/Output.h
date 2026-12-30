@@ -10,6 +10,7 @@
 #include <xaudio2.h>
 #include <string>
 #include <map>
+#include <memory>
 #include <vector>
 #include "megler.h"
 #include "PhoneDisplay.h"
@@ -41,17 +42,19 @@ struct Output {
     unsigned retries = 0;
     unsigned canvasGeneration = 0;
     bool needsRebuild() const;
-    HRESULT submit();
+    HRESULT submit(bool worker = false);
+    HRESULT displayStats(DXGI_FRAME_STATISTICS& stats);
     void uploadFrame();
     static bool frameReady();
-    static void notify(ABI::Windows::UI::Core::ICoreDispatcher*, ABI::Windows::UI::Core::IDispatchedHandler*);
+    static void signalFrames(HANDLE);
+    static unsigned producedCount();
     static void connect(megler_gfx_host& gfx, unsigned (*trim)(unsigned));
-    HRESULT createDevice(ICoreWindow*, ISwapChainPanelNative*, bool shared);
+    HRESULT createDevice(ICoreWindow*, ISwapChainPanelNative*, bool shared, bool waitable);
     static void turnTo(int rotation);
     float height = 600;
     int widthPx = 480, heightPx = 800;
     bool dirty = true;
-    HRESULT create(ICoreWindow*, ISwapChainPanelNative*);
+    HRESULT create(ICoreWindow*, ISwapChainPanelNative*, bool safeStart);
     HRESULT sizePanel(float width, float height);
     void trim();
     void label(const wstring&, float x, float y, float size, UINT32 rgb, float width = 320, float lines = 1.5f);
@@ -65,7 +68,13 @@ struct Output {
     UINT32 onAccent() const { return brightness(accent)>145000 ? 0 : 0xffffff; }
     UINT32 highlight() const { return (night ? brightness(accent)<105000 : brightness(accent)>140000) ? ink() : accent; }
     void readTheme();
-    void frame();
+    bool takeFrame(bool upload);
+    bool awaitSlot(unsigned ms);
+    unsigned frameSerial = 0;
+    struct CloseLatency { void operator()(HANDLE h) const { CloseHandle(h); } };
+    std::unique_ptr<void, CloseLatency> latency;
+    bool slotReady = false;
+    unsigned timeouts = 0;
     HRESULT present(bool drawing = true);
     static void pixelsPart(void*, const void*, int, int, int, int, int, int, int);
     static void pixels(void*, const void*, int, int, int);

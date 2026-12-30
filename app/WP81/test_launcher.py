@@ -92,35 +92,23 @@ for interval in (0, 25, 25, 0, 0, 3500, 1, 1, 0):
 assert events == [250000, 'start', 'stop', 35000000, 'start', 'stop', 10000, 'start', 'stop'], events
 print('ARM XAML factory probe, timer cadence, idle stop and restart passed')
 
-# Simulate a backlog of complete pictures before the dispatcher catches up.
-# RunAsync must follow the producer unlock and enqueue one wake per burst.
+# A backlog wakes the presenter only on the first complete picture of
+# each burst. Removing its event must still allow UI-only presentation.
 events.clear()
-queue, callback, table = stop+0x5000, stop+0x5100, stop+0x5200
-words(symbol('?dispatcher@phone'), queue)
-words(symbol('?wake@phone'), callback)
-words(queue, table)
-words(callback, table)
-noop = hook(stop+0x5400, lambda *_: 1)
-words(table+4, noop, noop)
-words(symbol('__imp_ReleaseSRWLockExclusive'), hook(stop+0x5500, lambda *_: events.append('unlock')))
-
-
-def dispatch(obj, priority, handler, result):
-    assert (obj, priority, handler) == (queue, 0, callback)
-    assert events[-1] == 'unlock'
-    events.append('post')
-    return words(result, 0)
-
-
-words(table+8*4, hook(stop+0x5600, dispatch))
+words(symbol('?frameEvent@phone'), 123)
+words(symbol('__imp_SetEvent'), hook(stop+0x5400, lambda h, *_: events.append(h) or 1))
 for _ in range(2):
     words(symbol('?ready@phone'), 0)
     for i in range(40):
         call('?pictureReady@phone', 0)
-        call('?unlockProducer@phone')
         assert read(symbol('?ready@phone')) == 1
-assert events == (['unlock', 'post'] + ['unlock'] * 39) * 2
-print('ARM producer posted two callbacks for two bursts of 40 frames, both outside the lock')
+assert events == [123, 123]
+assert read(symbol('?produced@phone')) == 80
+words(symbol('?frameEvent@phone'), 0)
+words(symbol('?ready@phone'), 0)
+call('?pictureReady@phone', 0)
+assert read(symbol('?ready@phone')) == 1 and events == [123, 123]
+print('ARM producer signaled once per burst of 40 frames and accepted UI fallback')
 
 # XAML measures the host in logical units while Android renders pixels.
 # Exercise the real ARM scale calculation for native, limited and resumed views.
@@ -135,6 +123,7 @@ def transform(obj, address, *_):
     matrices.append(struct.unpack('<6f', cpu.mem_read(address, 24)))
 
 
+noop = hook(stop+0x6300, lambda *_: 1)
 words(vtable, hook(stop+0x6400, lambda obj, iid, result, unused: words(result, chain)), noop, noop)
 words(vtable+34*4, hook(stop+0x6500, transform))
 for width, height in [(480, 800), (480, 853), (768, 1280), (1080, 1920)]:
@@ -152,3 +141,146 @@ for width, height in [(480, 800), (480, 853), (768, 1280), (1080, 1920)]:
         assert (xy, yx, x, y) == (0, 0, 0, 0)
         assert abs(sx * width - w) < .001 and abs(sy * height - h) < .001
 print('ARM XAML panel bounds, limited and native buffer scales and zero-size transition passed')
+
+# Drive one iteration of the packaged worker at a time. The fake driver
+# delays its slot, rejects a busy flip and loses the device on demand.
+worker, context, guard, texture, back = (stop+i for i in (0x7000, 0x8000, 0x9000, 0xa000, 0xb000))
+step = '?step@FramePresenter@phone'
+ready = symbol('?ready@phone')
+words(worker, output, 123, 456, 0, 1)  # output, wake, thread, gate, enabled
+words(worker+112, 1)  # assigned
+words(output+32, back, context)
+words(output+56, guard, 1, 0)
+words(output+96, 777)  # latency handle
+words(symbol('?picture@phone'), texture)
+words(symbol('?screenW@phone'), 480)
+words(symbol('?screenH@phone'), 800)
+for obj in (context, guard, texture):
+    words(obj, obj+0x100)
+words(texture+0x104, noop, noop)
+events.clear()
+slots, flips = [], []
+
+
+def wait_slot(h, timeout, alertable, unused):
+    assert (h, timeout, alertable) == (777, 20, 0)
+    events.append('wait')
+    return slots.pop(0)
+
+
+def copy(ctx, dst, src, unused):
+    assert (ctx, dst, src) == (context, back, texture)
+    events.append('copy')
+
+
+def flip(obj, sync, flags, unused):
+    assert (obj, sync, flags) == (chain, 1, 8)
+    events.append('flip')
+    return flips.pop(0)
+
+
+def mock(name, offset, fn):
+    words(symbol('__imp_' + name), hook(stop+offset, fn))
+
+
+mock('AcquireSRWLockExclusive', 0xc000, lambda *_: events.append('lock'))
+mock('ReleaseSRWLockExclusive', 0xc100, lambda *_: events.append('unlock'))
+mock('WaitForSingleObjectEx', 0xc200, wait_slot)
+mock('CloseHandle', 0xc300, lambda h, *_: events.append(('close', h)) or 1)
+mock('QueryPerformanceCounter', 0xc400, lambda dst, *_: words(dst, 1000, 0) or 1)
+mock('QueryPerformanceFrequency', 0xc500, lambda dst, *_: words(dst, 1000000, 0) or 1)
+words(context+0x100+47*4, hook(stop+0xc600, copy))
+words(vtable+8*4, hook(stop+0xc700, flip))
+words(guard+0x110, hook(stop+0xc800, lambda *_: events.append('enter')),
+      hook(stop+0xc900, lambda *_: events.append('leave')))
+
+# No frame or device lock during the latency wait. Newer frames replace
+# the queued picture even during a busy retry, using the same granted slot.
+words(symbol('?produced@phone'), 1)
+slots[:] = [258, 0]  # WAIT_TIMEOUT then WAIT_OBJECT_0
+flips[:] = [0x887a000a, 0]
+assert call(step, worker) == 0 and events == ['wait'] and read(ready) == 1
+call('?pictureReady@phone', 0)
+assert call(step, worker) == 1 and not read(ready)
+transfer = ['lock', 'enter', 'copy', 'leave', 'unlock', 'enter', 'flip', 'leave']
+assert events == ['wait', 'wait'] + transfer, events
+assert read(worker+24) == 0 and read(worker+56) == 1
+events.clear()
+call('?pictureReady@phone', 0)
+assert call(step, worker) == 0xffffffff and events == transfer, events
+assert read(worker+24) == 1 and read(worker+40) == 3
+assert read(worker+44) == 1 and read(worker+52) == 2
+events.clear()
+assert call(step, worker) == 0xffffffff and not events
+
+# Defer a UI handoff if the worker still owns the gate. The disabled
+# worker must leave the pending picture untouched until resumed.
+available = [0, 1]
+mock('TryAcquireSRWLockExclusive', 0xca00, lambda *_: available.pop(0))
+call('?pictureReady@phone', 0)
+assert not call('?park@FramePresenter@phone', worker) and read(worker+112)
+assert call(step, worker) == 0xffffffff and not events and read(ready)
+assert call('?park@FramePresenter@phone', worker) and not read(worker+112)
+call('?resume@FramePresenter@phone', worker, output)
+assert events == ['unlock', 123]
+events.clear()
+
+# A driver with a stuck latency handle falls back to vsync. A failed
+# Present must stop the worker and surface its reason on the UI thread.
+slots[:] = [258] * 6
+flips[:] = [0x887a0005]
+for _ in range(5):
+    assert call(step, worker) == 0 and read(ready)
+assert call(step, worker) == 0xffffffff
+assert events == ['wait']*6 + [('close', 777)] + transfer, events
+assert not read(output+96) and not read(worker+16)
+assert read(worker+28) == 0x887a0005 and read(worker+24) == 1
+# An unsupported flag mid-session must never make the worker block in
+# Present. The UI retries that same buffer without waiting for a new one.
+words(worker+16, 1)
+words(worker+28, 0)
+call('?pictureReady@phone', 0)
+events.clear()
+flips[:] = [0x887a0004]
+assert call(step, worker) == 0xffffffff and events == transfer
+assert not read(worker+16) and not (read(output+60) & 255) and read(output+64) == 1
+words(vtable+8*4, hook(stop+0xcb00, lambda obj, sync, flags, _: events.append((sync, flags))))
+assert call('?submit@Output@phone', output, 0) == 0
+assert events[-3:] == ['enter', (1, 0), 'leave'] and not read(output+64)
+print('ARM slot waits, newest-frame retry, frame accounting, UI handoff and GPU failure passed')
+
+# Recreate a producer running twice as fast as presentation. Inspect the
+# real log arguments at the ARM varargs boundary without invoking the CRT.
+samples = []
+
+
+def capture(dst, size, fmt, path):
+    if size == 384:
+        assert bytes(cpu.mem_read(path, 6)) == b'worker'
+        sp = cpu.reg_read(UC_ARM_REG_SP)
+        samples.append(struct.unpack('<dddIIII', cpu.mem_read(sp+8, 40)))
+    return words(dst, 0)
+
+
+hook(symbol('snprintf'), capture)
+hook(symbol('?logLine@phone'), lambda *_: 0)
+words(vtable+8*4, hook(stop+0xcc00, flip))
+words(vtable+16*4, hook(stop+0xcd00, lambda *_: 0x887a0004))  # statistics unavailable
+words(worker+16, 1)
+words(output+60, 1)
+words(symbol('?produced@phone'), 0)
+cpu.mem_write(worker+40, bytes(72))
+mock('QueryPerformanceFrequency', 0xce00, lambda dst, *_: words(dst, 3000000, 0) or 1)
+mock('QueryPerformanceCounter', 0xcf00, lambda dst, *_: words(dst, clock, 0) or 1)
+clock = 1000
+words(worker+72, clock, 0)  # beginning of the first sample window
+for burst in (2, 1):
+    flips[:] = [0] * (300 // burst)
+    for i in range(300):
+        call('?pictureReady@phone', 0)
+        clock += 50000
+        if (i + 1) % burst == 0:
+            assert call(step, worker) == 0xffffffff
+assert samples == [(5.0, 60.0, 30.0, 150, 0, 150, 0),
+                   (5.0, 60.0, 60.0, 300, 0, 0, 0)], samples
+print('ARM telemetry distinguished 30 and 60 fps submissions at a simulated 60 fps input')

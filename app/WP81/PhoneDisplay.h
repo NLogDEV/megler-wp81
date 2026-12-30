@@ -37,6 +37,19 @@ inline GraphicsBudget graphicsBudget(unsigned pressure) {
     return {16 * mb, 16 * mb};
 }
 
+// Serials identify complete Android pictures, independent of Present
+// attempts. Count replacements only when a newer picture actually flips.
+struct FrameCounts {
+    unsigned last = 0, submitted = 0, repeated = 0, replaced = 0, busy = 0;
+    void accepted(unsigned serial) {
+        ++submitted;
+        const unsigned delta = serial - last;
+        if (delta) replaced += delta - 1;
+        else ++repeated;
+        last = serial;
+    }
+};
+
 // Keep retries below a refresh period while leaving the device lock free.
 inline unsigned presentDelay(unsigned retries) {
     return retries < 3 ? 1 : retries < 8 ? 2 : 4;

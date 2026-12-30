@@ -363,6 +363,8 @@ struct Session {
     }
 };
 
+#include "Presenter.inl"
+
 class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOriginateError>, X::IApplicationOverrides, ComposableBase<X::IApplicationFactory>> {
     InspectableClass(L"Megler.Phone.App", BaseTrust)
     // During CreateInstance, the XAML factory may probe the outer object.
@@ -419,7 +421,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         int turn = requestedTurn(InterlockedCompareExchange(&session->orientation,0,0), session->rotation);
         int bars = InterlockedCompareExchange(&session->bars,0,0);
         statusBar(turn || (bars & (MEGLER_BAR_STATUS | MEGLER_BAR_NAVIGATION)));
-        if (turn == session->rotation) return;
+        if (turn == session->rotation || !presenter.park()) return;
         cancelTouches();
         session->rotation = turn;
         session->width = turn & 1 ? ui.heightPx : ui.widthPx;
@@ -681,8 +683,6 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             }
             HRESULT hr = guest.poll();
             if (FAILED(hr)) guest.failed(hr);
-            ui.frame();
-            if (ui.frames && showingStartup) closeStartup();
             if(modal())return;
             session->keyboard.update(ui);
         }
@@ -775,7 +775,11 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
     void rebuildDisplay(HRESULT failure) {
         if (FAILED(failure) && ui.deviceLock)
             megler::app::GfxHost::shared().deviceFailed("phone present", failure, ui.device.Get());
-        HRESULT hr = ui.create(window.Get(), panel.Get());
+        // A flip could finish between the tick's counter read and park().
+        // Do not paint a new, empty chain using the retired frame count.
+        presenter.drain();
+        presenter.stats = {};
+        HRESULT hr = ui.create(window.Get(), panel.Get(), session->safeStart);
         if (FAILED(hr)) {
             // The XAML compositor may still be releasing the retired chain.
             logLine(MEGLER_LOG_WARN, "phone: retrying display creation", nullptr);
@@ -788,28 +792,10 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         logLine(MEGLER_LOG_INFO, ui.deviceLock ? "phone: restored shared display" :
                                                "phone: restored separate display", nullptr);
     }
-    // Time UI submissions separately from producer fences and composition.
-    // Include retries, excluding time spent pumping events between attempts.
-    LARGE_INTEGER presentFrequency{};
-    LONGLONG presentTicks = 0;
-    unsigned presentFrames = 0, presentBusy = 0;
     HRESULT presentGame(bool retry) {
-        if (!presentFrequency.QuadPart) QueryPerformanceFrequency(&presentFrequency);
-        LARGE_INTEGER start, end;
-        QueryPerformanceCounter(&start);
-        HRESULT hr = retry ? ui.submit() : ui.present(session->keyboard.visible);
-        QueryPerformanceCounter(&end);
-        presentTicks += end.QuadPart - start.QuadPart;
-        if (hr == S_FALSE) ++presentBusy;
-        if (hr == S_OK && ++presentFrames == 300) {
-            char line[160];
-            snprintf(line, sizeof(line), "phone: 300 frames, UI present %.2f ms/frame, %u busy retries",
-                     1000.0 * presentTicks / presentFrequency.QuadPart / presentFrames, presentBusy);
-            logLine(MEGLER_LOG_INFO, line, nullptr);
-            presentFrames = presentBusy = 0;
-            presentTicks = 0;
-        }
-        return hr;
+        using Path = PresentLog::Path;
+        return presenter.stats.present(ui, retry ? Path::Retry :
+            session->keyboard.visible ? Path::Keyboard : Path::Game);
     }
     void paint() {
         if (state == Playing && ui.frames && !modal()) {
@@ -837,7 +823,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         ui.target->Clear(D2D1::ColorF(ui.paper()));
         {
             ui.label(L"MEGLER",18,24,15,ui.ink());
-            ui.label(L"0.2.0.18",253,24,14,ui.muted(),90);
+            ui.label(L"0.2.0.19",253,24,14,ui.muted(),90);
             if(modal())drawPrompt();
             else if(active()&&watchdog.seen&&!ui.frames)ui.label(L"Waiting for the app…",18,140,24,ui.ink());
             else if (state == Finished || showingStartup) {
@@ -976,7 +962,11 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 schedule(shown ? 1 : 0);
                 watchdog.reset(GetTickCount64());
                 if (shown && canRun) ui.readTheme();
-                if (!shown) { tracking = false; ui.retries = 0; }
+                if (!shown) {
+                    tracking = false;
+                    presenter.park();
+                    resetTiming = true;
+                }
                 if (!shown && state == Playing) cancelTouches();
                 ui.dirty = true;
                 if (state == Playing) {
@@ -1029,6 +1019,8 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         CHECK(app->add_Suspending(Callback<F::IEventHandler<A::SuspendingEventArgs*>>(
             [this](IInspectable*, A::ISuspendingEventArgs*) -> HRESULT {
                 suspended = true;
+                presenter.park();
+                resetTiming = true;
                 schedule(0);
                 if (state == Playing) {
                     cancelTouches();
@@ -1038,7 +1030,8 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                     megler_settle_files();
                 }
                 if (logFile != INVALID_HANDLE_VALUE) FlushFileBuffers(logFile);
-                ui.trim();
+                trimPending = !presenter.park();
+                if (!trimPending) ui.trim();
                 return S_OK;
             }).Get(), &t));
         return app->add_Resuming(Callback<F::IEventHandler<IInspectable*>>(

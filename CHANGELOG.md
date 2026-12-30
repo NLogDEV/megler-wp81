@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Test build 0.2.0.19
+
+- Present Android frames on a dedicated thread. Keep the XAML launcher, keyboard and prompts on the UI thread.
+- Wait for swap chain capacity before taking the newest frame on supported drivers. Reduce repeated GPU flushes during texture handoff.
+- Log frame production, successful submissions, replacements and long gaps separately.
+
 ### Test build 0.2.0.18
 
 - Use native Windows Phone XAML for the app list, demos, settings, app options and installer.

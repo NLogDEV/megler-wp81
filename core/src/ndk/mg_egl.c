@@ -8468,8 +8468,7 @@ bool mg_egl_phone_fence(void *producer, void **current, void *previous)
 {
     bool ok;
     turn_begin();
-    ok = producer == g_d3d_device && mg_phone_fence_submit(producer, current) &&
-         (!previous || mg_phone_fence_ready(producer, previous));
+    ok = producer == g_d3d_device && mg_phone_fence_submit(producer, current, previous);
     turn_end();
     return ok;
 }
