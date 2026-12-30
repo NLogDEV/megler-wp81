@@ -1,4 +1,4 @@
-"""Exercise the packaged ARM ELF relocator and D3D11 producer queries."""
+"""Exercise the packaged ARM loader, graphics synchronization and game timing."""
 import struct
 from arm_host import cpu, symbol, symbols, words, hook, stop, stack
 from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_SP, UC_ARM_REG_LR, UC_ARM_REG_PC
@@ -94,17 +94,30 @@ method(device, 40, lambda d, dst, *_: words(dst, context))
 method(context, 2, lambda *_: events.append('release'))
 method(context, 28, lambda c, q, *_: events.append(('end', q)))
 method(context, 111, lambda *_: events.append('flush'))
-method(context, 29, lambda *_: status[0])
+poll_flags = []
+
+
+def poll(ctx, event, data, size):
+    poll_flags.append(read(cpu.reg_read(UC_ARM_REG_SP)))
+    return status.pop(0) if len(status) > 1 else status[0]
+
+
+words(symbols['__imp_Sleep'], hook(slot+0x400, lambda *_: 0))
+method(context, 29, poll)
 method(query, 2, lambda *_: events.append('free'))
 for i in range(2):
     assert call('mg_phone_fence_submit', device, slot) and read(slot) == query
     assert events[-3:] == [('end', query), 'flush', 'release']
     assert call('mg_phone_fence_ready', device, query)
 assert events.count('create') == 1
+assert poll_flags == [1, 1]  # immediate completions never force submission
+status = [1, 1, 0]
+assert call('mg_phone_fence_ready', device, query)
+assert poll_flags[-3:] == [1, 0, 0]  # permit driver progress while busy
 for failure in (1, 0x887a0005):  # busy until timeout, device removed
     status[0] = failure
     assert not call('mg_phone_fence_ready', device, query)
-assert events.count('release') == 6
+assert events.count('release') == 7
 call('mg_phone_fence_free', query)
 assert events[-1] == 'free'
 print('Packaged D3D11 event submission, reuse, completion, timeout and device removal passed')
@@ -166,3 +179,12 @@ for redraw in range(2):
     assert events[-6:] == ['lock', ('end', query), ('end', query+0x800), 'flush', 'unlock', 'release']
 assert events.count('create') == 1
 print('Direct layer read completion, retained redraws and one flush per composition passed')
+
+# Android Display reports both intervals as Java longs in nanoseconds.
+display = stop + 0xe000
+for method, expected in [('Display_app_offset', 1_000_000),
+                         ('Display_deadline', 1_000_000_000 // 60 - 5_000_000)]:
+    words(display + 24, 0xffffffff, 0xffffffff)
+    call(method, display)
+    assert read(display + 24) == expected and read(display + 28) == 0
+print('ARM Display vsync offset and presentation deadline passed')

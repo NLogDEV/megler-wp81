@@ -180,17 +180,40 @@ bool mg_dvm_add_dex_lazy(const void *data, size_t size, const char *label, int s
     return true;
 }
 
+/*
+ * A DEX file's bytes, for good: a view of the file where the host has one, so that a page no one looks at is not memory --
+ * Megler's own framework, 11.5 MB in two files, was read whole into every process --, else the file read whole (*mapped 0).
+ */
+static u8 *file_bytes(const char *path, size_t *size, size_t *mapped)
+{
+    void *base = NULL;
+    u8 *data = NULL;
+    mg_stat st;
+    int err;
+    mg_file *f = mg_file_open(path, MG_O_READ, &err);
+    *mapped = 0;
+    if (f && mg_file_stat(f, &st) && st.size > 0 && st.size < ((u64)1 << 31)) {
+        data = (u8 *)mg_file_map(f, 0, (size_t)st.size, &base, mapped);
+        if (data) *size = (size_t)st.size;
+        else *mapped = 0;
+    }
+    if (f) mg_file_close(f);
+    if (data) mg_dvm_dex_viewed(*mapped);
+    return data ? data : mg_file_read_all(path, size);
+}
+
 static bool add_dex_file(const char *path, bool boot)
 {
-    size_t size = 0;
-    u8 *data = mg_file_read_all(path, &size);
+    size_t size = 0, mapped = 0;
+    u8 *data = file_bytes(path, &size, &mapped);
     const char *slash = strrchr(path, '/');
     if (!data) {
         mg_warn("dvm: %s cannot be read", path);
         return false;
     }
     if (!add_dex(data, size, slash ? slash + 1 : path, boot)) {
-        free(data);
+        if (mapped) mg_section_unmap(data, mapped);
+        else free(data);
         return false;
     }
     return true;

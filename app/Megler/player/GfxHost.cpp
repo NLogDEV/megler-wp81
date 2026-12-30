@@ -3893,7 +3893,7 @@ void noteDrawing() {
     std::lock_guard<std::mutex> lock(s.statsMutex);
     const bool report = !s.statsAt || ticksToMs(now - s.statsAt) >= 5000.0;
 #ifdef MG_WP81
-    if (now >= s.nextBudgetCheck || (s.trimmed < 3 && now < s.oomUntil)) {
+    if (now >= s.nextBudgetCheck || (s.trimmed < 4 && now < s.oomUntil)) {
         s.nextBudgetCheck = now + msToTicks(250);
         if (!report) trimGraphicsCaches(false);
     }
@@ -5065,11 +5065,14 @@ bool takeFrame(const GpuDevice* d, Composition::Layer& l, void* handle, int widt
         const auto start = ticksNow();
         for (;;) {
             host.lockDevice();
-            HRESULT status = context->GetData(done, nullptr, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            HRESULT status = context->GetData(done, nullptr, 0, 0);
             host.unlockDevice();
             if (status == S_OK) break;
             const double elapsed = ticksToMs(ticksNow() - start);
-            if (status != S_FALSE || elapsed > 100) return false;
+            if (status != S_FALSE || elapsed > 500) {
+                if (FAILED(status)) gpuFailed("shared texture read query", status, d);
+                return false;
+            }
             if (elapsed < 0.25) SwitchToThread();
             else Sleep(1);
         }
@@ -6611,8 +6614,6 @@ constexpr int64_t sharedFromPixels = 256 * 256;
 /// larger than half of it (six million pixels) is not kept: the part drawn
 /// is copied for each drawing, as in memory.
 constexpr uint64_t keptBudget = (phone81 ? 16ull : 48ull) << 20;
-constexpr uint64_t trimmedBudget = (phone81 ? 6ull : 16ull) << 20;
-constexpr uint64_t trimmedTextures = (phone81 ? 4ull : 8ull) << 20;
 /// What they may hold now: keptBudget, or less while the addresses run short (trimGraphicsCaches).
 std::atomic<uint64_t> keptBudgetNow{keptBudget};
 
@@ -6660,14 +6661,16 @@ uint32_t largestFreeMb() {
 }
 
 uint64_t textureBudget(unsigned pressure) {
-    if (pressure >= 3) return 256u << 10;
-    if (pressure == 2) return 1u << 20;
-    return pressure ? trimmedTextures : keptBudget;
+#ifdef MG_WP81
+    return phone::graphicsBudget(pressure).textures;
+#else
+    return pressure ? (8ull << 20) : keptBudget;
+#endif
 }
 
 #ifdef MG_WP81
 unsigned phonePressure(State& s) {
-    if (ticksNow() < s.oomUntil) return 3;
+    if (ticksNow() < s.oomUntil) return 4;
     unsigned (*measure)(unsigned);
     {
         std::lock_guard<std::mutex> lock(s.windowMutex);
@@ -6702,7 +6705,11 @@ void trimGraphicsCaches(bool scanAddresses) {
     pressure = std::max(pressure, phonePressure(s));
 #endif
     if (pressure && pressure != s.trimmed) {
-        const uint64_t bitmapLimit = pressure >= 3 ? 0 : pressure == 2 ? (2ull << 20) : trimmedBudget;
+#ifdef MG_WP81
+        const uint64_t bitmapLimit = phone::graphicsBudget(pressure).bitmaps;
+#else
+        const uint64_t bitmapLimit = 16ull << 20;
+#endif
         const uint64_t textureLimit = textureBudget(pressure);
         uint64_t keptWas, spare;
         {

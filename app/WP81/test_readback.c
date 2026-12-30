@@ -108,7 +108,10 @@ static void test_sharing(void) {
 
 /* A display with DXGI export but no EGL_KHR_fence_sync. */
 static int surfaces[3], events[3], created, submissions, waits, releases, deliveries;
-static bool fail_wait, fail_bind;
+static bool fail_wait, fail_bind, removed;
+static int finishes, completed;
+static void finish_shared(void) { ++finishes; completed = submissions; }
+u32 mg_egl_device_removed(void) { return removed ? 0x887a0005 : 0; }
 void mg_lock_acquire(mg_lock *lock) {}
 void mg_lock_release(mg_lock *lock) {}
 void *mg_egl_phone_device(void *display) { return surfaces; }
@@ -121,6 +124,7 @@ bool mg_egl_phone_fence(void *device, void **event, void *previous) {
         assert(previous == &events[(slot + 2) % 3]);
         ++waits;
         if (fail_wait) return false;
+        completed = submissions - 1;
     }
     return true;
 }
@@ -139,7 +143,7 @@ static u32 make_shared(EGLDisplay d, EGLSurface draw, EGLSurface read, EGLContex
 }
 static bool receive(void *user, int layer, void *handle, int width, int height) {
     assert(layer == 0 && mg_wp81_ring_frame(handle));
-    assert(waits == deliveries + 1 && handle == &surfaces[deliveries % 3]);
+    assert(completed >= deliveries + 1 && handle == &surfaces[deliveries % 3]);
     ++deliveries;
     return true;
 }
@@ -163,9 +167,22 @@ static void test_ring(void) {
         assert(shown == (i > 0) && deliveries == i);
         assert(!mg_wp81_ring_frame(&surfaces[0]));
     }
+    // Simulate the first missed D3D11 query in the Flappy Bird log.
+    // The drain orders both pictures and the next successful submission
+    // must skip that old event, then resume normal asynchronous delivery.
+    g_fn[F_FINISH] = finish_shared;
     fail_wait = true;
+    assert(ring_frame(&s, &x, C.layers, &shown, &finished));
+    assert(shown && s.ring_n == 3 && finishes == 1 && waits == 8 && deliveries == 8);
+    fail_wait = false;
+    assert(ring_frame(&s, &x, C.layers, &shown, &finished));
+    assert(shown && finishes == 1 && waits == 8 && deliveries == 9);
+    assert(ring_frame(&s, &x, C.layers, &shown, &finished));
+    assert(shown && finishes == 1 && waits == 9 && deliveries == 10);
+    fail_wait = removed = true;
     assert(!ring_frame(&s, &x, C.layers, &shown, &finished));
-    assert(!s.ring_n && !s.producer && releases == 3 && deliveries == 7);
+    assert(!s.ring_n && !s.producer && releases == 3 && deliveries == 10 && finishes == 1);
+    removed = false;
     assert(s.handle == &surfaces[2]);
     fail_wait = false;
     fail_bind = true;
@@ -178,7 +195,7 @@ static void test_ring(void) {
     usage = 330ull << 20;
     assert(!ring_make(&s) && !s.ring_n && s.handle == surfaces);
     usage = 0;
-    puts("Shared producer rotation, query reuse, timeout, bind rollback and memory fallback passed");
+    puts("Shared producer rotation, query recovery, device loss, bind rollback and memory fallback passed");
 }
 
 int main(void) {

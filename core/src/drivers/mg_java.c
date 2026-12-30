@@ -2848,6 +2848,10 @@ static MG_HOSTCB const char *map_whose(const void *base, size_t size)
 static void meter_census(void)
 {
     u64 process = mg_mem_usage();
+    // On Windows the per-owner census already walks the entire process.
+    // Use its totals here, keeping the independent low-memory poll fresh.
+    mg_host_address_kinds k = {0};
+    const bool have_census = process && mg_host_address_census(&k, address_whose);
     mg_dvm_stats s;
     char mem[1500];
     mg_dvm_get_stats(&s);
@@ -2920,7 +2924,14 @@ static void meter_census(void)
         {
             u32 free_mb = 0, largest = 0, reserved = 0, committed = 0;
             size_t used = strlen(mem);
-            if (mg_host_address_space(&free_mb, &largest, &reserved, &committed)) {
+            const bool totals = have_census && k.has_space;
+            if (totals) {
+                free_mb = k.free_mb;
+                largest = k.largest_free_mb;
+                reserved = k.reserved_mb;
+                committed = k.committed_mb;
+            }
+            if (totals || mg_host_address_space(&free_mb, &largest, &reserved, &committed)) {
                 u32 reserves = 0;
                 const u32 held = mg_host_reserve_held(&reserves);
                 snprintf(mem + used, sizeof(mem) - used, "; addresses %u MB free (the largest stretch %u), %u reserved, %u committed", (unsigned)free_mb,
@@ -3026,12 +3037,11 @@ static void meter_census(void)
      * memory line's parts do not add up, this says where the rest is.
      */
     if (process) {
-        mg_host_address_kinds k;
         u32 gpu_used = 0, gpu_budget = 0, threads = 0, attached = 0;
         u64 frames = 0, c_reserved = 0, c_peak = 0;
         char sizes[700], chunks[100];
         int i, o;
-        if (mg_host_address_census(&k, address_whose)) {
+        if (have_census) {
             sizes[0] = 0;
             /* Each size with whose its allocations are: "599 of 1024 KB (the Java heap's arenas 420, thread stacks 170, others 9)". */
             for (i = 0; i < k.nsizes; i++) {

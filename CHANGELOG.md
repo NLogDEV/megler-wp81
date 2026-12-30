@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Test build 0.2.0.17
+
+- Keep OpenGL games on shared GPU textures after a late frame query when the device is healthy.
+- Retain a small bitmap cache under memory pressure to reduce repeated uploads in Discord Phoenix. Allocation failures still trigger emergency eviction.
+- Bring over upstream Megler’s file-backed DEX and JIT mappings, memory accounting and Swappy display timing for games.
+
 ### Test build 0.2.0.16
 
 - Refresh Discord Phoenix messages when the app updates a container without redoing text layout.

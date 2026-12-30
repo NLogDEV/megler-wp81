@@ -283,8 +283,8 @@ struct mg_dvm_jit_cached_dex {
 struct cache {
     char *path;
     u8 origin;                         /* MG_DVM_JIT_FROM_* */
-    const u8 *base;                    /* the file: an executable view of it, or a copy */
-    size_t size;
+    const u8 *base;                    /* the file: a view of it (`view`: one to run code from), or a copy */
+    size_t size, mapped;               /* mapped: what mg_section_unmap takes for `base`, 0 where that is a block of the heap's */
     bool view;
     const file_header *h;
     file_header hc;                    /* the header as it was checked, a copy of its own (view_code_wrong) */
@@ -373,6 +373,14 @@ static void drop_file(const char *path)
     free(aside);
 }
 
+/* A cache file's bytes given back: a view of `mapped` bytes, or a block of the heap's (0). */
+static void bytes_free(const u8 *base, size_t mapped)
+{
+    if (!base) return;
+    if (mapped) mg_section_unmap((void *)base, mapped);
+    else free((void *)base);
+}
+
 /* A file read and checked, or NULL with why not in *why (NULL: there is none). Its methods' own sums are checked as each is taken. */
 static cache *read_file(const char *path, u8 origin, const char **why)
 {
@@ -382,7 +390,7 @@ static cache *read_file(const char *path, u8 origin, const char **why)
     mg_file *f;
     cache *c = NULL;
     const u8 *base = NULL;
-    size_t size = 0;
+    size_t size = 0, mapped = 0;
     bool view = false;
     u32 i, sum;
     int err = 0;
@@ -410,6 +418,18 @@ static cache *read_file(const char *path, u8 origin, const char **why)
     if (!g_test_copy) {
         base = (const u8 *)mg_file_map_code(path, &size);
         view = base != NULL;
+        if (view) mapped = size;
+    }
+    /*
+     * Where the host runs no code from a file's view (iOS), a view to copy the methods from: read whole, the two files of Google
+     * Play held 9.3 MB of an iPad 2's memory for good, with the copies of what had been taken from them beside.
+     */
+    if (!base && !g_test_copy && (f = mg_file_open(path, MG_O_READ, &err)) != NULL) {
+        void *at = NULL;
+        base = (const u8 *)mg_file_map(f, 0, (size_t)st.size, &at, &mapped);
+        if (base) size = (size_t)st.size;
+        else mapped = 0;
+        mg_file_close(f);
     }
     if (!base) base = mg_file_read_all(path, &size);
     if (!base) REFUSE("it could not be read");
@@ -432,6 +452,7 @@ static cache *read_file(const char *path, u8 origin, const char **why)
     c->origin = origin;
     c->base = base;
     c->size = size;
+    c->mapped = mapped;
     c->view = view;
     c->h = (const file_header *)(const void *)base;
     c->hc = h;
@@ -459,10 +480,7 @@ static cache *read_file(const char *path, u8 origin, const char **why)
     }
     return c;
 fail:
-    if (base) {
-        if (view) mg_section_unmap((void *)base, size);
-        else free((void *)base);
-    }
+    bytes_free(base, mapped);
     return NULL;
 #undef REFUSE
 }
@@ -519,8 +537,7 @@ void mg_dvm_jit_cache_load(void)
                 int starts = starts_read(g_paths[k]);
                 if (starts >= 3) {
                     /* (Nothing of it has run: let go of, and the file made anew.) */
-                    if (c->view) mg_section_unmap((void *)c->base, c->size);
-                    else free((void *)c->base);
+                    bytes_free(c->base, c->mapped);
                     free(c->dexes);
                     free((void *)c->used);
                     free(c->path);

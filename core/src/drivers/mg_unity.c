@@ -821,8 +821,6 @@ static const mg_jhle g_unity_java[] = {
     { "android/view/Display", "getDisplayId", NULL, ret_zero },
     { "android/view/Display", "isWideColorGamut", NULL, ret_false },
     { "android/view/Display", "isHdr", NULL, ret_false },
-    { "android/view/Display", "getAppVsyncOffsetNanos", NULL, ret_zero },
-    { "android/view/Display", "getPresentationDeadlineNanos", NULL, ret_zero },
     { "android/view/Display", "getSupportedModes", NULL, ret_null },
     { "android/view/Display", "getMode", NULL, ret_null },
     { "android/view/Display", "getCutout", NULL, ret_null },

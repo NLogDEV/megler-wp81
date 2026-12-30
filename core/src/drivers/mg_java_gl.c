@@ -801,6 +801,7 @@ typedef struct gl_surf {
     void *ring_fence[3];
 #ifdef MG_WP81
     void *producer;
+    bool producer_drained;
 #endif
 } gl_surf;
 
@@ -2213,6 +2214,7 @@ static void ring_drop(gl_surf *s)
     s->ring_n = 0;
 #ifdef MG_WP81
     s->producer = NULL;
+    s->producer_drained = false;
 #endif
     s->ring_tried = false;
 }
@@ -2311,11 +2313,28 @@ static bool ring_frame(gl_surf *s, gl_ctx *x, layer *l, bool *shown, u64 *finish
 #ifdef MG_WP81
     u64 sync_start = mg_time_monotonic_ns();
     if (s->producer) {
-        if ((prev >= 0 && !s->ring_fence[prev]) ||
-            !mg_egl_phone_fence(s->producer, &s->ring_fence[cur], prev < 0 ? NULL : s->ring_fence[prev])) {
-            mg_warn("java: shared frame producer unavailable, switching to readback");
-            ring_drop(s);
-            return false;
+        const bool pending = prev >= 0 && !s->producer_drained;
+        if ((!pending || s->ring_fence[prev]) &&
+            mg_egl_phone_fence(s->producer, &s->ring_fence[cur], pending ? s->ring_fence[prev] : NULL)) {
+            s->producer_drained = false;
+        } else {
+            // A single late event used to disable GPU sharing for the
+            // entire session. Finish this context's work on both buffers
+            // before handing off the previous picture. On the next swap
+            // submit a fresh query without waiting on a stale one.
+            fn_flush finish = FN(fn_flush, F_FINISH, "glFinish");
+            if (!finish || s->producer != mg_egl_phone_device(E.display) || mg_egl_device_removed()) {
+                mg_warn("java: shared frame producer unavailable, switching to readback");
+                ring_drop(s);
+                return false;
+            }
+            finish();
+            if (mg_egl_device_removed()) {
+                ring_drop(s);
+                return false;
+            }
+            s->producer_drained = true;
+            mg_note_once("java: shared frame query missed, finished the producer and kept GPU sharing");
         }
         *finished = mg_time_monotonic_ns();
     } else

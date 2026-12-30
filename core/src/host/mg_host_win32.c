@@ -809,13 +809,25 @@ i64 mg_mem_touched_from(const void *lo, const void *hi)
     }
     if (!g_query_vm) return -1;
     while (a < end) {
-        size_t n = (size_t)((end - a) / page), i;
-        if (n > MG_COUNT(e)) n = MG_COUNT(e);
-        for (i = 0; i < n; i++) e[i].address = (PVOID)(a + i * page);
-        if (g_query_vm(GetCurrentProcess(), NULL, 4, e, n * sizeof(e[0]), NULL) < 0) return -1;
-        for (i = 0; i < n; i++)
-            if (e[i].flags & 1) return (i64)((uintptr_t)hi - (a + i * page));
-        a += n * page;
+        MEMORY_BASIC_INFORMATION info;
+        uintptr_t stop;
+        if (VirtualQuery((LPCVOID)a, &info, sizeof(info)) != sizeof(info) || !info.RegionSize) return -1;
+        stop = (uintptr_t)info.BaseAddress + (uintptr_t)info.RegionSize;
+        if (stop > end) stop = end;
+        /* (Skip uncommitted and guard regions: a lazy or resting 1 MB stack has 900+ KB reserved below its live top.) */
+        if (info.State != MEM_COMMIT || (info.Protect & PAGE_GUARD)) {
+            a = stop;
+            continue;
+        }
+        while (a < stop) {
+            size_t n = (size_t)((stop - a) / page), i;
+            if (n > MG_COUNT(e)) n = MG_COUNT(e);
+            for (i = 0; i < n; i++) e[i].address = (PVOID)(a + i * page);
+            if (g_query_vm(GetCurrentProcess(), NULL, 4, e, n * sizeof(e[0]), NULL) < 0) return -1;
+            for (i = 0; i < n; i++)
+                if (e[i].flags & 1) return (i64)((uintptr_t)hi - (a + i * page));
+            a += n * page;
+        }
     }
     return 0;
 }
@@ -8329,11 +8341,18 @@ bool mg_phone_fence_ready(void *device, void *event)
     if (!device || !event) return false;
     ID3D11Device_GetImmediateContext((ID3D11Device *)device, &ctx);
     const u64 start = mg_time_monotonic_ns();
-    do {
-        hr = ID3D11DeviceContext_GetData(ctx, (ID3D11Asynchronous *)event, NULL, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
+    UINT flags = D3D11_ASYNC_GETDATA_DONOTFLUSH;
+    for (;;) {
+        hr = ID3D11DeviceContext_GetData(ctx, (ID3D11Asynchronous *)event, NULL, 0, flags);
         if (hr != S_FALSE) break;
-        SwitchToThread();
-    } while (mg_time_monotonic_ns() - start < 100000000ull);
+        const u64 elapsed = mg_time_monotonic_ns() - start;
+        if (elapsed >= 100000000ull) break;
+        // A busy phone driver may need a progress check that permits a
+        // flush. Keep the common, already complete path free of flushes.
+        flags = 0;
+        if (elapsed < 1000000ull) SwitchToThread();
+        else Sleep(1);
+    }
     ID3D11DeviceContext_Release(ctx);
     return hr == S_OK;
 }
@@ -8612,6 +8631,7 @@ bool mg_host_address_census(mg_host_address_kinds *k, mg_address_whose_fn whose)
 {
     MEMORY_BASIC_INFORMATION info;
     SYSTEM_INFO si;
+    u64 free_bytes = 0, largest = 0, reserved_all = 0, committed_all = 0;
     u64 images = 0, views = 0, priv = 0, priv_reserved = 0, current = 0, current_reserved = 0, others_1mb_reserved = 0;
     void *base = NULL;
     bool guarded = false, combined = false;
@@ -8652,6 +8672,14 @@ bool mg_host_address_census(mg_host_address_kinds *k, mg_address_whose_fn whose)
             combined = false;
         }
         if (!more) break;
+        if (info.State == MEM_FREE) {
+            free_bytes += info.RegionSize;
+            if (info.RegionSize > largest) largest = info.RegionSize;
+        } else if (info.State == MEM_RESERVE) {
+            reserved_all += info.RegionSize;
+        } else {
+            committed_all += info.RegionSize;
+        }
         if (info.State == MEM_COMMIT) {
             if (info.Type == MEM_IMAGE) images += info.RegionSize;
             else if (info.Type == MEM_MAPPED) views += info.RegionSize;
@@ -8672,6 +8700,11 @@ bool mg_host_address_census(mg_host_address_kinds *k, mg_address_whose_fn whose)
     k->views_mb = (u32)(views >> 20);
     k->private_mb = (u32)(priv >> 20);
     k->private_reserved_mb = (u32)(priv_reserved >> 20);
+    k->has_space = true;
+    k->free_mb = (u32)(free_bytes >> 20);
+    k->largest_free_mb = (u32)(largest >> 20);
+    k->reserved_mb = (u32)(reserved_all >> 20);
+    k->committed_mb = (u32)(committed_all >> 20);
     k->others_1mb_reserved_mb = (u32)(others_1mb_reserved >> 20);
     /* The four sizes that hold the most, and of each the owners with the most of them (none named: NULL, said as "others"). */
     for (j = 0; j < 4 && nseen; j++) {

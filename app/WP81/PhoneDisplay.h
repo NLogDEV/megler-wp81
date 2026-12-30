@@ -9,7 +9,7 @@ inline int androidDensity(int width) { return (width * 160 + 180) / 360; }
 // A phone can have contiguous address space left but very little of its
 // process allowance. Leave room for a decoder and avoid cycling the caches
 // every time the working set fluctuates across the high watermark.
-// 0 normal, 1 trimmed, 2 low, 3 emergency eviction.
+// 0 normal, 1 trimmed, 2 low, 3 critical, 4 allocation failure.
 inline unsigned trimGraphics(unsigned trimmed, uint64_t used, uint64_t limit) {
     if (!limit || !used) return 0;
     // Commit climbs in bursts when a feed starts several image decoders.
@@ -20,6 +20,21 @@ inline unsigned trimGraphics(unsigned trimmed, uint64_t used, uint64_t limit) {
     if (smallBudget && used * 100 >= limit * (trimmed >= 2 ? 76 : 81)) return 2;
     const uint64_t reserve = (trimmed ? 96ull : 64ull) << 20;
     return used + reserve >= limit || (smallBudget && used * 100 >= limit * (trimmed ? 67 : 72));
+}
+
+// Zero cached bitmaps can turn a single Discord redraw into dozens of
+// uploads. Keep the hot icons and glyph pages until an allocation fails.
+// Level 4 lasts only for the allocation failure cooldown.
+struct GraphicsBudget {
+    uint64_t bitmaps, textures;
+};
+inline GraphicsBudget graphicsBudget(unsigned pressure) {
+    constexpr uint64_t mb = 1ull << 20;
+    if (pressure >= 4) return {0, mb / 4};
+    if (pressure == 3) return {2 * mb, mb};
+    if (pressure == 2) return {4 * mb, 2 * mb};
+    if (pressure == 1) return {6 * mb, 4 * mb};
+    return {16 * mb, 16 * mb};
 }
 
 // Keep retries below a refresh period while leaving the device lock free.

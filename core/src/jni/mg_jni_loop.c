@@ -887,7 +887,41 @@ static void Choreo_remove(mg_jcall *c)
 static void Choreo_frame_time(mg_jcall *c) { c->ret.j = now_ns() / VSYNC_NS * VSYNC_NS; }
 static void Choreo_interval(mg_jcall *c) { c->ret.j = VSYNC_NS; }
 
+/*
+ * When a frame reaches the app and the compositor, as a phone of 60 Hz says it: the app 1 ms after the vsync, and a picture for the
+ * next vsync is due 5 ms before it. Swappy works the compositor's delay out from the two (the period less the second, and 1 ms), and
+ * keeps a clock of its own by that and by when the choreographer's callbacks come. Both were 0 here, which made the delay 17.7 ms,
+ * longer than a frame: each callback then drew its period out a little, and a game that began at 18 pictures a second was at 5 a
+ * minute later (Hexcellence, reports 249 and 320).
+ */
+static void Display_app_offset(mg_jcall *c) { c->ret.j = 1000000; }
+static void Display_deadline(mg_jcall *c) { c->ret.j = VSYNC_NS - 5000000; }
+
 static void ret_void(mg_jcall *c) { (void)c; }
+
+/*
+ * com.google.androidgamesdk.SwappyDisplayManager, the half of Google's frame pacing library (Swappy) that asks Java for the display's rates on Android 9 to 11,
+ * from a DEX file in its native half. It is made with the address of that half, and tells it the period of each mode there is and the mode's number, and any change
+ * later: here the one there is, the choreographer's. Swappy waits for them before it shows a second picture, for good: Hexcellence (Unity 6) stood at its first one, its
+ * drawing thread in SwappyDisplayManager::getSupportedRefreshPeriods (reports 249 and 320).
+ */
+#define SWAPPY_DISPLAY "com/google/androidgamesdk/SwappyDisplayManager"
+#define SWAPPY_TOLD "(J[J[I)V"
+static void SwappyDisplay_init(mg_jcall *c)
+{
+    void *const told = mg_jni_native(SWAPPY_DISPLAY, "nSetSupportedRefreshPeriods", SWAPPY_TOLD);
+    mg_jvalue a[3];
+    if (!told) return;
+    memset(a, 0, sizeof(a));
+    a[0].j = c->args[0].j;
+    a[1].l = mg_jni_new_prim_array('J', 1);
+    a[2].l = mg_jni_new_prim_array('I', 1);
+    *(i64 *)a[1].l->u.arr.data = VSYNC_NS;
+    *(i32 *)a[2].l->u.arr.data = 1;                  /* (the first Display.Mode's number, as Android counts them) */
+    mg_jni_call_native(told, mg_jni_class_object(SWAPPY_DISPLAY), SWAPPY_TOLD, a);
+    mg_jni_unref(a[1].l);
+    mg_jni_unref(a[2].l);
+}
 
 /* Integer.parseInt, Long.parseLong (with a radix or without), Float.parseFloat, Double.parseDouble, Boolean.parseBoolean. */
 static void parse_number(mg_jcall *c)
@@ -1020,6 +1054,12 @@ static const mg_jhle k_table[] = {
     { "android/view/Choreographer", "removeFrameCallback", "(Landroid/view/Choreographer$FrameCallback;)V", Choreo_remove },
     { "android/view/Choreographer", "getFrameTimeNanos", "()J", Choreo_frame_time },
     { "android/view/Choreographer", "getFrameIntervalNanos", "()J", Choreo_interval },
+    { "android/view/Display", "getAppVsyncOffsetNanos", "()J", Display_app_offset },
+    { "android/view/Display", "getPresentationDeadlineNanos", "()J", Display_deadline },
+
+    { SWAPPY_DISPLAY, "<init>", "(JLandroid/app/Activity;)V", SwappyDisplay_init },
+    { SWAPPY_DISPLAY, "setPreferredDisplayModeId", "(I)V", ret_void },
+    { SWAPPY_DISPLAY, "terminate", "()V", ret_void },
     { NULL, NULL, NULL, NULL }
 };
 

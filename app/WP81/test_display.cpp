@@ -99,6 +99,15 @@ int main() {
     assert(trimGraphics(2, 320*mb, 390*mb) == 2);
     assert(trimGraphics(2, 310*mb, 390*mb) == 2);
     assert(trimGraphics(2, 358*mb, 390*mb) == 3);
+    // A feed can run here for minutes. Evict large photos while keeping
+    // the small pages available again as soon as an OOM cooldown ends.
+    assert(graphicsBudget(4).bitmaps == 0);
+    assert(graphicsBudget(trimGraphics(4, 346*mb, 390*mb)).bitmaps == 2*mb);
+    assert(graphicsBudget(3).textures == mb);
+    for (unsigned level = 1; level <= 4; ++level) {
+        assert(graphicsBudget(level).bitmaps < graphicsBudget(level-1).bitmaps);
+        assert(graphicsBudget(level).textures < graphicsBudget(level-1).textures);
+    }
     assert(trimGraphics(3, 321*mb, 390*mb) == 3);
     assert(trimGraphics(3, 319*mb, 390*mb) == 2);
     assert(trimGraphics(2, 290*mb, 390*mb) == 1);
