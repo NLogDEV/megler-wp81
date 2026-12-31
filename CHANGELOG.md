@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Test build 0.2.0.23
+
+- Let Messenger finish a tap when its gesture listener fails to load `X/XcF`. The pressed view receives the release and Android cancels the pending long press. The missing feature itself remains unavailable.
+
 ### Test build 0.2.0.22
 
 - Support ARM floating-point loads from earlier addresses, including WebP constants on the preceding page. Recheck the value before reusing translated code.

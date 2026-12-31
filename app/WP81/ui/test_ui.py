@@ -45,29 +45,40 @@ public class BoringLayout extends Layout {
     public static native BoringLayout make(CharSequence s, TextPaint p, int w, Alignment a, Metrics m,
                                            boolean pad, TextUtils.TruncateAt t, int h, boolean fallback);
 }""")
-    (tmp / 'App.java').write_text('package megler.test.hello; public class App extends android.app.Application {}')
+    # Exercise the package-scoped gesture observer in the offline test root.
+    # This fixture contains only the probe code and the hello resources.
+    package = 'com.facebook.orca'
+    (tmp / 'App.java').write_text('package ' + package + '; public class App extends android.app.Application {}')
+    activity = (here / 'probe/MainActivity.java').read_text()
+    (tmp / 'MainActivity.java').write_text(activity.replace('package megler.test.hello;', 'package ' + package + ';'))
     (tmp / 'PhoneLayout.java').write_text('''package megler;
 public final class PhoneLayout {
     public static native void dispatchLongPress(android.view.GestureDetector.OnGestureListener listener,
         android.view.MotionEvent event, String packageName);
-    public static native boolean dispatchTouch(android.view.Window.Callback c,
-        android.view.MotionEvent event, android.view.View decor);
+    public static native boolean dispatchTap(android.view.GestureDetector.OnGestureListener listener,
+        android.view.MotionEvent event, String packageName);
 }''')
     sdk = os.environ['ANDROID_JAR']
     run(['java', '-jar', os.environ['ECJ'], '-8', '-g:none', '-proc:none', '-cp', sdk, '-d', tmp,
-         *sorted((here / 'probe').glob('*.java')), here / 'HardwareRenderer.java',
+         here / 'probe/MessageHost.java', here / 'HardwareRenderer.java',
          *sorted((here / 'stubs').glob('*.java')), *tmp.glob('*.java')], check=True)
     run(['java', '-cp', os.environ['R8'], 'com.android.tools.r8.D8', '--min-api', '21',
-         '--lib', sdk, '--output', tmp, *tmp.glob('megler/test/hello/*.class'), *tmp.glob('com/discord/nativeapp/leyline/*.class')], check=True)
+         '--lib', sdk, '--output', tmp, *tmp.glob('com/facebook/orca/*.class'), *tmp.glob('com/discord/nativeapp/leyline/*.class')], check=True)
     apk = tmp / 'probe.apk'
     with ZipFile(args.hello) as hello, ZipFile(apk, 'w') as out:
         for name in hello.namelist():
             if name != 'classes.dex' and not name.startswith('META-INF/'):
-                out.writestr(name, hello.read(name))
+                data = hello.read(name)
+                if name == 'AndroidManifest.xml':
+                    old = 'megler.test.hello'.encode('utf-16-le')
+                    new = package.encode('utf-16-le')
+                    assert len(old) == len(new) and data.count(old) == 1
+                    data = data.replace(old, new)
+                out.writestr(name, data)
         out.write(tmp / 'classes.dex', 'classes.dex')
     result = run([args.runner.resolve(), '--java', 'app', apk, tmp / 'data', android, '-', '1',
                   '480x800@213', 'wait:1200'], stdout=PIPE, stderr=STDOUT, text=True,
                  errors='replace', timeout=100)
-    if result.returncode or 'PhoneUIProbe: PASS' not in result.stdout:
+    if result.returncode or 'PhoneUIProbe: PASS' not in result.stdout or 'GestureProbe: PASS' not in result.stdout:
         raise SystemExit(result.stdout + '\nUI probe failed')
     print('ARM Messenger missing-feature tap and long press, message queue, line clips, scaled touch, nested scrolling, span priority, inline icon advance, theme lookup, worker burst, forced measurement, cached row rebinding, container-only message updates, API 33 BoringLayout, listener mutation, character bounds, text alignment, changed and unchanged frames, HardwareRenderer, RGBA readback and YUV planes passed')

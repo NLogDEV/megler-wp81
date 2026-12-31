@@ -14,24 +14,21 @@ import android.text.style.ReplacementSpan;
 public final class PhoneLayout {
     private PhoneLayout() {}
 
-    // Some Messenger distributions refer to an absent feature DEX from
-    // onSingleTapUp. Consume that tap only. Never fake a resolved class
-    // or swallow linkage failures in startup, layout or other apps.
-    public static boolean dispatchTouch(android.view.Window.Callback callback,
-                                        MotionEvent event, View decor) {
+    // Messenger's gesture observer can throw before the activity passes
+    // UP to its views. Decline this tap inside the detector so it can
+    // cancel its hold timer and let normal view dispatch finish.
+    public static boolean dispatchTap(android.view.GestureDetector.OnGestureListener listener,
+                                      MotionEvent event, String packageName) {
         try {
-            return callback.dispatchTouchEvent(event);
+            return listener.onSingleTapUp(event);
         } catch (NoClassDefFoundError missing) {
-            if (event.getActionMasked() != MotionEvent.ACTION_UP ||
-                !"X/XcF".equals(missing.getMessage()) ||
-                !"com.facebook.orca".equals(decor.getContext().getPackageName())) throw missing;
-            android.util.Log.w("Megler", "Messenger tap ignored, missing feature class X/XcF");
-            return true;
+            if (!"X/XcF".equals(missing.getMessage()) ||
+                !"com.facebook.orca".equals(packageName)) throw missing;
+            android.util.Log.w("Megler", "Messenger tap observer unavailable, continuing touch dispatch");
+            return false;
         }
     }
 
-    // GestureDetector delivers long presses from its Handler, outside
-    // DecorView.dispatchTouchEvent. Limit recovery to the same feature.
     public static void dispatchLongPress(android.view.GestureDetector.OnGestureListener listener,
                                          MotionEvent event, String packageName) {
         try {

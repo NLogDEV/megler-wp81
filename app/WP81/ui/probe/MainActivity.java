@@ -461,42 +461,83 @@ public final class MainActivity extends Activity {
     }
 
     private String absent;
-    @Override public boolean dispatchTouchEvent(MotionEvent event) {
-        if (absent != null) throw new NoClassDefFoundError(absent);
-        return super.dispatchTouchEvent(event);
-    }
+    private int taps, holds, clicks, realHolds;
 
     private void missingFeature() {
-        View messenger = new View(new android.content.ContextWrapper(this) {
-            @Override public String getPackageName() { return "com.facebook.orca"; }
-        });
-        MotionEvent event = MotionEvent.obtain(1, 2, MotionEvent.ACTION_UP, 0, 0, 0);
-        try {
-            absent = "X/XcF";
-            check(megler.PhoneLayout.dispatchTouch(this, event, messenger), "missing Messenger tap");
-            android.view.GestureDetector.OnGestureListener listener =
-                new android.view.GestureDetector.SimpleOnGestureListener() {
-                    @Override public void onLongPress(MotionEvent e) { throw new NoClassDefFoundError(absent); }
-                };
-            megler.PhoneLayout.dispatchLongPress(listener, event, "com.facebook.orca");
-            for (int i = 0; i < 3; ++i) {
-                absent = i == 1 ? "X/Other" : "X/XcF";
-                if (i < 2) {
-                    try {
-                        megler.PhoneLayout.dispatchLongPress(listener, event, i == 0 ? getPackageName() : "com.facebook.orca");
-                        check(false, "ignored unrelated long press error");
-                    } catch (NoClassDefFoundError expected) {
-                        check(absent.equals(expected.getMessage()), "unexpected long press error");
-                    }
+        android.view.GestureDetector.OnGestureListener listener =
+            new android.view.GestureDetector.SimpleOnGestureListener() {
+                @Override public boolean onSingleTapUp(MotionEvent e) {
+                    ++taps;
+                    throw new NoClassDefFoundError(absent);
                 }
-                if (i == 2) event.setAction(MotionEvent.ACTION_DOWN);
+                @Override public void onLongPress(MotionEvent e) {
+                    ++holds;
+                    throw new NoClassDefFoundError(absent);
+                }
+            };
+        android.view.GestureDetector detector = new android.view.GestureDetector(this, listener);
+        long now = android.os.SystemClock.uptimeMillis();
+        MotionEvent event = MotionEvent.obtain(now, now, MotionEvent.ACTION_DOWN, 5, 5, 0);
+        try {
+            // Use the real detector and timer in the pinned framework. An
+            // unhandled UP must reach the pressed view, with no later hold.
+            absent = "X/XcF";
+            View button = new View(this);
+            button.setOnClickListener(new View.OnClickListener() {
+                public void onClick(View view) { ++clicks; }
+            });
+            button.layout(0, 0, 40, 40);
+            detector.onTouchEvent(event);
+            button.dispatchTouchEvent(event);
+            check(button.isPressed(), "button did not receive DOWN");
+            event.setAction(MotionEvent.ACTION_UP);
+            check(!detector.onTouchEvent(event) && taps == 1, "observer consumed UP");
+            check(button.dispatchTouchEvent(event), "button missed UP");
+            megler.PhoneLayout.dispatchLongPress(listener, event, "com.facebook.orca");
+            for (int i = 0; i < 2; ++i) {
+                absent = i == 1 ? "X/Other" : "X/XcF";
+                String pkg = i == 0 ? "megler.test.hello" : "com.facebook.orca";
                 try {
-                    megler.PhoneLayout.dispatchTouch(this, event, i == 0 ? new View(this) : messenger);
+                    megler.PhoneLayout.dispatchLongPress(listener, event, pkg);
+                    check(false, "ignored unrelated long press error");
+                } catch (NoClassDefFoundError expected) {
+                    check(absent.equals(expected.getMessage()), "unexpected long press error");
+                }
+                try {
+                    megler.PhoneLayout.dispatchTap(listener, event, pkg);
                     check(false, "swallowed unrelated class failure");
                 } catch (NoClassDefFoundError expected) {
                     check(absent.equals(expected.getMessage()), "wrong linkage error");
                 }
             }
+            final int expectedHolds = holds;
+            // A working observer still owns its tap. A held finger should
+            // still trigger once, and a cancelled one should not trigger.
+            android.view.GestureDetector.SimpleOnGestureListener normal =
+                new android.view.GestureDetector.SimpleOnGestureListener() {
+                    @Override public boolean onSingleTapUp(MotionEvent e) { return true; }
+                    @Override public void onLongPress(MotionEvent e) { ++realHolds; }
+                };
+            android.view.GestureDetector held = new android.view.GestureDetector(this, normal);
+            held.setOnDoubleTapListener(null);
+            event.setAction(MotionEvent.ACTION_DOWN);
+            held.onTouchEvent(event);
+            event.setAction(MotionEvent.ACTION_UP);
+            check(held.onTouchEvent(event), "working observer lost UP");
+            android.view.GestureDetector cancelled = new android.view.GestureDetector(this, normal);
+            event.setAction(MotionEvent.ACTION_DOWN);
+            held.onTouchEvent(event);
+            cancelled.onTouchEvent(event);
+            event.setAction(MotionEvent.ACTION_CANCEL);
+            cancelled.onTouchEvent(event);
+            new android.os.Handler().postDelayed(new Runnable() {
+                public void run() {
+                    check(clicks == 1 && !button.isPressed(), "button click or release missing");
+                    check(holds == expectedHolds, "spurious long press after UP");
+                    check(realHolds == 1, "real or cancelled hold misrouted");
+                    Log.i("GestureProbe", "PASS");
+                }
+            }, android.view.ViewConfiguration.getLongPressTimeout() + 100);
         } finally {
             absent = null;
             event.recycle();

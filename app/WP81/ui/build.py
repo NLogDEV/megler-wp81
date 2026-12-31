@@ -111,12 +111,18 @@ def gesture_handler(src):
     invoke-static {p1, v0, v1}, Lmegler/PhoneLayout;->dispatchLongPress(Landroid/view/GestureDetector$OnGestureListener;Landroid/view/MotionEvent;Ljava/lang/String;)V""")
 
 
+def gesture_detector(src):
+    # v5 is reassigned immediately after the callback in the pinned DEX.
+    return once(src,
+        "    invoke-interface {v1, p1}, Landroid/view/GestureDetector$OnGestureListener;->onSingleTapUp(Landroid/view/MotionEvent;)Z",
+        """    invoke-static {}, Landroid/app/ActivityThread;->currentPackageName()Ljava/lang/String;
+
+    move-result-object v5
+
+    invoke-static {v1, p1, v5}, Lmegler/PhoneLayout;->dispatchTap(Landroid/view/GestureDetector$OnGestureListener;Landroid/view/MotionEvent;Ljava/lang/String;)Z""")
+
+
 def decor(src):
-    src = once(src, """    invoke-interface {v0, p1}, Landroid/view/Window$Callback;->dispatchTouchEvent(Landroid/view/MotionEvent;)Z
-
-    move-result p1""", """    invoke-static {v0, p1, p0}, Lmegler/PhoneLayout;->dispatchTouch(Landroid/view/Window$Callback;Landroid/view/MotionEvent;Landroid/view/View;)Z
-
-    move-result p1""")
     # Record just the normal screen path. A RecordingCanvas re-enters draw
     # here, as do screenshots and software canvases, and must draw directly.
     src = change(src, 'public draw(Landroid/graphics/Canvas;)V', lambda s: once(s,
@@ -631,7 +637,7 @@ def build(apk, cp, tmp):
          {'android/media/ImageReader': reader, 'android/media/ImageReader$MeglerImage': image,
           'android/os/Message': message, 'android/os/MessageQueue': message_queue,
           'android/opengl/GLSurfaceView': gl_surface, 'android/view/View': view, 'android/view/ViewGroup': view_group,
-          'android/view/GestureDetector$1': gesture_handler,
+          'android/view/GestureDetector': gesture_detector, 'android/view/GestureDetector$1': gesture_handler,
           'android/text/Layout': layout, 'android/text/BoringLayout': boring,
           'android/text/SpannableStringInternal': spans, 'android/content/res/Resources$Theme': theme,
           'android/graphics/Canvas': border, 'android/graphics/BaseRecordingCanvas': border}),
