@@ -1,6 +1,8 @@
 // Native Windows Phone 8.1 XAML at the WinRT ABI. The Android session
-// renders directly into a SwapChainPanel and never builds a XAML view tree.
-#include "Keyboard.h"
+// renders into a SwapChainPanel. XAML hosts the phone's text service.
+#include "Output.h"
+#include "PhoneText.h"
+#include <windows.ui.xaml.input.h>
 #include "PhoneSession.h"
 extern "C" unsigned mg_wp81_input_polls(void);
 #include "../../core/include/megler_wp81_graphics.h"
@@ -269,6 +271,8 @@ struct Report {
 
 #include "Library.h"
 #include "GuestPicker.h"
+#include "NativeKeyboard.inl"
+#include "Keyboard.h"
 #include "Microphone.inl"
 #include "Store.h"
 #include "ImportCopy.h"
@@ -280,10 +284,10 @@ struct Session {
     Keyboard keyboard;
     GuestPicker guestPicker;
     PhoneMicrophone mic;
-    static int MEGLER_CB permission(void* ctx, const char* group, bool) {
-        if (group && !strcmp(group, "microphone") && !static_cast<Session*>(ctx)->allowMic)
-            return MEGLER_PERMISSION_DENIED_FIXED;
-        return MEGLER_PERMISSION_GRANTED;
+    static int MEGLER_CB permission(void* ctx, const char* group, bool ask) {
+        if (!group || strcmp(group, "microphone")) return MEGLER_PERMISSION_GRANTED;
+        auto& s = *static_cast<Session*>(ctx);
+        return s.report.recordAudio ? s.mic.request.permission(ask) : MEGLER_PERMISSION_DENIED_FIXED;
     }
     string apk,splits;
     wstring tile;
@@ -298,7 +302,7 @@ struct Session {
         return static_cast<Session*>(ctx)->store.request(path,name);
     }
     Report report;
-    bool safeStart = false, allowMic = false, allowPictures = false;
+    bool safeStart = false;
     Gallery gallery;
     int width, height, rotation = 0;
     volatile LONG orientation = MEGLER_ORIENTATION_UNSPECIFIED, bars = 0;
@@ -349,8 +353,8 @@ struct Session {
         cfg.window.present_pixels = Output::pixels;
         cfg.window.present_pixels_part = Output::pixelsPart;
         cfg.audio = audio();
-        if (s->allowPictures) cfg.storage = s->gallery.callbacks();
-        if (s->allowMic && s->report.recordAudio)
+        cfg.storage = s->gallery.callbacks();
+        if (s->report.recordAudio)
             cfg.microphone = {&s->mic.request, CaptureRequest::start, CaptureRequest::stop};
         cfg.system.permission = Session::permission;
         cfg.media = megler::app::MediaHost::shared().callbacks();
@@ -428,7 +432,46 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
     bool closed = false, visible = true, initialized = false, canRun = false, suspended = false;
     bool active() const { return state == Playing || state == Starting; }
 
-    bool barHidden = false;
+    bool barHidden = false, edgeToEdge = false;
+    float windowHeight = 0;
+    int topPixels = 0, lastKeyboard = -1, lastRotation = -1;
+    ULONGLONG measureAgain = 0;
+
+    void measureBars() {
+        F::Rect bounds{}, barRect{};
+        if (FAILED(window->get_Bounds(&bounds)) || bounds.Height <= 0) return;
+        windowHeight = bounds.Height;
+        topPixels = 0;
+        if (!barHidden && edgeToEdge) {
+            ComPtr<VM::IStatusBarStatics> factory;
+            ComPtr<VM::IStatusBar> bar;
+            if (SUCCEEDED(RoGetActivationFactory(HS(L"Windows.UI.ViewManagement.StatusBar"), IID_PPV_ARGS(&factory))) &&
+                SUCCEEDED(factory->GetForCurrentView(&bar)) && bar &&
+                SUCCEEDED(bar->get_OccludedRect(&barRect)) && barRect.Height < bounds.Height / 3)
+                topPixels = coveredPixels(barRect.Height, bounds.Height, ui.heightPx);
+            if (!topPixels) {
+                ComPtr<VM::IApplicationViewStatics2> views;
+                ComPtr<VM::IApplicationView> current;
+                ComPtr<VM::IApplicationView2> view;
+                F::Rect rect{};
+                if (SUCCEEDED(RoGetActivationFactory(HS(L"Windows.UI.ViewManagement.ApplicationView"), IID_PPV_ARGS(&views))) &&
+                    SUCCEEDED(views->GetForCurrentView(&current)) && SUCCEEDED(current.As(&view)) &&
+                    SUCCEEDED(view->get_VisibleBounds(&rect)))
+                    topPixels = coveredPixels(rect.Y - bounds.Y, bounds.Height, ui.heightPx);
+            }
+        }
+        lastRotation = -1;
+    }
+    void publishInsets() {
+        auto& keyboard = session->keyboard;
+        int px = coveredPixels(keyboard.native.covered, windowHeight, ui.heightPx);
+        if (lastRotation == session->rotation && lastKeyboard == px) return;
+        lastRotation = session->rotation;
+        lastKeyboard = px;
+        auto in = inputInsets(lastRotation, topPixels, px);
+        megler_set_insets(in.left, in.top, in.right, 0);
+        if (!keyboard.custom()) megler_keyboard_height(in.keyboard);
+    }
     void statusBar(bool hide) {
         if (barHidden == hide) return;
         namespace VM = W::UI::ViewManagement;
@@ -441,6 +484,8 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             else bar->ShowAsync(&action);
         }
         barHidden = hide;
+        measureBars();
+        measureAgain = GetTickCount64() + 350; // ShowAsync may still be animating.
     }
     void updateDisplay() {
         int turn = requestedTurn(InterlockedCompareExchange(&session->orientation,0,0), session->rotation);
@@ -565,7 +610,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         return S_OK;
     }
     void tick() {
-        if (active() && session->allowMic) session->mic.update();
+        if (active() && session->report.recordAudio) session->mic.update();
         if (networkDirty) network.update();
         if (active() && device.battery && GetTickCount64() >= device.nextSample) device.sample();
         if(state==Importing){updatePrompt();return;}
@@ -640,11 +685,6 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                     return;
                 }
                 if (!pendingTile.empty()){openTile();return;}
-                if (session->allowMic && !session->report.recordAudio) {
-                    message = L"This APK does not request microphone access. Use open to start normally.";
-                    ui.dirty = true;
-                    return;
-                }
                 HRESULT hr = attachPlayer();
                 if (FAILED(hr)) {
                     nativeError("attach player", hr);
@@ -654,6 +694,8 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 }
                 session->width = ui.widthPx;
                 session->height = ui.heightPx;
+                measureBars();
+                publishInsets();
                 startedAt = GetTickCount64();
                 watchdog.reset(startedAt);
                 device.start();
@@ -691,6 +733,8 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         }
         if (state == Playing && InterlockedCompareExchange(&session->ended, 0, 0)) {
             session->mic.foreground(false);
+            session->keyboard.close(ui, false);
+            micNotice = 0;
             state = Finished;
             statusBar(false);
             closeStartup();
@@ -719,6 +763,11 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             if (FAILED(hr)) guest.failed(hr);
             if(modal())return;
             session->keyboard.update(ui);
+            if (measureAgain && GetTickCount64() >= measureAgain) {
+                measureAgain = 0;
+                measureBars();
+            }
+            publishInsets();
         }
     }
     void closeStartup() {
@@ -829,13 +878,13 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
     HRESULT presentGame(bool retry) {
         using Path = PresentLog::Path;
         return presenter.stats.present(ui, retry ? Path::Retry :
-            session->keyboard.visible ? Path::Keyboard : Path::Game);
+            session->keyboard.custom() ? Path::Keyboard : Path::Game);
     }
     void paint() {
         if (state == Playing && ui.frames && !modal()) {
             if (session->safeStart) ui.nonblocking = false;
             ui.uploadFrame();
-            if (session->keyboard.visible) {
+            if (session->keyboard.custom()) {
                 ui.target->BeginDraw();
                 // The keyboard's coordinate system is the same as hit testing below.
                 float ratio = ui.height / 360;
@@ -857,7 +906,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         ui.target->Clear(D2D1::ColorF(ui.paper()));
         {
             ui.label(L"MEGLER",18,24,15,ui.ink());
-            ui.label(L"0.2.0.20",253,24,14,ui.muted(),90);
+            ui.label(L"0.2.0.21",253,24,14,ui.muted(),90);
             if(modal())drawPrompt();
             else if(active()&&watchdog.seen&&!ui.frames)ui.label(L"Waiting for the app…",18,140,24,ui.ink());
             else if (state == Finished || showingStartup) {
@@ -909,7 +958,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             if (i != 10) return;
             for (i = 0; i < 10 && fingers[i].active; ++i) {}
             if (i == 10) return;
-            bool onKeys = kb.visible && y >= keyboardBottom - Keyboard::height;
+            bool onKeys = kb.custom() && y >= keyboardBottom - Keyboard::height;
             fingers[i] = {true, onKeys, id, stamp, pos, onKeys ? kb.hit(x, y) : -1};
             if (onKeys) { kb.pressed = fingers[i].key; ui.dirty = true; }
         }
@@ -920,7 +969,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 int key = f.key;
                 f.active = false;
                 kb.pressed = -1;
-                if (phase == 2 && kb.visible && key == kb.hit(x, y)) kb.type(ui, key);
+                if (phase == 2 && kb.custom() && key == kb.hit(x, y)) kb.type(ui, key);
                 ui.dirty = true;
             }
             return;
@@ -997,7 +1046,9 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 schedule(shown ? 1 : 0);
                 watchdog.reset(GetTickCount64());
                 if (shown && canRun) ui.readTheme();
+                if (shown && panel) measureBars();
                 if (!shown) {
+                    session->keyboard.close(ui, true);
                     tracking = false;
                     presenter.park();
                     resetTiming = true;
@@ -1017,7 +1068,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             [this](IInspectable*, B::IBackPressedEventArgs* e) -> HRESULT {
                 schedule(1);
                 if (tileOp||state==Deleting) return e->put_Handled(true);
-                if(modal()){promptAction(watchdog.alert);return e->put_Handled(true);}
+                if(modal()){promptAction(!micNotice && watchdog.alert);return e->put_Handled(true);}
                 if (showingStartup) {
                     closeStartup();
                     return e->put_Handled(true);
@@ -1054,6 +1105,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         CHECK(app->add_Suspending(Callback<F::IEventHandler<A::SuspendingEventArgs*>>(
             [this](IInspectable*, A::ISuspendingEventArgs*) -> HRESULT {
                 suspended = true;
+                session->keyboard.close(ui, true);
                 session->mic.foreground(false);
                 presenter.park();
                 resetTiming = true;
@@ -1074,6 +1126,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             [this](IInspectable*, IInspectable*) -> HRESULT {
                 suspended = false;
                 session->mic.foreground(visible);
+                if (panel) measureBars();
                 schedule(1);
                 watchdog.reset(GetTickCount64());
                 if (canRun) ui.readTheme();

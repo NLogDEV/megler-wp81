@@ -17,13 +17,15 @@
     }
     void shutdown() {
         if (stopped) return;
+        session->mic.foreground(false);
         if (!presenter.park()) {
             schedule(1);
             return;
         }
         schedule(0);
         stopped = true;
-        session->mic.foreground(false);
+        session->keyboard.close(ui, false);
+        session->keyboard.native.detach();
         presenter.stop();
         network.stop();
         if (initialized && megler_running()) megler_stop();
@@ -75,7 +77,7 @@
         if (!panel) return;
         // Leave the worker alone on normal game ticks. UI state, input,
         // the watchdog and the keyboard always stay on the window thread.
-        bool game = state == Playing && !modal() && !session->keyboard.visible;
+        bool game = state == Playing && !modal() && !session->keyboard.custom();
         if (presenter.active() && game && !ui.dirty && !resizePending && !showingStartup) return;
         if (!presenter.park()) return;
         HRESULT failed = presenter.error();
@@ -97,6 +99,8 @@
             resizePending = false;
             HRESULT hr = ui.sizePanel(pendingSize.Width, pendingSize.Height);
             if (FAILED(hr)) nativeError("panel resize", hr);
+            measureBars();
+            publishInsets();
         }
         if (state == Playing && ui.takeFrame(false)) {
             ++ui.frames;
@@ -123,6 +127,7 @@
             SUCCEEDED(statics->GetForCurrentView(&current)) && SUCCEEDED(current.As(&bounds)))
             bounds->SetDesiredBoundsMode(full ? VM::ApplicationViewBoundsMode_UseCoreWindow :
                                                VM::ApplicationViewBoundsMode_UseVisible, &ok);
+        edgeToEdge = full && ok;
     }
     HRESULT attachPlayer() {
         ComPtr<XC::ISwapChainPanelFactory> factory;
@@ -158,10 +163,16 @@
             return hr;
         }
         panel = target;
+        auto& keyboard = session->keyboard.native;
+        if (FAILED(keyboard.attach(surface.Get()))) {
+            keyboard.detach();
+            logLine(MEGLER_LOG_WARN, "phone: native input unavailable, using the built-in keyboard", nullptr);
+        }
         presenter.stats = {};
         return S_OK;
     }
     void detachPlayer() {
+        session->keyboard.native.detach();
         presenter.stop();
         panel->SetSwapChain(nullptr);
         panel.Reset();
@@ -176,6 +187,7 @@
         CHECK(RoGetActivationFactory(HS(L"Windows.UI.Xaml.Window"), IID_PPV_ARGS(&windows)));
         CHECK(windows->get_Current(&xamlWindow));
         CHECK(xamlWindow->get_CoreWindow(&window));
+        fullWindow(false); // XAML lays out the launcher below the system bar.
         // The Phone metadata exposes a composable constructor for the
         // timer and panel. Only BitmapImage has a plain activation factory.
         ComPtr<X::IDispatcherTimerFactory> timers;

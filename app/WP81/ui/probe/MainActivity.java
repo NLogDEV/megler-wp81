@@ -474,8 +474,21 @@ public final class MainActivity extends Activity {
         try {
             absent = "X/XcF";
             check(megler.PhoneLayout.dispatchTouch(this, event, messenger), "missing Messenger tap");
+            android.view.GestureDetector.OnGestureListener listener =
+                new android.view.GestureDetector.SimpleOnGestureListener() {
+                    @Override public void onLongPress(MotionEvent e) { throw new NoClassDefFoundError(absent); }
+                };
+            megler.PhoneLayout.dispatchLongPress(listener, event, "com.facebook.orca");
             for (int i = 0; i < 3; ++i) {
                 absent = i == 1 ? "X/Other" : "X/XcF";
+                if (i < 2) {
+                    try {
+                        megler.PhoneLayout.dispatchLongPress(listener, event, i == 0 ? getPackageName() : "com.facebook.orca");
+                        check(false, "ignored unrelated long press error");
+                    } catch (NoClassDefFoundError expected) {
+                        check(absent.equals(expected.getMessage()), "unexpected long press error");
+                    }
+                }
                 if (i == 2) event.setAction(MotionEvent.ACTION_DOWN);
                 try {
                     megler.PhoneLayout.dispatchTouch(this, event, i == 0 ? new View(this) : messenger);

@@ -16,10 +16,6 @@
                         Background="{ThemeResource PhoneAccentBrush}"/>
                 <Button x:Name="Safe" Content="safe start" Grid.Column="1" HorizontalAlignment="Stretch" Margin="6,0,0,0"/>
             </Grid>
-            <Button x:Name="Microphone" Content="open with microphone" HorizontalAlignment="Stretch"/>
-            <TextBlock Text="Allows this app to record while visible for this session." TextWrapping="Wrap" FontSize="15"/>
-            <Button x:Name="Gallery" Content="pictures library: off" HorizontalAlignment="Stretch"/>
-            <TextBlock Text="Turn on to give this app read access to your entire phone Pictures library for this launch." TextWrapping="Wrap" FontSize="15"/>
             <Button x:Name="Pin" HorizontalAlignment="Stretch"/>
             <Button x:Name="Cache" Content="clear cache" HorizontalAlignment="Stretch"/>
             <Button x:Name="Data" Content="clear data" HorizontalAlignment="Stretch"/>

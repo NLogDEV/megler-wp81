@@ -505,7 +505,22 @@ static MG_HOSTCB bool on_fault(mg_fault *f)
 #if MG_ARCH_ARM32
         int reg;
         /* A patched svc's UDF, or an svc left as the file has it, stopped at its hardware breakpoint. */
-        if (mg_patch_svc_target(pc, &target)) {
+        bool svc = mg_patch_svc_target(pc, &target);
+#ifdef MG_WP81
+        /* WP8.1 can report the second halfword of an A32 UDF, e.g.
+           libfbunwindstack's mmap2 wrapper. A32 instructions are word
+           aligned. Accept only a known ARM call site and its exact resume
+           address. Preserve the reported PC for every other fault. */
+        if (!svc && f->kind == MG_FAULT_ILLEGAL && f->cpsr && !fault_thumb(f) && (pc & 3u) == 2 && pc > 2) {
+            mg_addr after;
+            if (mg_patch_svc_target(pc - 2, &after) && after == pc + 2) {
+                pc -= 2;
+                target = after;
+                svc = true;
+            }
+        }
+#endif
+        if (svc) {
             u32 nr = f->regs[7], args[4];
             if (nr == 248 && exit_contained(f, (int)f->regs[0], "exit_group")) return true;
             args[0] = f->regs[0];

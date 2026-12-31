@@ -260,10 +260,8 @@
     HRESULT showOptions() {
         if (!options.root) {
             CHECK(options.load(markup::Options));
-            CHECK(actionButton(options, L"Open", [this] { launch(selected, Inspecting, false, false, sharePictures); }));
-            CHECK(actionButton(options, L"Safe", [this] { launch(selected, Inspecting, true, false, sharePictures); }));
-            CHECK(actionButton(options, L"Microphone", [this] { launch(selected, Inspecting, false, true, sharePictures); }));
-            CHECK(actionButton(options, L"Gallery", [this] { sharePictures = !sharePictures; }));
+            CHECK(actionButton(options, L"Open", [this] { launch(selected); }));
+            CHECK(actionButton(options, L"Safe", [this] { launch(selected, Inspecting, true); }));
             CHECK(actionButton(options, L"Pin", [this] { changeTile(false); }));
             CHECK(actionButton(options, L"Cache", [this] { action = Action::Cache; launch(selected, Checking); }));
             CHECK(actionButton(options, L"Data", [this] { action = Action::Data; launch(selected, Checking); }));
@@ -273,7 +271,6 @@
         const auto& entry = catalog.items[selected];
         CHECK(options.text(L"Title", entry.title));
         CHECK(options.text(L"Subtitle", entry.subtitle));
-        CHECK(options.caption(L"Gallery", sharePictures ? L"pictures library: on" : L"pictures library: off"));
         CHECK(options.caption(L"Pin", pinned ? L"unpin from Start" : L"pin to Start"));
         CHECK(notice(options));
         return display(options);

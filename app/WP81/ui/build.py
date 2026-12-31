@@ -101,6 +101,16 @@ def gl_surface(src):
     return src + '\n' + (HERE / 'gl_touch.smali').read_text()
 
 
+def gesture_handler(src):
+    return once(src,
+        "    invoke-interface {p1, v0}, Landroid/view/GestureDetector$OnGestureListener;->onLongPress(Landroid/view/MotionEvent;)V",
+        """    invoke-static {}, Landroid/app/ActivityThread;->currentPackageName()Ljava/lang/String;
+
+    move-result-object v1
+
+    invoke-static {p1, v0, v1}, Lmegler/PhoneLayout;->dispatchLongPress(Landroid/view/GestureDetector$OnGestureListener;Landroid/view/MotionEvent;Ljava/lang/String;)V""")
+
+
 def decor(src):
     src = once(src, """    invoke-interface {v0, p1}, Landroid/view/Window$Callback;->dispatchTouchEvent(Landroid/view/MotionEvent;)Z
 
@@ -621,6 +631,7 @@ def build(apk, cp, tmp):
          {'android/media/ImageReader': reader, 'android/media/ImageReader$MeglerImage': image,
           'android/os/Message': message, 'android/os/MessageQueue': message_queue,
           'android/opengl/GLSurfaceView': gl_surface, 'android/view/View': view, 'android/view/ViewGroup': view_group,
+          'android/view/GestureDetector$1': gesture_handler,
           'android/text/Layout': layout, 'android/text/BoringLayout': boring,
           'android/text/SpannableStringInternal': spans, 'android/content/res/Resources$Theme': theme,
           'android/graphics/Canvas': border, 'android/graphics/BaseRecordingCanvas': border}),

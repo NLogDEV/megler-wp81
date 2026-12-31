@@ -8,10 +8,57 @@ struct CaptureRequest {
     SRWLOCK lock = SRWLOCK_INIT;
     unsigned generation = 0, rate = 0, channels = 0;
     bool visible = false;
+    CONDITION_VARIABLE answered = CONDITION_VARIABLE_INIT;
+    int decision = MEGLER_PERMISSION_UNDECIDED;
+    unsigned question = 0, serial = 0;
+
+    // A check never prompts. Android requests run on guest workers, while
+    // the XAML thread remains free to show the choice and handle Back.
+    int permission(bool ask) {
+        AcquireSRWLockExclusive(&lock);
+        if (ask && visible && decision != MEGLER_PERMISSION_GRANTED &&
+            decision != MEGLER_PERMISSION_DENIED_FIXED) {
+            if (!question) question = ++serial;
+            const unsigned id = question;
+            const auto deadline = GetTickCount64() + 60000;
+            while (question == id) {
+                auto now = GetTickCount64();
+                if (now >= deadline || !SleepConditionVariableSRW(&answered, &lock, DWORD(deadline - now), 0)) {
+                    if (question == id) cancelLocked();
+                    break;
+                }
+            }
+        }
+        int result = decision;
+        ReleaseSRWLockExclusive(&lock);
+        return result;
+    }
+    unsigned pending() {
+        AcquireSRWLockShared(&lock);
+        unsigned id = question;
+        ReleaseSRWLockShared(&lock);
+        return id;
+    }
+    void cancelLocked() {
+        question = 0;
+        WakeAllConditionVariable(&answered);
+    }
+    void answer(unsigned id, bool grant) {
+        AcquireSRWLockExclusive(&lock);
+        if (visible && id && id == question) {
+            decision = grant ? MEGLER_PERMISSION_GRANTED : decision == MEGLER_PERMISSION_DENIED ?
+                       MEGLER_PERMISSION_DENIED_FIXED : MEGLER_PERMISSION_DENIED;
+            cancelLocked();
+        }
+        ReleaseSRWLockExclusive(&lock);
+    }
     static bool MEGLER_CB start(void* ptr, int rate, int channels) {
         auto& r = *static_cast<CaptureRequest*>(ptr);
+        if (rate < 4000 || rate > 192000 || (channels != 1 && channels != 2)) return false;
+        // Legacy Android apps and OpenSL may start without a permission request.
+        if (r.permission(false) == MEGLER_PERMISSION_UNDECIDED) r.permission(true);
         AcquireSRWLockExclusive(&r.lock);
-        bool ok = r.visible && rate >= 4000 && rate <= 192000 && (channels == 1 || channels == 2);
+        bool ok = r.visible && r.decision == MEGLER_PERMISSION_GRANTED;
         if (ok) {
             ++r.generation;
             r.rate = rate;
@@ -105,6 +152,7 @@ struct PhoneMicrophone {
         AcquireSRWLockExclusive(&request.lock);
         request.visible = visible;
         if (!visible) {
+            if (request.question) request.cancelLocked();
             request.rate = 0;
             ++request.generation;
         }
@@ -155,6 +203,11 @@ struct PhoneMicrophone {
         HRESULT hr = poll();
         if (FAILED(hr)) {
             close();
+            if (hr == E_ACCESSDENIED) {
+                AcquireSRWLockExclusive(&request.lock);
+                request.decision = MEGLER_PERMISSION_DENIED_FIXED;
+                ReleaseSRWLockExclusive(&request.lock);
+            }
             char line[96];
             snprintf(line, sizeof(line), "phone: microphone unavailable (0x%08lx)", (unsigned long)hr);
             logLine(MEGLER_LOG_WARN, line, nullptr);

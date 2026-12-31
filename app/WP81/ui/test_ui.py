@@ -48,6 +48,8 @@ public class BoringLayout extends Layout {
     (tmp / 'App.java').write_text('package megler.test.hello; public class App extends android.app.Application {}')
     (tmp / 'PhoneLayout.java').write_text('''package megler;
 public final class PhoneLayout {
+    public static native void dispatchLongPress(android.view.GestureDetector.OnGestureListener listener,
+        android.view.MotionEvent event, String packageName);
     public static native boolean dispatchTouch(android.view.Window.Callback c,
         android.view.MotionEvent event, android.view.View decor);
 }''')
@@ -68,4 +70,4 @@ public final class PhoneLayout {
                  errors='replace', timeout=100)
     if result.returncode or 'PhoneUIProbe: PASS' not in result.stdout:
         raise SystemExit(result.stdout + '\nUI probe failed')
-    print('ARM Messenger missing-feature tap, message queue, line clips, scaled touch, nested scrolling, span priority, inline icon advance, theme lookup, worker burst, forced measurement, cached row rebinding, container-only message updates, API 33 BoringLayout, listener mutation, character bounds, text alignment, changed and unchanged frames, HardwareRenderer, RGBA readback and YUV planes passed')
+    print('ARM Messenger missing-feature tap and long press, message queue, line clips, scaled touch, nested scrolling, span priority, inline icon advance, theme lookup, worker burst, forced measurement, cached row rebinding, container-only message updates, API 33 BoringLayout, listener mutation, character bounds, text alignment, changed and unchanged frames, HardwareRenderer, RGBA readback and YUV planes passed')

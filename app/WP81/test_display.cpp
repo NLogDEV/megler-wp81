@@ -1,5 +1,6 @@
 // c++ -std=c++17 -O2 app/WP81/test_display.cpp -Icore/include -o /tmp/display && /tmp/display
 #include "PhoneDisplay.h"
+#include "PhoneText.h"
 #include <cassert>
 #include <cstdio>
 #include <vector>
@@ -87,7 +88,34 @@ static void retainedFrameTest() {
     puts("2400 retained frames with page and edge changes passed");
 }
 
+static void inputTest() {
+    assert(coveredPixels(24,640,1280) == 48);
+    assert(coveredPixels(180,640,800) == 225);
+    assert(!coveredPixels(180,0,800) && !coveredPixels(700,640,800));
+    auto portrait = inputInsets(0,48,420);
+    assert(portrait.top == 48 && portrait.keyboard == 420);
+    assert(inputInsets(0,0,0).top == 0);
+    assert(inputInsets(1,0,420).right == 420);
+    assert(inputInsets(2,0,420).top == 420);
+    assert(inputInsets(3,0,420).left == 420);
+    auto checkEdit = [](std::wstring before, std::wstring after, unsigned erase, size_t start) {
+        auto edit = changedTail(before, after);
+        assert(edit.erase == erase && edit.start == start);
+    };
+    checkEdit(L" ", L"", 1, 0);
+    checkEdit(L" ", L" text", 0, 1);
+    checkEdit(L" ", L"text", 0, 0);
+    checkEdit(L" old", L"new", 3, 0);
+    checkEdit(L" hello", L" help", 2, 4);
+    checkEdit(L" a", L" \u1eaf", 1, 1);
+    // Test UTF-16 surrogate pairs even when the host has 32-bit wchar_t.
+    std::wstring emoji = {L' ', wchar_t(0xd83d), wchar_t(0xde01)};
+    checkEdit(emoji, L" ", 1, 1);
+    checkEdit(emoji, {L' ', wchar_t(0xd83d), wchar_t(0xde03)}, 1, 1);
+}
+
 int main() {
+    inputTest();
     FrameCounts sample;
     sample.accepted(1);
     sample.accepted(4);

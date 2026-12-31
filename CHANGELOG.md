@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Test build 0.2.0.21
+
+- Use the Windows Phone keyboard for Android text fields and reserve space for the keyboard and system status bar.
+- Ask before recording audio. An Allow decision lasts for the current app session.
+- Make the phone’s entire Pictures library readable on every launch. Remove the sharing switch and separate microphone launch button.
+- Handle a missing feature class during a long press and recognize a registered ARM system call when the phone reports its second halfword.
+
 ### Test build 0.2.0.20
 
 - Give one launch read access to the whole Windows Phone Pictures library from the app’s **…** menu. Load albums and thumbnails on demand.

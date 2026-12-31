@@ -33,6 +33,48 @@ for pos in range(0, 68, 2):
 print('ARM island sizing, SIMD boundaries, alignment and truncated inputs passed')
 
 
+# An A32 system-call trap may arrive with PC at its second halfword.
+# Use a synthetic site and track where the runtime would resume.
+fault, regs, flags, site = (stop+i for i in (0x27000, 0x27100, 0x27200, 0x27300))
+lookups, resumed = [], []
+
+def lookup(pc, out, *_):
+    lookups.append(pc)
+    if pc != site:
+        return 0
+    words(out, resume)
+    return 1
+
+def next_handler(pc, reg, out, *_):
+    # Stand in for an unrelated TP trap after a failed syscall lookup.
+    words(reg, 2)
+    words(out, pc+16)
+    return 1
+
+hook(symbols['mg_patch_svc_target'], lookup)
+hook(symbols['mg_patch_tp_target'], next_handler)
+hook(symbols['mg_guest_tp_get'], lambda *_: 0)
+hook(symbols['mg_bionic_syscall_raw'], lambda *_: 123)
+hook(symbols['trace_syscall'], lambda *_: 0)
+hook(symbols['mg_fault_resume_at'], lambda f, pc, *_: resumed.append(pc))
+words(fault, 1, 0xc000001d, 0, 0, regs, flags)
+for pc, mode, resume, probes, handled in (
+    (site+2, 0x10, site+4, [site+2, site], True),
+    (site,   0x10, site+4, [site], True),
+    (site+2, 0x30, site+4, [site+2], False),
+    (site+2, 0x10, site+3, [site+2, site], False),
+    (site+8, 0x10, site+4, [site+8], False),
+):
+    words(flags, mode)
+    words(regs, *([0]*7 + [20] + [0]*7 + [pc]))
+    lookups.clear()
+    resumed.clear()
+    assert call('on_fault', fault)
+    assert lookups == probes and resumed == [resume if handled else pc+16]
+    assert read(regs) == (123 if handled else 0)
+print('ARM trap alignment, Thumb exclusion and unrelated fault routing passed')
+
+
 # ARM32 mg_lib offsets from mg_ld_internal.h. Two ordinary RELs and one
 # IRELATIVE. Running the resolver on the first pass would fail this test.
 lib, image, table, deferred = (stop+i for i in (0x1000, 0x2000, 0x3000, 0x4000))

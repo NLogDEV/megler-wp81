@@ -10,6 +10,7 @@
     }
     Watchdog watchdog;
     bool tileNotice = false;
+    unsigned micNotice = 0;
     ComPtr<F::IAsyncOperation<W::UI::Popups::IUICommand*>> tileDialog;
 
     void showSessionMessage() {
@@ -43,13 +44,26 @@
         return state==Importing&&(lastStoreState==Store::Confirm||lastStoreState==Store::Result)
             &&!session->store.batch.empty();
     }
-    bool modal()const{return tileNotice || ((active()||state==Importing)&&(watchdog.alert||lastStoreState>=Store::Preparing));}
+    bool modal()const{return tileNotice || micNotice || ((active()||state==Importing)&&(watchdog.alert||lastStoreState>=Store::Preparing));}
     void updatePrompt(){
         auto now=GetTickCount64();
         auto st=session->store.state();
         bool prior=watchdog.alert;
+        unsigned question = active() && st < Store::Preparing && session->guestPicker.current() == GuestPicker::Idle
+            ? session->mic.request.pending() : 0;
+        if (micNotice != question) {
+            micNotice = question;
+            promptPress = false;
+            ui.dirty = true;
+            watchdog.reset(now);
+            if (micNotice) {
+                cancelTouches();
+                session->keyboard.close(ui, true);
+                statusBar(false);
+            }
+        }
         watchdog.check(now,ui.frames,mg_wp81_input_polls(),
-            tileNotice||st>=Store::Preparing||session->guestPicker.current()!=GuestPicker::Idle||showingStartup);
+            tileNotice||micNotice||st>=Store::Preparing||session->guestPicker.current()!=GuestPicker::Idle||showingStartup);
         if(st!=lastStoreState||prior!=watchdog.alert){
             lastStoreState=st;ui.dirty=true;promptPress=false;reviewIndex=0;
             if(modal()){
@@ -81,7 +95,11 @@
             ui.dirty = true;
             return;
         }
-        if(lastStoreState==Store::Confirm){
+        if (micNotice) {
+            session->mic.request.answer(micNotice, left);
+            micNotice = 0;
+            watchdog.reset(GetTickCount64());
+        } else if(lastStoreState==Store::Confirm){
             session->store.answer(left);
             lastStoreState=Store::Working;
         }else if(lastStoreState==Store::Result)dismissStore();
@@ -115,6 +133,14 @@
             ui.label(L"Only one app can run at a time. End this session manually by closing Megler in the phone’s app switcher, then tap the new tile again.",
                      18,148,20,ui.ink(),324,10);
             command(L"ok",18,ui.height-77,324);
+        } else if (micNotice) {
+            ui.label(L"microphone",15,46,38,ui.ink(),334);
+            ui.label(session->report.title,18,120,23,ui.highlight(),324,2);
+            ui.label(session->report.package,18,186,16,ui.muted(),324,2);
+            ui.label(L"Allow this app to record audio while Megler is visible? Access ends when this session closes.",
+                     18,252,20,ui.ink(),324,7);
+            command(L"allow",18,ui.height-77,156,true);
+            command(L"deny",186,ui.height-77,156);
         } else if(watchdog.alert){
             ui.label(L"not responding",15,46,39,ui.ink(),334);
             ui.label(session->report.title,18,120,23,ui.highlight(),324,2);

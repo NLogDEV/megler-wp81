@@ -30,6 +30,19 @@ public final class PhoneLayout {
         }
     }
 
+    // GestureDetector delivers long presses from its Handler, outside
+    // DecorView.dispatchTouchEvent. Limit recovery to the same feature.
+    public static void dispatchLongPress(android.view.GestureDetector.OnGestureListener listener,
+                                         MotionEvent event, String packageName) {
+        try {
+            listener.onLongPress(event);
+        } catch (NoClassDefFoundError missing) {
+            if (!"X/XcF".equals(missing.getMessage()) ||
+                !"com.facebook.orca".equals(packageName)) throw missing;
+            android.util.Log.w("Megler", "Messenger long press ignored, missing feature class X/XcF");
+        }
+    }
+
     // The UI overlay binds this to View's internal list invalidation. Do
     // not call invalidate() during recording, which requests another frame.
     private static native void refreshMessage(View view);

@@ -1,10 +1,8 @@
-#pragma once
-#include "Output.h"
-
-namespace phone {
 // Android requests visibility on its own threads. Only the view thread
 // edits the layout or draws, using the same key rectangles for hit tests.
 struct Keyboard {
+    NativeKeyboard native;
+    bool custom() const { return visible && !native.active; }
     volatile LONG request = 0;
     bool visible = false, symbols = false, shift = false, caps = false;
     int enter = 0, pressed = -1;
@@ -18,6 +16,7 @@ struct Keyboard {
     }
     void close(Output& ui, bool byUser) {
         if (!visible) return;
+        native.close();
         visible = false;
         pressed = -1;
         megler_keyboard_height(0);
@@ -26,6 +25,20 @@ struct Keyboard {
     }
     void update(Output& ui) {
         LONG r = InterlockedExchange(&request, 0);
+        if (native.active && !r) {
+            const auto now = GetTickCount64();
+            native.measure(now);
+            if (native.hidden && now - native.hidden > 200) {
+                close(ui, true);
+                return;
+            }
+            // Some phone images accept focus without opening the input pane.
+            if (!native.hidden && native.covered <= 0 && now - native.opened >= 1500) {
+                native.close();
+                megler_keyboard_height(int(height * ui.heightPx / ui.height + 0.5f));
+                ui.dirty = true;
+            }
+        }
         if (!r) return;
         if (r < 0) { close(ui, false); return; }
         int kind = (r >> 1) & 127, flags = (r >> 8) & 255;
@@ -36,7 +49,10 @@ struct Keyboard {
         caps = (flags & MEGLER_KEYBOARD_F_CAP_ALL) != 0;
         shift = caps;
         pressed = -1;
-        if (!visible) megler_keyboard_height(int(height * ui.heightPx / ui.height + 0.5f));
+        if (!native.open(kind, flags, enter)) {
+            native.close();
+            megler_keyboard_height(int(height * ui.heightPx / ui.height + 0.5f));
+        }
         visible = true;
         ui.dirty = true;
     }
@@ -129,4 +145,3 @@ struct Keyboard {
         }
     }
 };
-}

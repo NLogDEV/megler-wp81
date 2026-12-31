@@ -27,8 +27,9 @@ def read(address):
 
 
 pages = {
+    'Keyboard': 'Dismiss Editor Secret',
     'Library': 'Apps Demos Empty Add Settings Notice Options Title Subtitle Icon Initial Badge',
-    'Options': 'Title Subtitle Open Safe Microphone Gallery Pin Cache Data Remove Notice Back',
+    'Options': 'Title Subtitle Open Safe Pin Cache Data Remove Notice Back',
     'Settings': 'Resolver Logging Adaptive Native Limit Notice Back',
     'Prompt': 'Heading Progress Summary Package Detail Warning Review Previous Next Accept Cancel',
 }
@@ -48,12 +49,18 @@ for page, names in pages.items():
         else:
             controls.add(name)
             properties.update((name, a) for a in element.attrib if not a.startswith('{') and '.' not in a)
-print('Four embedded XAML views and named controls passed')
+print('Five embedded XAML views and named controls passed')
 
 if len(sys.argv) > 3:
     import dnfile
     metadata = dnfile.dnPE(sys.argv[3]).net.mdtables
     phone_api = {
+        'IInputPaneStatics': 'GetForCurrentView',
+        'IInputPane': 'add_Showing add_Hiding get_OccludedRect',
+        'IStatusBar': 'get_OccludedRect',
+        'IApplicationView2': 'get_VisibleBounds',
+        'ITextBox': 'Select add_TextChanged put_InputScope',
+        'IPasswordBox': 'add_PasswordChanged',
         'IKnownFoldersStatics': 'get_PicturesLibrary',
         'IStorageFolder': 'GetItemAsync',
         'IStorageFolderQueryOperations': 'GetItemsAsync',
@@ -72,7 +79,7 @@ if len(sys.argv) > 3:
             methods = {str(m.row.Name) for m in row.MethodList}
             assert set(phone_api.pop(name).split()) <= methods, name
     assert not phone_api, phone_api
-    print('Pictures Library, thumbnails and audio capture methods found in phone metadata')
+    print('Keyboard, status bar, Pictures and audio capture methods found in phone metadata')
     types = {str(row.TypeName): row for row in metadata.TypeDef
              if str(row.TypeNamespace).startswith('Windows.UI.Xaml')}
     required = controls | {'IDispatcherTimerFactory', 'ISwapChainPanelFactory', 'IApplicationFactory',
@@ -320,16 +327,44 @@ print('ARM fullscreen handoff skipped the copy and restored normal composition')
 # Capture requests should be accepted only while visible. Changing the
 # generation immediately invalidates an old sink, even before UI polling.
 request = stop + 0x19000
-words(request, 0, 0, 0, 0, 0)
+words(request, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+answers = [2, 1]  # deny once, grant on another request
+
+def consent(cv, lock, ms, flags):
+    assert cv == request+20 and lock == request and 0 < ms <= 60000 and not flags
+    assert read(request+28) and not read(request+8)
+    words(request+24, answers.pop(0), 0)
+    return 1
+
+mock('SleepConditionVariableSRW', 0x1f000, consent)
+mock('GetTickCount64', 0x1f100, lambda *_: cpu.reg_write(UC_ARM_REG_R0+1, 0) or 100)
 assert not call('?start@CaptureRequest@phone', request, 48000, 1)
 words(request + 16, 1)
 for rate, channels in [(0, 1), (48000, 0), (44100, 3)]:
     assert not call('?start@CaptureRequest@phone', request, rate, channels)
+assert not call('?start@CaptureRequest@phone', request, 44100, 2)
+assert read(request+24) == 2 and not read(request+4)
+assert not call('?start@CaptureRequest@phone', request, 44100, 2)  # no automatic retry
+permission = '?permission@CaptureRequest@phone'
+assert call(permission, request, 0) == 2 and answers == [1]
+assert call(permission, request, 1) == 1
+assert call(permission, request, 1) == 1  # keep the grant for this session
 assert call('?start@CaptureRequest@phone', request, 44100, 2)
+assert not answers
 assert (read(request+4), read(request+8), read(request+12)) == (1, 44100, 2)
 call('?stop@CaptureRequest@phone', request)
 assert read(request+4) == 2 and not read(request+8)
-print('ARM foreground microphone, PCM format and stale stream checks passed')
+mock('WakeAllConditionVariable', 0x1f200, lambda *_: 0)
+answer = '?answer@CaptureRequest@phone'
+words(request+24, 0, 8)
+call(answer, request, 7, 1)  # stale UI action
+assert read(request+28) == 8 and read(request+24) == 0
+call(answer, request, 8, 0)
+assert read(request+24) == 2 and not read(request+28)
+words(request+28, 9)
+call(answer, request, 9, 0)
+assert call(permission, request, 1) == 3 and not read(request+28)
+print('ARM microphone consent, foreground capture, PCM format and stale actions passed')
 
 # Exercise the packaged filesystem bridge with a fake phone broker.
 # Only explicitly shared, normalized paths may reach the library.
@@ -364,3 +399,50 @@ words(symbol('g_foreign_set'), 0)
 cpu.mem_write(path, b'megler-link:/0/photo.jpg\0')
 assert not call('mg_path_stat', path, info, err) and len(seen) == 3
 print('ARM Pictures listing, nested Unicode paths, read-only opens and disabled library passed')
+
+# Drive the packaged TextChanged callback with a mock XAML TextBox.
+# The ARM Windows C++ ABI keeps up to seven UTF-16 units inline.
+keyboard, editor, methods, value = (stop+i for i in (0x22000, 0x22100, 0x22200, 0x22400))
+words(keyboard+8, editor)
+words(editor, methods)
+getter = hook(stop+0x22500, lambda obj, out, *_: words(out, value))
+words(methods + 6*4, getter)  # ITextBox.Text and IPasswordBox.Password
+words(keyboard+40, 32, 0, 0, 0, 1, 7)  # previous text is the spacer
+words(keyboard+64, 0x0101)  # ready, active
+typed = []
+
+def encode(cp, flags, src, length):
+    assert cp == 65001
+    data = cpu.mem_read(src, length*2).decode('utf-16-le').encode()
+    buf = read(cpu.reg_read(UC_ARM_REG_SP))
+    if buf:
+        cpu.mem_write(buf, data)
+    return len(data)
+
+mock('WindowsGetStringRawBuffer', 0x22600, lambda v, out, *_: words(out, len(raw)//2) or v)
+mock('WindowsDeleteString', 0x22700, lambda *_: 0)
+mock('WideCharToMultiByte', 0x22800, encode)
+hook(symbol('megler_text_key'), lambda key, *_: typed.append(key))
+hook(symbol('megler_text_commit'), lambda p, *_: typed.append(bytes(cpu.mem_read(p, 16)).split(b'\0')[0].decode()))
+for content, expected in [
+        (' a', ['a']), (' ắ', [1, 'ắ']), (' ắ', []),
+        (' ắ😁', ['😁']), (' ắ😃', [1, '😃']), (' ắ', [1]), (' ', [1])]:
+    raw = content.encode('utf-16-le')
+    cpu.mem_write(value, raw + b'\0\0')
+    typed.clear()
+    assert not call('?changed@NativeKeyboard@phone', keyboard, 0)
+    assert typed == expected, (content, typed)
+# Simulate a password control putting its caret before the spacer,
+# or selecting it. Neither should delete anything in the guest field.
+assigned = []
+words(keyboard+12, editor)
+words(keyboard+64, 0x010101)  # ready, active, password
+words(methods + 7*4, hook(stop+0x22900, lambda obj, s, *_: assigned.append(bytes(cpu.mem_read(s, 4)))))
+mock('WindowsCreateStringReference', 0x22a00, lambda src, n, hdr, out: words(out, src))
+for content, expected in [('x ', ['x']), ('y', ['y']), (' z', ['z']), ('', [1])]:
+    raw = content.encode('utf-16-le')
+    cpu.mem_write(value, raw + b'\0\0')
+    typed.clear()
+    assert not call('?changed@NativeKeyboard@phone', keyboard, 1)
+    assert typed == expected and assigned.pop() == b' \0\0\0'
+print('ARM native text entry, Vietnamese replacement, emoji deletion and password reset passed')
