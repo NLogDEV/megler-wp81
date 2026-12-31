@@ -40,7 +40,7 @@ typedef struct wp_retry_page {
     u8 consumed[WP_SLOTS];
 } wp_retry_page;
 
-static inline void wp_fill_page(wp_retry_page *page,const u8 *base,u32 pc,size_t left)
+static inline void wp_fill_page(wp_retry_page *page,const u8 *base,u32 pc,size_t before,size_t left)
 {
     size_t n=MG_PAGE-(pc&(MG_PAGE-1));
     if (n>sizeof(page->source)) n=sizeof(page->source);
@@ -51,13 +51,13 @@ static inline void wp_fill_page(wp_retry_page *page,const u8 *base,u32 pc,size_t
         /* Normal decoding uses only the snapshot. Floating-point
            constants can be further away in the same readable region. */
         size_t len=wp_float_literal(w)?
-            wp_retry_emit(base+pos,left-pos,pc+pos,page->code[i],&page->consumed[i]):
-            wp_retry_emit(page->source+pos,n-pos,pc+pos,page->code[i],&page->consumed[i]);
+            wp_retry_emit(base+pos,before+pos,left-pos,pc+pos,page->code[i],&page->consumed[i]):
+            wp_retry_emit(page->source+pos,0,n-pos,pc+pos,page->code[i],&page->consumed[i]);
         page->valid[i]=(u8)len;
     }
 }
 
-static inline const u8 *wp_cached_slot(const wp_retry_page *page,const u8 *src,u32 pos,size_t left)
+static inline const u8 *wp_cached_slot(const wp_retry_page *page,const u8 *src,u32 pos,size_t before,size_t left)
 {
     u32 i=pos/4;
     /* JITs may patch unrelated code in the same span. Compare only the
@@ -67,11 +67,12 @@ static inline const u8 *wp_cached_slot(const wp_retry_page *page,const u8 *src,u
     u32 w=mg_rd32(src);
     if (w!=mg_rd32(page->source+pos)) return NULL;
     if (bytes>4 && memcmp(page->source+pos+4,src+4,bytes-4)) return NULL;
-    size_t off=wp_float_literal(w);
-    if (off) {
+    if (wp_float_literal(w)) {
+        if (!wp_literal_fits(w,before,left)) return NULL;
+        int off=wp_literal_offset(w);
         size_t size=(w&256)?8:4;
         size_t literal=(w>>28)<14?16:12;
-        if (off+size>left || memcmp(src+off,page->code[i]+literal,size)) return NULL;
+        if (memcmp(src+off,page->code[i]+literal,size)) return NULL;
     }
     return page->code[i];
 }

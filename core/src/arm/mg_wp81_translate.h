@@ -484,9 +484,23 @@ static inline size_t wp_retry_one(const u8 *src, size_t left, u32 pc, u8 *out, u
     return len+8;
 }
 
-static inline size_t wp_float_literal(u32 w)
+/* A32 VLDR literal. D selects the upper register bit, U chooses the
+   direction relative to PC+8. A displacement of zero is valid. */
+static inline bool wp_float_literal(u32 w)
 {
-    return (w>>28)!=15 && (w&0x0fbf0e00)==0x0d9f0a00 ? 8+4*(w&255) : 0;
+    return (w>>28)!=15 && (w&0x0f3f0e00)==0x0d1f0a00;
+}
+
+static inline int wp_literal_offset(u32 w)
+{
+    return 8 + ((w&0x00800000) ? 4 : -4)*(int)(w&255);
+}
+
+/* Check the whole float or double before forming a guest pointer. */
+static inline bool wp_literal_fits(u32 w,size_t before,size_t left)
+{
+    int offset=wp_literal_offset(w), end=offset+((w&256)?8:4);
+    return (offset>=0 || (size_t)-offset<=before) && (end<=0 || (size_t)end<=left);
 }
 
 /* WebView generated code compares a value to a root table entry and
@@ -518,22 +532,23 @@ static inline void wp_root_stub(u8 *out)
 
 /* Record how many guest bytes this translation actually replaces.
    Copied floating point literals are validated separately. */
-static inline size_t wp_retry_emit(const u8 *src, size_t left, u32 pc, u8 *out, u8 *consumed)
+static inline size_t wp_retry_emit(const u8 *src, size_t before, size_t left, u32 pc, u8 *out, u8 *consumed)
 {
     *consumed=4;
     if (left<4 || (pc&3)) return 0;
     u32 w=mg_rd32(src), cond=w>>28;
-    size_t offset=wp_float_literal(w);
-    if (offset) {
+    if (wp_float_literal(w)) {
+        if (!wp_literal_fits(w,before,left)) return 0;
+        int offset=wp_literal_offset(w);
         size_t bytes=(w&256)?8:4;
-        if (offset+bytes>left) return 0;
         size_t prefix=cond<14?4:0;
         if (prefix) {
             mg_wr16(out,0xbf00);
             mg_wr16(out+2,(u16)(0xbf08|(cond<<4))); /* IT for the VLDR only */
             out+=4;
         }
-        mg_wr16(out,(u16)(0xe000|((w>>16)&4095)));
+        /* The copy is always ahead of the Thumb PC, even for U=0. */
+        mg_wr16(out,(u16)(0xe080|((w>>16)&4095)));
         mg_wr16(out+2,(u16)((w&0xff00)|2)); /* VLDR [PC,#8] */
         wp_jump_arm(out+4,pc+4);
         memcpy(out+12,src+offset,bytes);
@@ -567,6 +582,6 @@ static inline size_t wp_retry_emit(const u8 *src, size_t left, u32 pc, u8 *out, 
 static inline size_t wp_retry_block(const u8 *src, size_t left, u32 pc, u8 *out)
 {
     u8 consumed;
-    return wp_retry_emit(src,left,pc,out,&consumed);
+    return wp_retry_emit(src,0,left,pc,out,&consumed);
 }
 #endif

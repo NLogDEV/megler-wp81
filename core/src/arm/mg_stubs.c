@@ -81,6 +81,7 @@ static bool svc_entry_teb_checked(void)
 #endif
 
 #ifdef MG_WP81
+#include "../ld/mg_ld.h"
 #include "mg_wp81_cache.h"
 #include "mg_wp81_context.h"
 
@@ -186,7 +187,7 @@ static bool private_begin(wp_private_cache *cache)
     return false;
 }
 
-static mg_addr private_retry(const u8 *src,u32 pos,u32 base,size_t left,const char **error)
+static mg_addr private_retry(const u8 *src,u32 pos,u32 base,size_t before,size_t left,const char **error)
 {
     wp_private_cache *cache=&local_retry;
     const u8 *slot=NULL;
@@ -197,7 +198,7 @@ static mg_addr private_retry(const u8 *src,u32 pos,u32 base,size_t left,const ch
         if (cache->base[j]!=base) continue;
         i=j;
         const wp_retry_page *hit=(const wp_retry_page *)(cache->pages+i*MG_PAGE);
-        slot=wp_cached_slot(hit,src,pos,left);
+        slot=wp_cached_slot(hit,src,pos,before,left);
         if (slot) goto done;
         /* A context-only operation needs no repeated code generation. */
         if (!hit->valid[pos/4] && !wp_float_literal(mg_rd32(src)) &&
@@ -222,7 +223,7 @@ static mg_addr private_retry(const u8 *src,u32 pos,u32 base,size_t left,const ch
         if (!mg_mem_protect(page,MG_PAGE,MG_PROT_RW)) goto done;
         cache->base[i]=0;
     }
-    wp_fill_page(page,src-pos,base,left+pos);
+    wp_fill_page(page,src-pos,base,before-pos,left+pos);
     if (!mg_mem_protect(page,MG_PAGE,MG_PROT_RX)) {
         *error="retry page not executable";
         mg_mem_decommit(page,MG_PAGE);
@@ -231,11 +232,25 @@ static mg_addr private_retry(const u8 *src,u32 pos,u32 base,size_t left,const ch
     mg_icache_flush(page,sizeof(page->code));
     cache->base[i]=base;
     if (i==cache->victim) cache->victim=(i+1)%PRIVATE_SPANS;
-    slot=wp_cached_slot(page,src,pos,left);
+    slot=wp_cached_slot(page,src,pos,before,left);
     if (!slot) *error=page->valid[pos/4]?"guest code changed":"unsupported instruction";
 done:
     cache->busy=false;
     return slot?((mg_addr)slot|1u):0;
+}
+
+/* A guest VLDR can be the first touch of a demand-loaded ELF page.
+   Let the loader materialize it and recheck the actual page access. */
+static bool literal_page_readable(mg_addr page)
+{
+    bool committed;
+    int prot;
+    const void *p=(const void *)page;
+    if (!mg_mem_page_state(p,&committed,&prot) || !committed || prot==MG_PROT_NONE) {
+        if (!mg_ld_text_fault(page,false,false) ||
+            !mg_mem_page_state(p,&committed,&prot) || !committed) return false;
+    }
+    return prot==MG_PROT_R || prot==MG_PROT_RX;
 }
 
 mg_addr mg_wp81_translate_fault(mg_addr pc,mg_addr *regs,u32 *flags,const char **error)
@@ -269,14 +284,22 @@ mg_addr mg_wp81_translate_fault(mg_addr pc,mg_addr *regs,u32 *flags,const char *
         }
     }
     if (left>=8 && w==0xe51ff004 && (mg_rd32(src+4)&1)) return mg_rd32(src+4);
-    /* Some WebView constants live just beyond the current page. */
-    size_t literal=wp_float_literal(w);
-    if (literal && literal+8>left && pc<=(mg_addr)-1-left &&
-        mg_mem_page_state(src+left,&committed,&prot) && committed &&
-        (prot==MG_PROT_R || prot==MG_PROT_RX)) left+=MG_PAGE;
-    if (literal && literal+((w&256)?8:4)>left) {
-        *error="unreadable literal";
-        return 0;
+    /* WebP and WebView literal pools can fall on either adjacent page.
+       Only extend the readable window for the faulting load. Speculative
+       decoding of other slots stays inside those same verified bounds. */
+    size_t before=MG_PAGE-left;
+    bool literal=wp_float_literal(w);
+    if (literal && !wp_literal_fits(w,before,left)) {
+        bool back=wp_literal_offset(w)<0;
+        mg_addr page=pc-before;
+        bool in_range=back ? page>=MG_PAGE : pc<=(mg_addr)-1-left;
+        mg_addr adjacent=back ? page-MG_PAGE : page+MG_PAGE;
+        if (!in_range || !literal_page_readable(adjacent)) {
+            *error="unreadable literal";
+            return 0;
+        }
+        if (back) before+=MG_PAGE;
+        else left+=MG_PAGE;
     }
     u32 pos=pc&(WP_SPAN-1), base=(u32)pc-pos;
     size_t start=((base>>8)*2654435761u)>>20;
@@ -289,7 +312,7 @@ mg_addr mg_wp81_translate_fault(mg_addr pc,mg_addr *regs,u32 *flags,const char *
             old=mg_atomic_cas(retry_pc+i,0,-1);
         }
         if ((u32)old==base) {
-            const u8 *slot=wp_cached_slot(page,src,pos,left);
+            const u8 *slot=wp_cached_slot(page,src,pos,before,left);
             if (slot) return (mg_addr)slot|1u;
             /* Do not spend another shared page every time a JIT patches code. */
             if (!page->valid[pos/4] && !literal && w==mg_rd32(page->source+pos)) {
@@ -304,7 +327,7 @@ mg_addr mg_wp81_translate_fault(mg_addr pc,mg_addr *regs,u32 *flags,const char *
             mg_atomic_xchg(retry_pc+i,0);
             break;
         }
-        wp_fill_page(page,src-pos,base,left+pos);
+        wp_fill_page(page,src-pos,base,before-pos,left+pos);
         if (!mg_mem_protect(page,MG_PAGE,MG_PROT_RX)) {
             mg_mem_decommit(page,MG_PAGE);
             mg_atomic_add(&retry_used,-1);
@@ -313,7 +336,7 @@ mg_addr mg_wp81_translate_fault(mg_addr pc,mg_addr *regs,u32 *flags,const char *
         }
         mg_icache_flush(page,sizeof(page->code));
         mg_atomic_xchg(retry_pc+i,(i32)base);
-        const u8 *slot=wp_cached_slot(page,src,pos,left);
+        const u8 *slot=wp_cached_slot(page,src,pos,before,left);
         if (slot) return (mg_addr)slot|1u;
         if (!page->valid[pos/4]) {
             *error="unsupported instruction";
@@ -321,7 +344,7 @@ mg_addr mg_wp81_translate_fault(mg_addr pc,mg_addr *regs,u32 *flags,const char *
         }
         break;
     }
-    mg_addr retry=private_retry(src,pos,base,left,error);
+    mg_addr retry=private_retry(src,pos,base,before,left,error);
     if (retry) return retry;
     return wp_context_alu(w,(u32)pc,regs,flags);
 }

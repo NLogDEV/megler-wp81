@@ -32,7 +32,8 @@ void scan(const u8 *src, u32 pc, u32 size, u8 *result) {
         u32 flags=0;
         u32 w=mg_rd32(src+i);
         size_t left=wp_float_literal(w)?size-i:4;
-        size_t len=wp_retry_block(src+i,left,pc+i,buf);
+        u8 consumed;
+        size_t len=wp_retry_emit(src+i,i,left,pc+i,buf,&consumed);
         result[i/4]=len && len<=sizeof(buf)?1:wp_context_alu(w,pc+i,r,&flags)?2:0;
     }
 }

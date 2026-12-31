@@ -11,7 +11,7 @@ import sys
 import pefile
 from unicorn import Uc, UC_ARCH_ARM, UC_MODE_ARM, UC_HOOK_CODE
 from unicorn.arm_const import (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_PC,
-    UC_ARM_REG_LR, UC_ARM_REG_SP, UC_ARM_REG_CPSR, UC_ARM_REG_C1_C0_2, UC_ARM_REG_FPEXC)
+    UC_ARM_REG_LR, UC_ARM_REG_SP, UC_ARM_REG_CPSR, UC_ARM_REG_C1_C0_2, UC_ARM_REG_FPEXC, UC_ARM_REG_D0)
 
 with ZipFile(sys.argv[1]) as z:
     pe = pefile.PE(data=z.read('Megler.exe'))
@@ -22,7 +22,7 @@ for line in Path(sys.argv[2]).read_text(errors='replace').splitlines():
             'mg_wp81_translate_fault', 'mg_wp81_resume_arm', 'mg_wp81_retry_release',
             'mg_mem_page_state', 'mg_mem_reserve', 'mg_mem_commit', 'mg_mem_protect',
             'mg_mem_decommit', 'mg_mem_release', 'mg_icache_flush',
-            'on_fault', 'mg_mmap_live_page', 'mg_lock_acquire', 'mg_lock_release',
+            'on_fault', 'mg_ld_text_fault', 'mg_mmap_live_page', 'mg_lock_acquire', 'mg_lock_release',
             'retry_used', 'retry_pages', 'retry_pc', 'g_code', 'branch_bank'):
         sym[fields[1]] = int(fields[2], 16)
 
@@ -57,6 +57,8 @@ def call(name, *args):
 regions = {}
 page_rights = {}
 prot = 5
+protection = {}
+demand = {}
 deny = None
 def host(cpu, address, size, name):
     a,b,c = [cpu.reg_read(r) for r in (UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2)]
@@ -67,9 +69,14 @@ def host(cpu, address, size, name):
         pass
     elif name == 'mg_mmap_live_page':
         result = int(a==pc)
+    elif name == 'mg_ld_text_fault':
+        assert not b and not c
+        result = int(a in demand)
+        if result:
+            protection[a] = demand.pop(a)
     elif name == 'mg_mem_page_state':
         cpu.mem_write(b, b'\1')
-        words(c, prot)
+        words(c, protection.get(a & ~4095, prot))
     elif name == 'mg_mem_reserve':
         result = 0x30000000+len(regions)*0x10000
         assert 0 < a <= 65536
@@ -96,7 +103,7 @@ def host(cpu, address, size, name):
     cpu.reg_write(UC_ARM_REG_PC, cpu.reg_read(UC_ARM_REG_LR))
 
 for name in sym:
-    if name.startswith(('mg_mem_', 'mg_lock_')) or name in ('mg_icache_flush','mg_mmap_live_page'):
+    if name.startswith(('mg_mem_', 'mg_lock_')) or name in ('mg_icache_flush','mg_mmap_live_page','mg_ld_text_fault'):
         u.hook_add(UC_HOOK_CODE,host,name,begin=sym[name],end=sym[name])
 
 # Simulate .28 after all 2048 shared pages have been committed. There
@@ -297,3 +304,35 @@ run(pc,fault(),1,0x60000000+2303)
 call('mg_wp81_retry_release')
 assert not regions
 print('2304 loads across the shared cache limit, then shared hit and JIT replacement passed')
+
+# WebP loads d20 from PC+8-368. Put the pool on the preceding page.
+# Check for stale data and revoked access even after a cache hit.
+pc = 0x75fa7080
+pool = (pc & ~4095) - 4096
+u.mem_map(pool+4096,4096)
+u.mem_write(pc-8,bytes.fromhex('70ab40ee 2429f0f3 5c4b5fed 8639f2f3 107b40ee'))
+prot = 5
+protection[pool] = 0
+assert not translate(pc) and reason()=='unreadable literal'
+u.mem_map(pool,4096)
+demand[pool] = 1  # first read brings a read-only page into use
+for value in (0x0123456789abcdef, 0x4020ff0000000010):
+    u.mem_write(pc-360,struct.pack('<Q',value))
+    thumb = fault()
+    u.reg_write(UC_ARM_REG_CPSR,0x20000010)
+    u.reg_write(UC_ARM_REG_D0+20,0)
+    u.reg_write(UC_ARM_REG_D0+4,9)
+    u.emu_start(thumb,pc+4,count=8)
+    assert u.reg_read(UC_ARM_REG_PC)==pc+4
+    assert u.reg_read(UC_ARM_REG_D0+20)==value and u.reg_read(UC_ARM_REG_D0+4)==9
+    assert u.reg_read(UC_ARM_REG_CPSR)==0x20000010
+    assert translate(pc)==thumb
+assert not demand and protection[pool] == 1
+protection[pool] = 0
+demand[pool] = 0  # loader returned, but the page is still inaccessible
+assert not translate(pc) and reason()=='unreadable literal'
+assert not demand
+u.mem_unmap(pool,4096)
+assert not translate(pc) and reason()=='unreadable literal'
+assert translate(pc+4) and translate(pc+8)
+print('ARM WebP d20 load, updated constants, page protection and following instructions passed')

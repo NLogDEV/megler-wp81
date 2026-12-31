@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Test build 0.2.0.22
+
+- Support ARM floating-point loads from earlier addresses, including WebP constants on the preceding page. Recheck the value before reusing translated code.
+
 ### Test build 0.2.0.21
 
 - Use the Windows Phone keyboard for Android text fields and reserve space for the keyboard and system status bar.

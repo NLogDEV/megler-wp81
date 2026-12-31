@@ -36,6 +36,10 @@ int root(u8 *s, int n, u32 pc, u32 base, u32 *address, u8 *t) {
     memcpy(t+4104,&targets,8);
     return 1;
 }
+int literal(u8 *image, u32 before, u32 left, u32 pc, u8 *out) {
+    u8 consumed;
+    return wp_retry_emit(image+before,before,left,pc,out,&consumed);
+}
 int emit(u8 *s, int n, u8 *t) {return wp_translate(s,n,t);}
 int retry(u8 *s, int n, u32 pc, u8 *t) {return wp_retry_block(s,n,pc,t);}
 ''')
@@ -77,6 +81,30 @@ def check(words,expected=True):
     assert run(0x10000,src,vals,flags)==run(0x20001,out.raw[:n],vals,flags),(src.hex(),out.raw[:n].hex())
 
 ret = 0xe12fff1e
+
+# Run the original A32 VLDR and its generated Thumb equivalent. Include
+# both directions, the high register bit, single and double precision,
+# predicates, and literals that overlap the instruction or return word.
+def check_literals():
+    data = bytearray(bytes(range(256))*9)
+    out = ctypes.create_string_buffer(48)
+    count = 0
+    for pattern in (0xed1f0a00, 0xed5f4b00, 0x0d5ffa00, 0x1d1ffb00):
+        for direction in (0, 1 << 23):
+            for distance in (0, 1, 2, 3, 92, 255):
+                word = pattern | direction | distance
+                struct.pack_into('<II', data, 1024, word, ret)
+                n = translator.literal(bytes(data), 1024, len(data)-1024, 0x11000, out)
+                assert n, hex(word)
+                u.mem_write(0x10c00, bytes(data))
+                for flags in (0, 0x40000000):
+                    direct = run(0x11000, bytes(data[1024:1032]), [0]*13, flags)
+                    translated = run(0x20001, out.raw[:n], [0]*13, flags)
+                    assert direct == translated, (hex(word), hex(flags))
+                    count += 1
+    print(count, 'ARM and Thumb floating-point literal comparisons passed')
+
+check_literals()
 for _ in range(2000):
     k = rng.choice([0,1,2,3,4,5,6,8,9,10,11,12,13,14,15])
     s = 1 if 8<=k<=11 else rng.randrange(2)
