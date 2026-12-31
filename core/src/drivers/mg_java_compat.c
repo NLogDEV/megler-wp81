@@ -67,6 +67,9 @@ static const compat_profile k_profiles[] = {
        synchronous startup and file-backed secondary DEX (26/27 use buffers). */
     { "com.facebook.lite", "Facebook Lite", 0, 25, NULL, NULL,
       "of Android 7.1 (API 25)", "the first activity can wait forever for asynchronous application startup on Phone" },
+    /* Instagram Lite uses the same splitdex StartupAppComponentFactory. */
+    { "com.instagram.lite", "Instagram Lite", 0, 25, NULL, NULL,
+      "of Android 7.1 (API 25)", "the first activity can block waiting for asynchronous splitdex startup on Phone" },
 #endif
     { "com.zhiliaoapp.musically.go", "TikTok Lite", NEEDS_NO_GPU_H265, 31, k_tiktok_lite_props, k_tiktok_lite_swaps,
       "of a Redmi Note 7S (xiaomi lavender) on API 31, its request header x-tt-lite-enable-h265 under another name",

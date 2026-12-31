@@ -228,8 +228,12 @@ static MEGLER_CB void on_frame(void *core, const megler_camera_frame *f)
     need = (size_t)w * (size_t)h + (size_t)cw * (size_t)ch * 2;
     if (s->cap < need) {
         free(s->data);
-        s->data = (u8 *)mg_alloc(need);
-        s->cap = need;
+        s->data = (u8 *)mg_try_alloc(need);
+        s->cap = s->data ? need : 0;
+        if (!s->data) { /* (no room: this picture is left out) */
+            c->dropped++;
+            return;
+        }
     }
     for (y = 0; y < h; y++) memcpy(s->data + (size_t)y * (size_t)w, f->y + (size_t)y * (size_t)f->y_stride, (size_t)w);
     for (y = 0; y < ch; y++) {
@@ -653,8 +657,12 @@ bool mg_jcamera_hold_view(mg_jcamera *c)
     mg_lock_acquire(&c->view_lock);
     if (c->view.cap < need) {
         free(c->view.data);
-        c->view.data = (u8 *)mg_alloc(need);
-        c->view.cap = need;
+        c->view.data = (u8 *)mg_try_alloc(need);
+        c->view.cap = c->view.data ? need : 0;
+        if (!c->view.data) {
+            mg_lock_release(&c->view_lock);
+            return false;
+        }
     }
     memcpy(c->view.data, c->held.data, need);
     c->view.width = c->held.width;

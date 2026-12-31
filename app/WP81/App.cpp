@@ -35,6 +35,7 @@ extern "C" {
 #include <windows.applicationmodel.activation.h>
 #include <windows.phone.ui.input.h>
 #include <windows.ui.input.h>
+#include <windows.ui.text.h>
 #include <windows.ui.popups.h>
 #include <windows.storage.pickers.h>
 #include <windows.data.json.h>
@@ -363,7 +364,7 @@ struct Session {
         cfg.system.user = s;
         cfg.system.pick = Session::pick;
         cfg.system.install_apk=Session::install;
-        cfg.keyboard = {&s->keyboard, Keyboard::show, Keyboard::hide, nullptr, nullptr};
+        cfg.keyboard = {&s->keyboard, Keyboard::show, Keyboard::hide, Keyboard::writeClipboard, nullptr};
         auto& gfx = megler::app::GfxHost::shared();
         gfx.setDrawing(megler::app::GfxHost::Drawing::graphicsProcessor);
         gfx.setLog([](const char* line, void*) { logLine(1, line, nullptr); }, nullptr);
@@ -906,7 +907,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         ui.target->Clear(D2D1::ColorF(ui.paper()));
         {
             ui.label(L"MEGLER",18,24,15,ui.ink());
-            ui.label(L"0.2.0.23",253,24,14,ui.muted(),90);
+            ui.label(L"0.2.0.24",253,24,14,ui.muted(),90);
             if(modal())drawPrompt();
             else if(active()&&watchdog.seen&&!ui.frames)ui.label(L"Waiting for the app…",18,140,24,ui.ink());
             else if (state == Finished || showingStartup) {
@@ -1019,7 +1020,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         if(modal())promptInput(phase,id,x,y);
         else if (state == Finished || (state==Playing && !ui.frames && sampled)) {
             reportInput(phase,id,x,y);
-        } else if (state == Playing && megler_running()) {
+        } else if (state == Playing && ui.frames && megler_running()) {
             UINT64 stamp = 0;
             p->get_Timestamp(&stamp);
             if(phase==0&&!session->keyboard.visible)watchdog.input(GetTickCount64(),mg_wp81_input_polls());

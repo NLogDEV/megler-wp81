@@ -29,6 +29,112 @@ def replace_body(src, sig, body):
     return change(src, sig, lambda _: '.method ' + sig + '\n' + body + '\n')
 
 
+def texture_view(src):
+    # Upstream ab432126c. Virtual invalidation can enter a subclass before
+    # its constructor has installed the player or camera.
+    for method in ('setSurfaceTexture(Landroid/graphics/SurfaceTexture;)V',
+                   'setTransform(Landroid/graphics/Matrix;)V'):
+        src = change(src, 'public ' + method, lambda body: once(body,
+            'invoke-virtual {p0}, Landroid/view/TextureView;->invalidate()V',
+            'invoke-super {p0}, Landroid/view/View;->invalidate()V'))
+    src = replace_body(src, 'public setOpaque(Z)V', """
+    .locals 1
+    iget-boolean v0, p0, Landroid/view/TextureView;->mOpaque:Z
+    if-eq v0, p1, :done
+    iput-boolean p1, p0, Landroid/view/TextureView;->mOpaque:Z
+    iget-object v0, p0, Landroid/view/TextureView;->mTexture:Landroid/graphics/SurfaceTexture;
+    if-eqz v0, :done
+    iget-boolean v0, p0, Landroid/view/TextureView;->mAvailable:Z
+    if-eqz v0, :done
+    invoke-virtual {p0}, Landroid/view/TextureView;->invalidate()V
+    :done
+    return-void""")
+    return replace_body(src, 'public setLayerPaint(Landroid/graphics/Paint;)V', """
+    .locals 1
+    iget-object v0, p0, Landroid/view/TextureView;->mLayerPaint:Landroid/graphics/Paint;
+    if-eq v0, p1, :done
+    iput-object p1, p0, Landroid/view/TextureView;->mLayerPaint:Landroid/graphics/Paint;
+    invoke-virtual {p0}, Landroid/view/TextureView;->invalidate()V
+    :done
+    return-void""")
+
+
+def clip_description(src):
+    src = once(src, '# instance fields', '# instance fields\n.field private phoneTimestamp:J')
+    src = replace_body(src, 'public getTimestamp()J', """
+    .locals 2
+    iget-wide v0, p0, Landroid/content/ClipDescription;->phoneTimestamp:J
+    return-wide v0""")
+    return replace_body(src, 'public setTimestamp(J)V', """
+    .locals 0
+    iput-wide p1, p0, Landroid/content/ClipDescription;->phoneTimestamp:J
+    return-void""")
+
+
+def clipboard(src):
+    src = replace_body(src, 'private static native stamp(Landroid/content/ClipDescription;J)V', """
+    .locals 0
+    invoke-virtual {p0, p1, p2}, Landroid/content/ClipDescription;->setTimestamp(J)V
+    return-void""")
+    src = replace_body(src, 'private static native sendText(Ljava/lang/String;)V', """
+    .locals 0
+    invoke-static {p0}, Lmegler/Native;->setClipboard(Ljava/lang/String;)V
+    return-void""")
+    return src.replace('.method private static native stamp(', '.method private static stamp(').replace(
+        '.method private static native sendText(', '.method private static sendText(')
+
+
+def text_view(src):
+    # Keep framework word selection, password checks and app long-click
+    # handlers. Delay the popup only for an actual finger on the text.
+    src = once(src, '# instance fields', """# instance fields
+.field private phoneSelection:Lmegler/PhoneSelection;""")
+    def press(body):
+        menu = '    invoke-direct {p0}, Landroid/widget/TextView;->showTextMenu()Z'
+        return once(body, menu + '\n\n    move-result v0', """
+    invoke-virtual {p0}, Landroid/view/View;->isPressed()Z
+    move-result v0
+    if-eqz v0, :phone_menu
+    invoke-virtual {p0}, Landroid/widget/TextView;->canCopy()Z
+    move-result v0
+    if-eqz v0, :phone_menu
+    new-instance v0, Lmegler/PhoneSelection;
+    iget v1, p0, Landroid/widget/TextView;->mDownX:F
+    iget v2, p0, Landroid/widget/TextView;->mDownY:F
+    invoke-direct {v0, p0, v1, v2}, Lmegler/PhoneSelection;-><init>(Landroid/widget/TextView;FF)V
+    iput-object v0, p0, Landroid/widget/TextView;->phoneSelection:Lmegler/PhoneSelection;
+    const/4 v0, 0x1
+    goto :phone_pressed
+    :phone_menu
+""" + menu + """
+    move-result v0
+    :phone_pressed""")
+
+    def touch(body):
+        # Let View finish its press/ripple bookkeeping on UP and CANCEL.
+        mark = '    iget-boolean v3, p0, Landroid/widget/TextView;->mTextLongPress:Z'
+        return once(body, mark, """    iget-object v3, p0, Landroid/widget/TextView;->phoneSelection:Lmegler/PhoneSelection;
+    if-eqz v3, :phone_normal
+    const/4 v4, 0x2
+    if-ne v0, v4, :phone_finish
+    invoke-virtual {v3, p0, p1}, Lmegler/PhoneSelection;->move(Landroid/widget/TextView;Landroid/view/MotionEvent;)V
+    const/4 v4, 0x1
+    return v4
+
+    :phone_finish
+    iput-object v1, p0, Landroid/widget/TextView;->phoneSelection:Lmegler/PhoneSelection;
+    const/4 v4, 0x1
+    if-ne v0, v4, :phone_normal
+    invoke-virtual {v3, p0, p1}, Lmegler/PhoneSelection;->move(Landroid/widget/TextView;Landroid/view/MotionEvent;)V
+    invoke-direct {p0}, Landroid/widget/TextView;->showTextMenu()Z
+    return v4
+
+    :phone_normal
+""" + mark)
+    src = change(src, 'public performLongClick()Z', press)
+    return change(src, 'public onTouchEvent(Landroid/view/MotionEvent;)Z', touch)
+
+
 def message(src):
     src = once(src, '.field next:Landroid/os/Message;', '''.field next:Landroid/os/Message;
 .field flags:I''')
@@ -635,6 +741,7 @@ def build(apk, cp, tmp):
     for suffix, digest, edits in [
         ('', '3b797e8ea76e19330a4224f0b51068e4e5aa5dfb18e15c1272033e50452f1b6b',
          {'android/media/ImageReader': reader, 'android/media/ImageReader$MeglerImage': image,
+          'android/content/ClipDescription': clip_description, 'android/view/TextureView': texture_view,
           'android/os/Message': message, 'android/os/MessageQueue': message_queue,
           'android/opengl/GLSurfaceView': gl_surface, 'android/view/View': view, 'android/view/ViewGroup': view_group,
           'android/view/GestureDetector': gesture_detector, 'android/view/GestureDetector$1': gesture_handler,
@@ -642,7 +749,8 @@ def build(apk, cp, tmp):
           'android/text/SpannableStringInternal': spans, 'android/content/res/Resources$Theme': theme,
           'android/graphics/Canvas': border, 'android/graphics/BaseRecordingCanvas': border}),
         ('-classes2', '8741b3233b23b9e26d888bc623dbc4d71b8255ac73eed1dbb53951653d3482e5',
-         {'megler/DecorView': decor, 'megler/TextRuns': text_runs, 'megler/ViewRoot$ImeAnimation': keyboard})
+         {'android/widget/TextView': text_view,
+          'megler/DecorView': decor, 'megler/TextRuns': text_runs, 'megler/ViewRoot$ImeAnimation': keyboard})
     ]:
         data = apk.read('android/framework/megler-framework' + suffix + '.dex')
         if sha256(data).hexdigest() != digest:
@@ -658,10 +766,13 @@ def build(apk, cp, tmp):
     run(['java', '-jar', os.environ['ECJ'], '-8', '-g:none', '-proc:none', '-cp',
          os.environ['ANDROID_JAR'], '-d', tmp, *sorted(HERE.glob('*.java')), *sorted((HERE / 'stubs').glob('*.java'))], check=True)
     run(['java', '-cp', os.environ['R8'], 'com.android.tools.r8.D8', '--min-api', '21',
-         '--output', tmp, tmp / 'megler/PhoneLayout.class',
+         '--lib', os.environ['ANDROID_JAR'], '--output', tmp, tmp / 'megler/PhoneLayout.class', tmp / 'megler/PhoneSelection.class',
+         *sorted((tmp / 'android/content').glob('ClipboardManager*.class')),
          *sorted((tmp / 'android/graphics').glob('HardwareRenderer*.class'))], check=True)
     pinned = {key: (src / (key + '.smali')).read_text() for key in renderers}
     unpack(tmp / 'classes.dex')
+    manager = src / 'android/content/ClipboardManager.smali'
+    manager.write_text(clipboard(manager.read_text()))
     helper = src / 'megler/PhoneLayout.smali'
     helper.write_text(once(helper.read_text(),
         '.method private static native refreshMessage(Landroid/view/View;)V',

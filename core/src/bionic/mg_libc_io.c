@@ -426,6 +426,18 @@ void mg_fs_shared_storage(const char *shared_dir, const mg_fs_link *links, int c
         p = mg_sprintf(EXTERNAL "/%s", links[k].name);
         h = mg_sprintf(MG_FOREIGN_PREFIX "%d", links[k].root);
         mount_put(p, h, MOUNT_LINK | (links[k].read_only ? MOUNT_READ_ONLY : 0));
+#ifdef MG_WP81
+        /* Keep DCIM writable and never hide a local camera directory. The
+           broker resolves the alias to the phone's Camera Roll known folder. */
+        if (!links[k].root && links[k].read_only && !strcmp(links[k].name, "Pictures")) {
+            char *camera = mg_sprintf("%s/DCIM/Camera", shared_dir);
+            mg_stat st;
+            int err = 0;
+            if (!mg_path_stat(camera, &st, &err) && err == MG_E_NOENT)
+                mount_put(EXTERNAL "/DCIM/Camera", MG_FOREIGN_PREFIX "0/Camera Roll", MOUNT_LINK | MOUNT_READ_ONLY);
+            free(camera);
+        }
+#endif
         free(p);
         free(h);
     }

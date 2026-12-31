@@ -14,6 +14,49 @@ struct Keyboard {
     static void hide(void* user) {
         InterlockedExchange(&static_cast<Keyboard*>(user)->request, -1);
     }
+    // Android can copy on a worker thread. Only the most recent text needs
+    // to reach XAML. Never wait for the view thread or retain the guest buffer.
+    SRWLOCK clipLock = SRWLOCK_INIT;
+    volatile LONG clipPending = 0;
+    wstring clip;
+    static void writeClipboard(void* user, const uint16_t* text, int length) {
+        auto& k = *static_cast<Keyboard*>(user);
+        wstring next;
+        if (text && length > 0 && length <= 512 * 1024)
+            next.assign(reinterpret_cast<const wchar_t*>(text), length);
+        AcquireSRWLockExclusive(&k.clipLock);
+        k.clip.swap(next);
+        InterlockedExchange(&k.clipPending, k.clip.empty() ? 0 : 1);
+        ReleaseSRWLockExclusive(&k.clipLock);
+    }
+    static HRESULT copyToPhone(const wstring& value) {
+        // System.Windows.Clipboard is Silverlight-only. The 8.1 WinRT text
+        // range has a Copy command and needs neither focus nor a visible editor.
+        ComPtr<IInspectable> instance;
+        ComPtr<XC::IRichEditBox> box;
+        ComPtr<W::UI::Text::ITextDocument> document;
+        ComPtr<W::UI::Text::ITextRange> range;
+        HString text;
+        CHECK(text.Set(value.c_str(), static_cast<UINT32>(value.size())));
+        CHECK(RoActivateInstance(HS(L"Windows.UI.Xaml.Controls.RichEditBox"), &instance));
+        CHECK(instance.As(&box));
+        CHECK(box->get_Document(&document));
+        CHECK(document->GetRange(0, 0, &range));
+        // SetText leaves the range enclosing the inserted text, excluding
+        // the editor's mandatory trailing paragraph mark.
+        CHECK(range->SetText(W::UI::Text::TextSetOptions_None, text.Get()));
+        return range->Copy();
+    }
+    void flushClipboard() {
+        if (!clipPending) return;
+        wstring value;
+        AcquireSRWLockExclusive(&clipLock);
+        value.swap(clip);
+        InterlockedExchange(&clipPending, 0);
+        ReleaseSRWLockExclusive(&clipLock);
+        if (!value.empty() && FAILED(copyToPhone(value)))
+            logLine(MEGLER_LOG_WARN, "phone: system copy failed, text remains in the Android session", nullptr);
+    }
     void close(Output& ui, bool byUser) {
         if (!visible) return;
         native.close();
@@ -24,6 +67,7 @@ struct Keyboard {
         ui.dirty = true;
     }
     void update(Output& ui) {
+        flushClipboard();
         LONG r = InterlockedExchange(&request, 0);
         if (native.active && !r) {
             const auto now = GetTickCount64();

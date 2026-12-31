@@ -8,7 +8,7 @@ import struct
 import sys
 import xml.etree.ElementTree as ET
 
-from arm_host import cpu, hook, image, stack, stop, symbol, words
+from arm_host import cpu, hook, image, stack, stop, symbol, symbols, words
 from unicorn.arm_const import UC_ARM_REG_R0, UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_SP, UC_ARM_REG_S0, UC_ARM_REG_S1
 
 
@@ -60,8 +60,12 @@ if len(sys.argv) > 3:
         'IStatusBar': 'get_OccludedRect',
         'IApplicationView2': 'get_VisibleBounds',
         'ITextBox': 'Select add_TextChanged put_InputScope',
+        'IRichEditBox': 'get_Document',
+        'ITextDocument': 'GetRange',
+        'ITextRange': 'SetText Copy',
         'IPasswordBox': 'add_PasswordChanged',
         'IKnownFoldersStatics': 'get_PicturesLibrary',
+        'IKnownFoldersCameraRollStatics': 'get_CameraRoll',
         'IStorageFolder': 'GetItemAsync',
         'IStorageFolderQueryOperations': 'GetItemsAsync',
         'IStorageItem': 'GetBasicPropertiesAsync',
@@ -93,8 +97,8 @@ if len(sys.argv) > 3:
             base = types[owner].Extends.row
             owner = str(base.TypeName) if base else None
         assert owner in types, (name, prop)
-    symbols = {str(field.row.Name) for field in types['Symbol'].FieldList}
-    assert {'Add', 'Setting'} <= symbols
+    icons = {str(field.row.Name) for field in types['Symbol'].FieldList}
+    assert {'Add', 'Setting'} <= icons
     print('Launcher controls, properties, app bar icons and factories found in phone metadata')
 
 # WRL may be queried before the composable XAML Application has an inner
@@ -446,3 +450,73 @@ for content, expected in [('x ', ['x']), ('y', ['y']), (' z', ['z']), ('', [1])]
     assert not call('?changed@NativeKeyboard@phone', keyboard, 1)
     assert typed == expected and assigned.pop() == b' \0\0\0'
 print('ARM native text entry, Vietnamese replacement, emoji deletion and password reset passed')
+
+# Execute the actual phone export with mock WP8.1 XAML and text objects.
+# Vtable slots from IRichEditBox, ITextDocument and ITextRange in Windows.WinMD.
+box, doc, selection, table, source = [stop+i for i in (0x23000, 0x23200, 0x23400, 0x23600, 0x23800)]
+for obj in (box, doc, selection):
+    words(obj, table)
+exported = []
+def set_range(obj, options, value, _):
+    assert obj == selection and options == 0
+    exported.append(bytes(cpu.mem_read(value, len(raw))))
+    return 0
+def activate(name, dst, *_):
+    expected = 'Windows.UI.Xaml.Controls.RichEditBox'.encode('utf-16-le') + b'\0\0'
+    assert cpu.mem_read(name, len(expected)) == expected
+    return words(dst, box)
+mock('WindowsCreateString', 0x24000, lambda src, size, dst, _: words(dst, src))
+mock('RoActivateInstance', 0x24100, activate)
+words(table, hook(stop+0x24200, lambda obj, iid, out, _: words(out, box)))
+words(table+2*4, hook(stop+0x24300, lambda *_: 1))
+words(table+18*4, hook(stop+0x24400, lambda obj, out, *_: words(out, doc)))
+words(table+23*4, hook(stop+0x24500, lambda obj, start, end, out: words(out, selection)))
+words(table+55*4, hook(stop+0x24600, set_range))
+words(table+29*4, hook(stop+0x24700, lambda obj, *_: exported.append(obj)))
+raw = 'Chào 🌎'.encode('utf-16-le')
+cpu.mem_write(source, raw + b'\0\0')
+words(source+16, len(raw)//2, 7)
+assert not call('?copyToPhone@Keyboard@phone', source)
+assert exported == [raw, selection]
+print('ARM phone clipboard sent Unicode to the WinRT text range and invoked Copy')
+
+# The splitdex workaround must never override an APK's higher minimum.
+hook(symbol('mg_flag'), lambda *_: 0)
+hook(symbols['mg_log'], lambda *_: 0)
+for package in (b'com.instagram.lite', b'com.facebook.lite', b'com.instagram.android'):
+    cpu.mem_write(source, package+b'\0')
+    for minimum in (24, 25, 26):
+        call('mg_java_compat_decide', source, minimum)
+        expected = 25 if package.endswith(b'.lite') and minimum <= 25 else 0
+        assert call('mg_java_compat_sdk') == expected
+print('ARM Lite startup profiles and APK minimum SDK guards passed')
+
+# Mock folder I/O, the VM's String objects and the clock at the edge of
+# Native.listFolder. Only the second path to the same roll may reuse a result.
+request, arg, guest, host = [stop+i for i in (0x25000, 0x25100, 0x25200, 0x25400)]
+words(request+16, arg)
+words(arg, guest)
+listings = []
+hook(symbols['mg_dvm_string_utf8'], lambda value, *_: value)
+hook(symbols['mg_dvm_new_string'], lambda *_: len(listings))
+hook(symbols['mg_fs_host_path'], lambda *_: host)
+hook(symbols['mg_path_list_stat'], lambda *_: listings.append(1) or 1)
+hook(symbols['mg_time_monotonic_ns'], lambda *_: cpu.reg_write(UC_ARM_REG_R0+1, 0) or now)
+for name in ('mg_lock_acquire', 'mg_lock_release'):
+    hook(symbols[name], lambda *_: 0)
+
+def album(name, linked=True):
+    cpu.mem_write(guest, b'/storage/emulated/0/' + name + b'\0')
+    cpu.mem_write(host, b'megler-link:/0/Camera Roll\0' if linked else b'local/DCIM/Camera\0')
+    call('Native_listFolder', request)
+    return read(request+24)
+
+now = 100
+camera, pictures = b'DCIM/Camera', b'Pictures/Camera Roll'
+assert album(camera) == album(pictures) == 1
+assert album(pictures) == 2
+assert album(camera, False) == 3 and album(pictures) == 4
+assert album(camera) == 5
+now += 2000000001
+assert album(pictures) == 6
+print('ARM Camera Roll aliases share one listing, respecting local folders and expiry')

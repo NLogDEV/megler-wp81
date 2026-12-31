@@ -127,6 +127,10 @@ static struct {
     int end_status;
     char end_reason[1600];
     mg_jobj *clipboard;
+#ifdef MG_WP81
+    mg_jobj *camera_listing;
+    u64 camera_listed_ns;
+#endif
     mg_java_stats stats;
     /*
      * What the shell's keyboard has sent and the app has not taken yet, oldest first: "t<text>" typed text, "d" Backspace,
@@ -857,11 +861,55 @@ static MG_HOSTCB void folder_entry(const char *name, const mg_stat *st, void *us
 
 N(Native_listFolder)
 {
-    char *host = c->args[0].l ? mg_fs_host_path(text_of(c->args[0].l)) : NULL;
+    const char *dir = c->args[0].l ? text_of(c->args[0].l) : NULL;
+    char *host = dir ? mg_fs_host_path(dir) : NULL;
     folder_text t;
     int err = 0;
     memset(&t, 0, sizeof(t));
-    if (host && mg_path_list_stat(host, folder_entry, &t, &err)) c->ret.l = mg_dvm_new_string(t.text ? t.text : "");
+#ifdef MG_WP81
+    /* MediaStore visits DCIM before Pictures. Hand the same immutable
+       metadata to the alias once, avoiding a second broker call per photo.
+       Never reuse the listing for a local directory or the next scan. */
+    const bool roll = host && !strcmp(host, MG_FOREIGN_PREFIX "0/Camera Roll");
+    const bool camera = roll && !strcmp(dir, "/storage/emulated/0/DCIM/Camera");
+    const bool alias = roll && !strcmp(dir, "/storage/emulated/0/Pictures/Camera Roll");
+    c->ret.l = NULL;
+    mg_lock_acquire(&J.lock);
+    if (J.camera_listing) {
+        if (camera || !strcmp(dir, "/storage/emulated/0") || mg_time_monotonic_ns() - J.camera_listed_ns > 2000000000ULL)
+            J.camera_listing = NULL;
+        if (alias) {
+            c->ret.l = J.camera_listing;
+            J.camera_listing = NULL;
+        }
+    }
+    mg_lock_release(&J.lock);
+    if (c->ret.l) {
+        free(host);
+        return;
+    }
+#endif
+    if (host && mg_path_list_stat(host, folder_entry, &t, &err)) {
+#ifdef MG_WP81
+        /* This fast MediaStore listing bypasses the mount-aware readdir. */
+        if (!strcmp(dir, "/storage/emulated/0/DCIM")) {
+            char *camera = mg_fs_host_path("/storage/emulated/0/DCIM/Camera");
+            mg_stat st;
+            if (camera && mg_path_is_foreign(camera) && mg_path_stat(camera, &st, NULL) && st.is_dir)
+                folder_entry("Camera", &st, &t);
+            free(camera);
+        }
+#endif
+        c->ret.l = mg_dvm_new_string(t.text ? t.text : "");
+#ifdef MG_WP81
+        if (camera && t.len <= 128 * 1024) {
+            mg_lock_acquire(&J.lock);
+            J.camera_listing = c->ret.l;
+            J.camera_listed_ns = mg_time_monotonic_ns();
+            mg_lock_release(&J.lock);
+        }
+#endif
+    }
     free(t.text);
     free(host);
 }
@@ -4798,6 +4846,9 @@ static void register_natives(void)
     mg_java_gfx_set_present_part(present_part);
     /* What C keeps of the app's objects across calls: the collector keeps it too. */
     mg_dvm_add_root(&J.clipboard);
+#ifdef MG_WP81
+    mg_dvm_add_root(&J.camera_listing);
+#endif
     mg_dvm_register(mg_java_gfx_natives());
     mg_dvm_register(mg_java_ndk_natives());
     /* OpenGL ES and EGL from Java, and the window they are shown in: composed by the shell where it can. (At the surface's

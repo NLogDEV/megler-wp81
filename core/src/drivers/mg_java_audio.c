@@ -586,7 +586,8 @@ N(Audio_decVideo)
         return;
     }
 #endif
-    if (!d->rgba) d->rgba = (u8 *)mg_alloc((size_t)d->width * d->height * 4);
+    if (!d->rgba) d->rgba = (u8 *)mg_try_alloc((size_t)d->width * d->height * 4);
+    if (!d->rgba) return;
     result = h->read_video(h->user, d->media, d->rgba, &pts);
     c->ret.i = result;
     if (result <= 0) return;

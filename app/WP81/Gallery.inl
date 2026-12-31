@@ -33,7 +33,17 @@ struct Gallery {
         ComPtr<S::IKnownFoldersStatics> known;
         ComPtr<S::IStorageFolder> dir;
         CHECK(RoGetActivationFactory(HS(L"Windows.Storage.KnownFolders"), IID_PPV_ARGS(&known)));
-        CHECK(known->get_PicturesLibrary(&dir));
+        // A phone may store its roll on the SD card. Resolve that known
+        // folder directly, keeping the library walk as a fallback.
+        constexpr char roll[] = "Camera Roll";
+        constexpr size_t len = sizeof(roll) - 1;
+        if (!std::strncmp(relative, roll, len) && (!relative[len] || relative[len] == '/')) {
+            ComPtr<S::IKnownFoldersCameraRollStatics> camera;
+            if (SUCCEEDED(known.As(&camera)) && SUCCEEDED(camera->get_CameraRoll(&dir)) && dir)
+                relative += len + (relative[len] == '/');
+            else dir.Reset();
+        }
+        if (!dir) CHECK(known->get_PicturesLibrary(&dir));
         if (!dir) return E_ACCESSDENIED;
         if (!*relative) return dir.As(&item);
         wstring path = wide(relative);

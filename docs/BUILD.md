@@ -67,9 +67,9 @@ done
 
 The launcher test runs compiled ARM code with simulated WinRT and DXGI objects. It checks delayed presentation, UI handoff, GPU failure and separate counts for produced and submitted frames. To check control availability as well, install `dnfile` and pass a phone’s `Windows.WinMD` as its third argument. On a device, check cold launch, row recycling, Start tiles, file picker return, hardware Back, resume and a rotating game.
 
-For [library and microphone access](WP81.md#pictures-and-microphone), open a nested album with over 64 entries from a normal launch and a Start tile. Verify that originals open read-only. Use a recording test app to check denial, a later grant, suspension and a fresh session.
+For [library and microphone access](WP81.md#pictures-and-microphone), open a nested album with over 64 entries from a normal launch and a Start tile. Verify that originals open read-only and Camera Roll appears once in an in-app gallery. Use a recording test app to check denial, a later grant, suspension and a fresh session.
 
-In a text-field test app, try a phone number, a password, Vietnamese suggestions, emoji, Backspace and Enter. Check the top of the screen with the status bar shown and hidden. Repeat with the keyboard open and check that the focused field stays visible.
+In a text-field test app, try a phone number, a password, Vietnamese suggestions, emoji, Backspace and Enter. Long-press a word, drag and copy it. Paste into another Android field, then try a phone app to check the WinRT copy command. Check the top of the screen with the status bar shown and hidden. Repeat with the keyboard open and check that the focused field stays visible.
 
 ## Framework overlays
 
@@ -92,7 +92,7 @@ python app/WP81/ui/build.py build/wp81/Megler_0.1.0.957_ARM.appx '/path/to/smali
 sha256sum app/WP81/phone-ui.dex
 ```
 
-Update the UI digest in `verify.py` and repackage. To test redraws, text, touch, surface posts and RGBA and YUV images with an offline ARM runner, extract the package's `android` folder and `hello.apk` and run the probe. The runner must load the WP8.1 overlays.
+Update the UI digest in `verify.py` and repackage. To test MediaStore, selection, clipboard, redraws, touch, surface posts and RGBA and YUV images with an offline ARM runner, extract the package's `android` folder and `hello.apk` and run the probe. The runner must load the WP8.1 overlays.
 
 ```bash
 python app/WP81/ui/test_ui.py /path/to/runner /path/to/android /path/to/hello.apk

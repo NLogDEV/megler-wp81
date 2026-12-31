@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Test build 0.2.0.24
+
+- Show Camera Roll under `DCIM/Camera` in Android galleries. Keep existing local camera folders intact and reuse the phone listing when scanning both paths.
+- Long-press and drag to select text. Android keeps formatted clips within the session and sends plain text to the Windows Phone copy command.
+- Try the Facebook Lite startup workaround for Instagram Lite versions that support Android 7.1.
+- Skip unnecessary video redraws, return GPU staging bitmaps to the pool sooner and tolerate frame allocation failures. Ignore touches before the first app frame.
+
 ### Test build 0.2.0.23
 
 - Let Messenger finish a tap when its gesture listener fails to load `X/XcF`. The pressed view receives the release and Android cancels the pending long press. The missing feature itself remains unavailable.

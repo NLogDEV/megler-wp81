@@ -11,6 +11,7 @@ Start in [App.cpp](../app/WP81/App.cpp) for the phone UI or [megler.h](../core/i
 | Native launcher | [XAML pages](../app/WP81/xaml) define the controls. [NativeLauncher.inl](../app/WP81/NativeLauncher.inl) handles row recycling and actions. [XamlHost.inl](../app/WP81/XamlHost.inl) owns activation, dispatcher scheduling and the switch to the player. |
 | Library and installs | [Library.h](../app/WP81/Library.h) scans on a worker. [Launcher.inl](../app/WP81/Launcher.inl) handles app and tile actions. [Import.inl](../app/WP81/Import.inl) handles the file picker. [ImportCopy.h](../app/WP81/ImportCopy.h) streams selections to private storage. [Store.h](../app/WP81/Store.h) stages and installs packages. |
 | Keyboard and system bars | [NativeKeyboard.inl](../app/WP81/NativeKeyboard.inl) bridges XAML controls and InputPane events to Android. [PhoneText.h](../app/WP81/PhoneText.h) computes text replacements and screen insets. [Keyboard.h](../app/WP81/Keyboard.h) handles requests and the fallback keyboard. |
+| Selection and clipboard | [PhoneSelection.java](../app/WP81/ui/PhoneSelection.java) extends Android selections. [ClipboardManager.java](../app/WP81/ui/ClipboardManager.java) holds the session clip. [Keyboard.h](../app/WP81/Keyboard.h) exports plain text on the UI thread with the WinRT text range copy command. |
 | Phone pictures | [Gallery.inl](../app/WP81/Gallery.inl) uses Windows Storage to list albums, request thumbnails and open originals. [mg_host_common.c](../core/src/host/mg_host_common.c) routes Android directory queries to the active library. |
 | Recording | [Microphone.inl](../app/WP81/Microphone.inl) tracks session consent and starts WinRT MediaCapture. [SessionUI.inl](../app/WP81/SessionUI.inl) draws the permission prompt. [PhonePcm.h](../app/WP81/PhonePcm.h) extracts PCM frames for the [shared audio ring](../core/src/ndk/mg_mic.c). |
 | APKs, splits and bundles | [core/src/apk](../core/src/apk) reads manifests, resources, icons and archives. |
@@ -41,10 +42,13 @@ The fork reuses three hosts from [app/Megler/player](../app/Megler/player). The 
 
 ## Upstream changes
 
-Test build 0.2.0.10 includes selected changes through [Megler 0.1.0.1029](https://github.com/Computershik73/megler-w10m/commit/d077468a). The packaged Android runtime stays at 0.1.0.957. Newer ART, process and video recording features require host APIs or framework changes outside this port.
+Test build 0.2.0.24 includes selected changes reviewed through [Megler 0.1.0.1064](https://github.com/Computershik73/megler-w10m/commit/a254e0e99). The packaged Android runtime stays at 0.1.0.957. Newer ART, process and video recording features require host APIs or framework changes outside this port.
 
 | Change | WP8.1 status |
 | --- | --- |
+| [Clipboard](https://github.com/Computershik73/megler-w10m/commit/a021a541e) | Adapted clip snapshots and listeners to the pinned DEX. WinRT uses a RichEditBox text range for outbound copy. |
+| [Video memory](https://github.com/Computershik73/megler-w10m/commit/dd00d6f8f) and [GPU readback](https://github.com/Computershik73/megler-w10m/commit/c9e958649) | Refuse oversized frame allocations gracefully and return staging bitmaps after readback. |
+| [TextureView](https://github.com/Computershik73/megler-w10m/commit/ab432126c) and [startup input](https://github.com/Computershik73/megler-w10m/commit/b62c0314f) | Avoid premature redraw callbacks and discard touches before the first app frame. |
 | [Path growth](https://github.com/Computershik73/megler-w10m/commit/7a71418e) and [paint](https://github.com/Computershik73/megler-w10m/commit/bd8a5f73) | Allocate space for the entire appended path. Honor zero-width fills and zero-size text. |
 | [WebView](https://github.com/Computershik73/megler-w10m/commit/d4d5abb2) | Refresh fullscreen content when Chromium redraws into the same texture. |
 | [Signature index](https://github.com/Computershik73/megler-w10m/commit/07340cb4) | Load precomputed hashes at startup, falling back to the text list. |

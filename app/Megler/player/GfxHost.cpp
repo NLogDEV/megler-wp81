@@ -1552,19 +1552,24 @@ struct Surface {
         HRESULT hr = readable->CopyFromBitmap(&at, gpu.get(), &part);
         if (FAILED(hr)) {
             gpuFailed("ID2D1Bitmap::CopyFromBitmap", hr, gc->dev);
+            giveBitmap(std::move(readable), true, gc->dev);
             return false;
         }
         // (Mapping waits for the processor to have drawn everything before it: that wait is most of what a read-back costs.)
         D2D1_MAPPED_RECT mapped = {};
         hr = readable->Map(D2D1_MAP_OPTIONS_READ, &mapped);
         if (FAILED(hr) || !mapped.bits) {
+            if (SUCCEEDED(hr)) readable->Unmap();
             gpuFailed("ID2D1Bitmap1::Map", hr, gc->dev);
+            giveBitmap(std::move(readable), true, gc->dev);
             return false;
         }
         const size_t bytes = size_t(box.width()) * 4;
         for (int y = box.t; y < box.b; y++)
             memcpy(row(y) + (box.l - ox), mapped.bits + size_t(y - oy) * mapped.pitch + size_t(box.l - ox) * 4, bytes);
         readable->Unmap();
+        // Let another surface reuse the staging bitmap before this one dies.
+        giveBitmap(std::move(readable), true, gc->dev);
         return true;
     }
 

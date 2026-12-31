@@ -2,6 +2,9 @@ package megler.test.hello;
 
 import android.app.Activity;
 import android.content.Context;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.widget.EditText;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.text.BoringLayout;
@@ -544,8 +547,124 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void gallery() {
+        android.net.Uri images = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+        String[] columns = {"_id", "_display_name", "_data", "bucket_display_name", "_size"};
+        try (android.database.Cursor rows = getContentResolver().query(images, columns,
+                null, null, "date_modified DESC")) {
+            check(rows != null, "MediaStore cursor");
+            check(rows.getCount() == 2, "expected two photos across albums, got " + rows.getCount());
+            boolean camera = false, album = false;
+            while (rows.moveToNext()) {
+                String path = rows.getString(2);
+                if (path.endsWith("/DCIM/Camera/ảnh.png")) camera = "Camera".equals(rows.getString(3));
+                if (path.endsWith("/Pictures/Album/other.png")) album = "Album".equals(rows.getString(3));
+                android.net.Uri photo = android.content.ContentUris.withAppendedId(images, rows.getLong(0));
+                try (java.io.InputStream stream = getContentResolver().openInputStream(photo)) {
+                    check(rows.getLong(4) > 0 && stream.read() == 137, "open indexed image by content URI");
+                }
+            }
+            check(camera && album, "MediaStore buckets");
+            Log.i("GalleryProbe", "PASS");
+        } catch (java.io.IOException e) { throw new AssertionError(e); }
+    }
+
+    private void textureRedraw() {
+        final int[] count = {0};
+        android.view.TextureView view = new android.view.TextureView(this) {
+            @Override public void invalidate() { count[0]++; }
+        };
+        count[0] = 0;
+        view.setOpaque(false);
+        view.setTransform(new android.graphics.Matrix());
+        view.setOpaque(true);
+        view.setOpaque(true);
+        view.setLayerPaint(null);
+        check(view.isOpaque() && count[0] == 0, "no early virtual TextureView redraws");
+        Paint paint = new Paint();
+        view.setLayerPaint(paint);
+        view.setLayerPaint(paint);
+        check(count[0] == 1, "only redraw on layer paint change");
+    }
+
+    private void dragSelection() {
+        EditText edit = new EditText(this) {
+            @Override public int getOffsetForPosition(float x, float y) { return x > 50 ? 7 : 1; }
+        };
+        edit.setText("abc def ghi");
+        edit.setSelection(0, 3);
+        edit.setPressed(true);
+        check(edit.performLongClick(), "begin selection");
+        android.view.MotionEvent move = android.view.MotionEvent.obtain(1, 500, 2, 90, 0, 0);
+        try {
+            check(edit.onTouchEvent(move), "drag selection");
+            check(edit.getSelectionStart() == 0 && edit.getSelectionEnd() == 7, "extend word selection");
+            move.setAction(android.view.MotionEvent.ACTION_CANCEL);
+            edit.onTouchEvent(move);
+        } finally { move.recycle(); }
+    }
+
+    private void clipboard() {
+        final ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        final int[] changes = {0};
+        final ClipboardManager.OnPrimaryClipChangedListener listener =
+                new ClipboardManager.OnPrimaryClipChangedListener() {
+                    @Override public void onPrimaryClipChanged() { changes[0]++; }
+                };
+        cm.clearPrimaryClip();
+        cm.addPrimaryClipChangedListener(listener);
+        EditText edit = new EditText(this);
+        String sample = "Xin chào 🌏!";
+        edit.setText(sample);
+        edit.setSelection(sample.length() - 1, 4);
+        check(edit.onTextContextMenuItem(android.R.id.copy), "copy reverse selection");
+        check(cm.hasText() && "chào 🌏".contentEquals(cm.getText()), "copy Unicode");
+        check(cm.getPrimaryClipDescription().getTimestamp() > 0, "clipboard time");
+        check("chào 🌏".equals(megler.Native.getClipboard()), "Unicode sent to the host");
+        check(edit.onTextContextMenuItem(android.R.id.cut) && "Xin !".contentEquals(edit.getText()), "cut");
+        check(edit.onTextContextMenuItem(android.R.id.paste) && sample.contentEquals(edit.getText()), "paste");
+        edit.setTransformationMethod(android.text.method.PasswordTransformationMethod.getInstance());
+        edit.selectAll();
+        check(!edit.onTextContextMenuItem(android.R.id.copy), "password copy blocked");
+        ClipData data = ClipData.newPlainText("title", "first");
+        data.addItem(new ClipData.Item("second"));
+        cm.setPrimaryClip(data);
+        data.addItem(new ClipData.Item("third"));
+        ClipData copy = cm.getPrimaryClip();
+        check(copy.getItemCount() == 2 && "second".contentEquals(copy.getItemAt(1).getText()), "sender snapshot");
+        copy.addItem(new ClipData.Item("receiver"));
+        check(cm.getPrimaryClip().getItemCount() == 2, "receiver snapshot");
+        check("first\nsecond".equals(megler.Native.getClipboard()), "multi-item export");
+        cm.setPrimaryClip(ClipData.newHtmlText("title", "bold", "<b>bold</b>"));
+        ClipboardManager app = (ClipboardManager) getApplicationContext().getSystemService(CLIPBOARD_SERVICE);
+        check("<b>bold</b>".equals(app.getPrimaryClip().getItemAt(0).getHtmlText()) &&
+                "bold".equals(megler.Native.getClipboard()), "HTML stays local, export text only");
+        ClipData sensitive = ClipData.newPlainText(null, "private");
+        android.os.PersistableBundle flags = new android.os.PersistableBundle();
+        flags.putBoolean("android.content.extra.IS_SENSITIVE", true);
+        sensitive.getDescription().setExtras(flags);
+        cm.setPrimaryClip(sensitive);
+        check("private".contentEquals(cm.getText()) && "".equals(megler.Native.getClipboard()), "sensitive clip stays local");
+        cm.setPrimaryClip(ClipData.newRawUri("photo", android.net.Uri.parse("content://media/external/images/media/1")));
+        check("".equals(megler.Native.getClipboard()), "URI stays local");
+        check(cm.hasPrimaryClip() && !cm.hasText() && cm.getPrimaryClip().getItemAt(0).getUri() != null, "URI clip");
+        cm.clearPrimaryClip();
+        check(!cm.hasPrimaryClip() && cm.getPrimaryClipDescription() == null, "clipboard clear");
+        new android.os.Handler().post(new Runnable() {
+            public void run() {
+                cm.removePrimaryClipChangedListener(listener);
+                check(changes[0] == 7, "copy, cut, multi, HTML, sensitive, URI, clear notifications");
+                Log.i("ClipboardProbe", "PASS");
+            }
+        });
+    }
+
     @Override public void onCreate(android.os.Bundle state) {
         super.onCreate(state);
+        clipboard();
+        gallery();
+        dragSelection();
+        textureRedraw();
         missingFeature();
         renderer();
         workers();

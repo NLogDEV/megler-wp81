@@ -1,6 +1,8 @@
 """Exercise the shipped UI DEX in the offline ARM runner and pinned Android root."""
 import argparse
+import base64
 import os
+import struct
 from pathlib import Path
 from subprocess import run, PIPE, STDOUT
 from tempfile import TemporaryDirectory
@@ -15,7 +17,31 @@ android = args.android.resolve()
 if (android / 'framework/phone-ui.dex').read_bytes() != (here.parent / 'phone-ui.dex').read_bytes():
     raise SystemExit('Update the test root with the UI overlay being tested')
 
-with TemporaryDirectory() as folder:
+def media_permission(data):
+    # The hello fixture has a UTF-16 resource pool. Give the gallery
+    # probe an image permission in place of the unused contacts permission.
+    data = bytearray(data)
+    old = 'android.permission.READ_CONTACTS'
+    new = 'android.permission.READ_MEDIA_IMAGES'
+    size, count, styles, flags, start = struct.unpack_from('<5I', data, 12)
+    assert styles == flags == 0 and data[8:12] == bytes.fromhex('01001c00')
+    delta = (len(new) - len(old)) * 2
+    assert delta % 4 == 0
+    at = data.index(old.encode('utf-16-le')) - 2
+    for i in range(count):
+        pos = 36 + 4*i
+        offset = struct.unpack_from('<I', data, pos)[0]
+        if 8 + start + offset > at:
+            struct.pack_into('<I', data, pos, offset + delta)
+    struct.pack_into('<I', data, 12, size + delta)
+    struct.pack_into('<I', data, 4, len(data) + delta)
+    data[at:at+2+2*len(old)] = struct.pack('<H', len(new)) + new.encode('utf-16-le')
+    return data
+
+
+# Avoid /tmp. Android maps that guest path a second time when SQLite
+# resolves its host database filename in the Linux runner.
+with TemporaryDirectory(dir=Path.cwd()) as folder:
     tmp = Path(folder)
     # Compile-only signatures for APIs missing from older SDK jars.
     (tmp / 'GLSurfaceView.java').write_text("""package android.opengl;
@@ -58,6 +84,9 @@ public final class PhoneLayout {
     public static native boolean dispatchTap(android.view.GestureDetector.OnGestureListener listener,
         android.view.MotionEvent event, String packageName);
 }''')
+    (tmp / 'Native.java').write_text("""package megler;
+public class Native { public static native String getClipboard(); }
+""")
     sdk = os.environ['ANDROID_JAR']
     run(['java', '-jar', os.environ['ECJ'], '-8', '-g:none', '-proc:none', '-cp', sdk, '-d', tmp,
          here / 'probe/MessageHost.java', here / 'HardwareRenderer.java',
@@ -73,12 +102,20 @@ public final class PhoneLayout {
                     old = 'megler.test.hello'.encode('utf-16-le')
                     new = package.encode('utf-16-le')
                     assert len(old) == len(new) and data.count(old) == 1
-                    data = data.replace(old, new)
+                    data = media_permission(data.replace(old, new))
                 out.writestr(name, data)
         out.write(tmp / 'classes.dex', 'classes.dex')
+    # One camera album reachable through two aliases, plus a second album.
+    image = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
+    for path in ['DCIM/Camera/ảnh.png', 'Pictures/Album/other.png']:
+        photo = tmp / 'data/sdcard' / path
+        photo.parent.mkdir(parents=True, exist_ok=True)
+        photo.write_bytes(image)
+    (tmp / 'data/sdcard/Pictures/Camera Roll').symlink_to('../DCIM/Camera', target_is_directory=True)
     result = run([args.runner.resolve(), '--java', 'app', apk, tmp / 'data', android, '-', '1',
-                  '480x800@213', 'wait:1200'], stdout=PIPE, stderr=STDOUT, text=True,
+                  '480x800@213', 'wait:2100'], stdout=PIPE, stderr=STDOUT, text=True,
                  errors='replace', timeout=100)
-    if result.returncode or 'PhoneUIProbe: PASS' not in result.stdout or 'GestureProbe: PASS' not in result.stdout:
+    probes = ('PhoneUIProbe', 'GestureProbe', 'ClipboardProbe', 'GalleryProbe')
+    if result.returncode or any(name + ': PASS' not in result.stdout for name in probes):
         raise SystemExit(result.stdout + '\nUI probe failed')
-    print('ARM Messenger missing-feature tap and long press, message queue, line clips, scaled touch, nested scrolling, span priority, inline icon advance, theme lookup, worker burst, forced measurement, cached row rebinding, container-only message updates, API 33 BoringLayout, listener mutation, character bounds, text alignment, changed and unchanged frames, HardwareRenderer, RGBA readback and YUV planes passed')
+    print('ARM MediaStore albums, clipboard, drag selection, TextureView redraws, Messenger missing-feature tap and long press, message queue, line clips, scaled touch, nested scrolling, span priority, inline icon advance, theme lookup, worker burst, forced measurement, cached row rebinding, container-only message updates, API 33 BoringLayout, listener mutation, character bounds, text alignment, changed and unchanged frames, HardwareRenderer, RGBA readback and YUV planes passed')
