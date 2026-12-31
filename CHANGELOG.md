@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Test build 0.2.0.25
+
+- Show Copy, Cut, Paste and Select All in white on a dark background, with a highlight when pressed.
+- Restore the storage permission check that Facebook Lite uses before loading its gallery on Android 7.1.
+- Reuse temporary theme values and share large-object scans across garbage collector threads to reduce work during screen changes in large apps.
+
 ### Test build 0.2.0.24
 
 - Show Camera Roll under `DCIM/Camera` in Android galleries. Keep existing local camera folders intact and reuse the phone listing when scanning both paths.

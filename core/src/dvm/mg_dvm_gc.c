@@ -342,6 +342,15 @@ static bool reach(marker *k, void *o)
         k->marked_bytes += MG_DVM_OBJ(o)->size;
         if (k->counting_conservative) k->conservative_bytes += MG_DVM_OBJ(o)->size;
     }
+#ifdef MG_WP81
+    /* The mark and accounting above are still required for leaf objects.
+       Strings and primitive arrays have no slots for follow() to scan.
+       By-name fields are mutable during concurrent marking and are visited
+       separately at the second stop. Keep them on the stack at other stops. */
+    const mg_jobj *j = &MG_DVM_OBJ(o)->j;
+    if ((j->kind == MG_J_STRING || j->kind == MG_J_PRIM_ARRAY) && (g_alongside || !j->fields))
+        return true;
+#endif
     if (k->n == k->cap && k != &G.main) spill(k);
     if (k->n < k->cap) {
         k->stack[k->n++] = o;
@@ -2944,11 +2953,18 @@ static void compact_after(const char *reason, char *said, size_t cap)
  */
 static u32 g_written_arenas;
 static volatile i32 g_written_next, g_written_pages;
+static volatile i32 g_large_next;
 
 static void written_round(void *arg, int worker)
 {
     marker *k = &g_markers[worker];
     (void)arg;
+    /* Large arrays are outside the write watch. Share their mandatory
+       rescan instead of keeping every helper idle until it is finished. */
+    for (;;) {
+        u32 at = (u32)(mg_atomic_add(&g_large_next, 1) - 1);
+        if (!mg_dvm_heap_marked_large_batch(at, follow_by, k)) break;
+    }
     for (;;) {
         u32 at = (u32)(mg_atomic_add(&g_written_next, 1) - 1);
         if (at >= g_written_arenas) break;
@@ -3273,9 +3289,9 @@ static void collect_alongside(void)
         tp = mg_time_monotonic_ns();
         stop_step("the written pages' objects");
         if (g_nhelpers) {
-            /* The marked large objects and the objects with fields by name on this thread, into the pool; the arenas shared. */
-            mg_dvm_heap_each_marked_large(follow_main);
+            /* Only the by-name field list is local to the collector. */
             follow_with_fields();
+            g_large_next = 0;
             g_written_arenas = mg_dvm_heap_arenas();
             g_written_next = 0;
             g_written_pages = 0;

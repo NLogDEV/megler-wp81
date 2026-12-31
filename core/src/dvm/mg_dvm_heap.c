@@ -829,7 +829,7 @@ static void marked_on(block *b, u8 *lo, void (*fn)(void *o, void *user), void *u
  * `fn` for every marked object on the pages of arena `i`'s blocks in use written since the watch was started again --
  * every page of them where the arena is not watched -- for the collector's threads to share an arena at a time, with
  * nothing allocated (it was a list of every page the heap had, made at each second stop); how many pages. The world
- * stopped. Large objects are not in it (mg_dvm_heap_each_marked_large).
+ * stopped. Large objects are not in it (mg_dvm_heap_marked_large_batch).
  */
 u32 mg_dvm_heap_written_in(u32 i, void (*fn)(void *o, void *user), void *user)
 {
@@ -919,12 +919,17 @@ u32 mg_dvm_heap_marked_on_page(void *page, void **out, u32 max)
     return (u32)(at - out);
 }
 
-/* `fn` for every marked large object: the C heap's memory, which nothing watches. The world stopped. */
-void mg_dvm_heap_each_marked_large(void (*fn)(void *o))
+/* The world is stopped, so the sorted large-object table stays fixed.
+   Each worker owns one batch at a time and pushes onto its own mark stack. */
+bool mg_dvm_heap_marked_large_batch(u32 batch, void (*fn)(void *o, void *user), void *user)
 {
-    u32 i;
-    for (i = 0; i < g_nlarge; i++)
-        if (g_large[i].mark) fn(g_large[i].start);
+    const u32 count = 16;
+    u32 i = batch * count, end = i + count;
+    if (i >= g_nlarge) return false;
+    if (end > g_nlarge) end = g_nlarge;
+    for (; i < end; i++)
+        if (g_large[i].mark) fn(g_large[i].start, user);
+    return true;
 }
 
 u32 mg_dvm_heap_each_written(void (*fn)(void *o))

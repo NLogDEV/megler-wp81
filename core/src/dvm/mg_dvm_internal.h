@@ -1470,7 +1470,7 @@ u32 mg_dvm_heap_written_reset(void ***pages, u32 *cap);
 u32 mg_dvm_heap_marked_on_page(void *page, void **out, u32 max);
 /* Every page taken for written at the second stop, as where nothing is watched, until the watch is next started again (mg_dvm_heap_watch_restart). */
 void mg_dvm_heap_all_written(bool on);
-void mg_dvm_heap_each_marked_large(void (*fn)(void *o));
+bool mg_dvm_heap_marked_large_batch(u32 batch, void (*fn)(void *o, void *user), void *user);
 /* ...and the sweep, shared among the collector's threads (mg_dvm_gc_share); how many there were. */
 u32 mg_dvm_heap_sweep(void (*dying)(void *o), bool poison, u64 *freed_objects, u64 *freed_bytes);
 /*

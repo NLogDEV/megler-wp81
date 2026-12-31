@@ -14,6 +14,34 @@ import android.text.style.ReplacementSpan;
 public final class PhoneLayout {
     private PhoneLayout() {}
 
+    // A popup can inherit a dark window and a light theme's black text.
+    // Pair both colors for the system editing commands only.
+    public static void styleEditAction(View row, android.widget.TextView label, android.view.MenuItem item) {
+        switch (item.getItemId()) {
+            case android.R.id.copy:
+            case android.R.id.cut:
+            case android.R.id.paste:
+            case android.R.id.pasteAsPlainText:
+            case android.R.id.selectAll:
+                android.graphics.drawable.StateListDrawable background = new android.graphics.drawable.StateListDrawable();
+                background.addState(new int[] {android.R.attr.state_pressed},
+                        new android.graphics.drawable.ColorDrawable(0xff385675));
+                background.addState(new int[0], new android.graphics.drawable.ColorDrawable(0xff252525));
+                row.setBackground(background);
+                label.setBackgroundColor(0x00000000);
+                label.setTextColor(0xffffffff);
+                break;
+        }
+    }
+
+    // Old Android versions imply read access for storage writers. Lite
+    // checks the implied permission before it ever queries MediaStore.
+    public static void storagePermissions(java.util.ArrayList<String> requested, int sdk) {
+        if (sdk <= 28 && requested.contains("android.permission.WRITE_EXTERNAL_STORAGE")
+                && !requested.contains("android.permission.READ_EXTERNAL_STORAGE"))
+            requested.add("android.permission.READ_EXTERNAL_STORAGE");
+    }
+
     // Messenger's gesture observer can throw before the activity passes
     // UP to its views. Decline this tap inside the detector so it can
     // cancel its hold timer and let normal view dispatch finish.
@@ -108,9 +136,11 @@ public final class PhoneLayout {
 
     // Reuse only immutable ID keys. Each lookup still reads the current
     // theme map, including changes made by applyStyle or setTo.
-    private static final Integer[] keys = new Integer[512];
+    // Separate platform attr IDs (0x0101xxxx) from APK keys. A style
+    // repeatedly asking for both used to evict its own entries.
+    private static final Integer[] keys = new Integer[4096];
     public static Integer attributeKey(int id) {
-        int slot = (id ^ (id >>> 16)) & (keys.length - 1);
+        int slot = (id >>> 16) == 0x0101 ? id & 2047 : 2048 + ((id ^ (id >>> 16)) & 2047);
         Integer old = keys[slot];
         if (old != null && old.intValue() == id) return old;
         Integer key = Integer.valueOf(id);

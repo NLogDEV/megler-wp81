@@ -29,6 +29,25 @@ def replace_body(src, sig, body):
     return change(src, sig, lambda _: '.method ' + sig + '\n' + body + '\n')
 
 
+def popup_row(src):
+    def style(body):
+        title = '    invoke-virtual {v0, v1}, Landroid/widget/TextView;->setText(Ljava/lang/CharSequence;)V'
+        return once(body, title, title + """
+    invoke-static {p2, v0, p1}, Lmegler/PhoneLayout;->styleEditAction(Landroid/view/View;Landroid/widget/TextView;Landroid/view/MenuItem;)V""")
+    return change(src, 'public getView(ILandroid/view/View;Landroid/view/ViewGroup;)Landroid/view/View;', style)
+
+
+def manifest(src):
+    # Resolve implied permissions once, after the base and all splits.
+    def finish(body):
+        done = '    sput-object v1, Lmegler/Manifest;->sSplit:Ljava/lang/String;'
+        return once(body, done, done + """
+    sget-object v1, Lmegler/Manifest;->permissions:Ljava/util/ArrayList;
+    sget v2, Landroid/os/Build$VERSION;->SDK_INT:I
+    invoke-static {v1, v2}, Lmegler/PhoneLayout;->storagePermissions(Ljava/util/ArrayList;I)V""")
+    return change(src, 'public static declared-synchronized read()V', finish)
+
+
 def texture_view(src):
     # Upstream ab432126c. Virtual invalidation can enter a subclass before
     # its constructor has installed the player or camera.
@@ -580,6 +599,56 @@ def boring(src):
     return-object p0''')
 
 
+def typed_array(src):
+    src = once(src, '# instance fields', """# instance fields
+.field private phoneSpares:[Landroid/util/TypedValue;
+.field private phonePeeked:Z""")
+    src = change(src, 'constructor <init>(Landroid/content/res/Resources;Landroid/content/res/Resources$Theme;I)V',
+                 lambda b: once(b, '    return-void', """
+    invoke-static {p3}, Lmegler/PhoneAttributes;->take(I)[Landroid/util/TypedValue;
+    move-result-object v0
+    iput-object v0, p0, Landroid/content/res/TypedArray;->phoneSpares:[Landroid/util/TypedValue;
+    return-void"""))
+    # Keep the pinned copy and index insertion logic. Reuse just the
+    # destination object, once, and only if this slot was present last time.
+    def fill(body):
+        begin = body.index('    new-instance v0, Landroid/util/TypedValue;')
+        copy = body.index('    invoke-virtual {v0, p2}, Landroid/util/TypedValue;->setTo')
+        return body[:begin] + """    iget-object v1, p0, Landroid/content/res/TypedArray;->phoneSpares:[Landroid/util/TypedValue;
+    if-eqz v1, :fresh
+    aget-object v0, v1, p1
+    if-eqz v0, :fresh
+    const/4 v2, 0x0
+    aput-object v2, v1, p1
+    goto :copy_value
+    :fresh
+""" + body[begin:copy] + '    :copy_value\n' + body[copy:]
+    src = change(src, 'set(ILandroid/util/TypedValue;)V', fill)
+    src = change(src, 'public peekValue(I)Landroid/util/TypedValue;', lambda b: once(
+        b, '    return-object p1', """    if-eqz p1, :done
+    const/4 v0, 0x1
+    iput-boolean v0, p0, Landroid/content/res/TypedArray;->phonePeeked:Z
+    :done
+    return-object p1"""))
+    return replace_body(src, 'public recycle()V', """
+    .locals 5
+    iget-boolean v0, p0, Landroid/content/res/TypedArray;->mRecycled:Z
+    if-nez v0, :done
+    const/4 v0, 0x1
+    iput-boolean v0, p0, Landroid/content/res/TypedArray;->mRecycled:Z
+    iget-boolean v0, p0, Landroid/content/res/TypedArray;->phonePeeked:Z
+    if-nez v0, :done
+    iget-object v0, p0, Landroid/content/res/TypedArray;->phoneSpares:[Landroid/util/TypedValue;
+    iget-object v1, p0, Landroid/content/res/TypedArray;->mValues:[Landroid/util/TypedValue;
+    iget-object v2, p0, Landroid/content/res/TypedArray;->mIndices:[I
+    iget v3, p0, Landroid/content/res/TypedArray;->mIndexCount:I
+    const/4 v4, 0x0
+    iput-object v4, p0, Landroid/content/res/TypedArray;->phoneSpares:[Landroid/util/TypedValue;
+    invoke-static {v0, v1, v2, v3}, Lmegler/PhoneAttributes;->give([Landroid/util/TypedValue;[Landroid/util/TypedValue;[II)V
+    :done
+    return-void""")
+
+
 def theme(src):
     sig = 'obtainStyledAttributes(Landroid/util/AttributeSet;[IIIZ)Landroid/content/res/TypedArray;'
     def keys(body):
@@ -746,10 +815,12 @@ def build(apk, cp, tmp):
           'android/opengl/GLSurfaceView': gl_surface, 'android/view/View': view, 'android/view/ViewGroup': view_group,
           'android/view/GestureDetector': gesture_detector, 'android/view/GestureDetector$1': gesture_handler,
           'android/text/Layout': layout, 'android/text/BoringLayout': boring,
+          'android/content/res/TypedArray': typed_array,
           'android/text/SpannableStringInternal': spans, 'android/content/res/Resources$Theme': theme,
           'android/graphics/Canvas': border, 'android/graphics/BaseRecordingCanvas': border}),
         ('-classes2', '8741b3233b23b9e26d888bc623dbc4d71b8255ac73eed1dbb53951653d3482e5',
-         {'android/widget/TextView': text_view,
+         {'android/widget/TextView': text_view, 'android/widget/PopupMenu$1': popup_row,
+          'megler/Manifest': manifest,
           'megler/DecorView': decor, 'megler/TextRuns': text_runs, 'megler/ViewRoot$ImeAnimation': keyboard})
     ]:
         data = apk.read('android/framework/megler-framework' + suffix + '.dex')
@@ -767,6 +838,7 @@ def build(apk, cp, tmp):
          os.environ['ANDROID_JAR'], '-d', tmp, *sorted(HERE.glob('*.java')), *sorted((HERE / 'stubs').glob('*.java'))], check=True)
     run(['java', '-cp', os.environ['R8'], 'com.android.tools.r8.D8', '--min-api', '21',
          '--lib', os.environ['ANDROID_JAR'], '--output', tmp, tmp / 'megler/PhoneLayout.class', tmp / 'megler/PhoneSelection.class',
+         tmp / 'megler/PhoneAttributes.class',
          *sorted((tmp / 'android/content').glob('ClipboardManager*.class')),
          *sorted((tmp / 'android/graphics').glob('HardwareRenderer*.class'))], check=True)
     pinned = {key: (src / (key + '.smali')).read_text() for key in renderers}

@@ -92,7 +92,7 @@ python app/WP81/ui/build.py build/wp81/Megler_0.1.0.957_ARM.appx '/path/to/smali
 sha256sum app/WP81/phone-ui.dex
 ```
 
-Update the UI digest in `verify.py` and repackage. To test MediaStore, selection, clipboard, redraws, touch, surface posts and RGBA and YUV images with an offline ARM runner, extract the package's `android` folder and `hello.apk` and run the probe. The runner must load the WP8.1 overlays.
+Update the UI digest in `verify.py` and repackage. To test MediaStore, selection, clipboard, redraws, touch, surface posts and RGBA and YUV images with an offline ARM runner, extract the package's `android` folder and `hello.apk` and run the probe. The runner must load the WP8.1 overlays and support the Android 7.1 profile for Facebook Lite. The probe also checks legacy photo permissions, text menu contrast and theme value reuse.
 
 ```bash
 python app/WP81/ui/test_ui.py /path/to/runner /path/to/android /path/to/hello.apk

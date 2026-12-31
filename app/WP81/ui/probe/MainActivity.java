@@ -547,10 +547,68 @@ public final class MainActivity extends Activity {
         }
     }
 
-    private void gallery() {
+    private void typedSlots() {
+        try {
+            Class<android.content.res.TypedArray> type = android.content.res.TypedArray.class;
+            java.lang.reflect.Constructor<android.content.res.TypedArray> ctor =
+                    type.getDeclaredConstructor(android.content.res.Resources.class,
+                            android.content.res.Resources.Theme.class, int.class);
+            java.lang.reflect.Method set = type.getDeclaredMethod("set", int.class, android.util.TypedValue.class);
+            java.lang.reflect.Field values = type.getDeclaredField("mValues");
+            ctor.setAccessible(true);
+            set.setAccessible(true);
+            values.setAccessible(true);
+            android.util.TypedValue input = new android.util.TypedValue();
+            input.type = android.util.TypedValue.TYPE_STRING;
+            input.string = "old text";
+            android.content.res.TypedArray first = ctor.newInstance(getResources(), getTheme(), 19);
+            set.invoke(first, 3, input);
+            android.util.TypedValue slot = ((android.util.TypedValue[]) values.get(first))[3];
+            first.recycle();
+            first.recycle();
+            check(slot.string == null, "recycled style released text");
+            android.content.res.TypedArray next = ctor.newInstance(getResources(), getTheme(), 19);
+            check(next.getIndexCount() == 0 && !next.hasValue(3), "empty style after recycle");
+            input.string = null;
+            input.type = android.util.TypedValue.TYPE_INT_DEC;
+            input.data = 71;
+            set.invoke(next, 3, input);
+            check(next.getIndexCount() == 1 && next.getIndex(0) == 3, "style index");
+            android.util.TypedValue exposed = next.peekValue(3);
+            check(exposed == slot && exposed.data == 71, "reuse style slot with current value");
+            next.recycle();
+            android.content.res.TypedArray last = ctor.newInstance(getResources(), getTheme(), 19);
+            input.data = 19;
+            set.invoke(last, 3, input);
+            check(exposed.data == 71 && last.getInt(3, 0) == 19, "preserve peeked value");
+            last.recycle();
+        } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+    }
+
+    private void editMenu() {
+        try {
+            android.widget.PopupMenu popup = new android.widget.PopupMenu(this, new EditText(this));
+            java.util.ArrayList<android.view.MenuItem> items = new java.util.ArrayList<>();
+            for (int id : new int[] {android.R.id.cut, android.R.id.copy, android.R.id.paste, android.R.id.selectAll})
+                items.add(popup.getMenu().add(0, id, 0, "action"));
+            java.lang.reflect.Constructor<?> ctor = Class.forName("android.widget.PopupMenu$1")
+                    .getDeclaredConstructor(java.util.ArrayList.class, Context.class, float.class);
+            ctor.setAccessible(true);
+            android.widget.ListAdapter adapter = (android.widget.ListAdapter) ctor.newInstance(items, this, 1f);
+            for (int i = 0; i < items.size(); i++) {
+                android.view.ViewGroup row = (android.view.ViewGroup) adapter.getView(i, null, null);
+                android.widget.TextView label = (android.widget.TextView) row.getChildAt(0);
+                check(label.getCurrentTextColor() == 0xffffffff, "edit popup foreground");
+                android.graphics.drawable.Drawable bg = row.getBackground().getCurrent();
+                check(((android.graphics.drawable.ColorDrawable) bg).getColor() == 0xff252525, "edit popup background");
+            }
+        } catch (ReflectiveOperationException e) { throw new AssertionError(e); }
+    }
+
+    public static void gallery(Context context) {
         android.net.Uri images = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
         String[] columns = {"_id", "_display_name", "_data", "bucket_display_name", "_size"};
-        try (android.database.Cursor rows = getContentResolver().query(images, columns,
+        try (android.database.Cursor rows = context.getContentResolver().query(images, columns,
                 null, null, "date_modified DESC")) {
             check(rows != null, "MediaStore cursor");
             check(rows.getCount() == 2, "expected two photos across albums, got " + rows.getCount());
@@ -560,7 +618,7 @@ public final class MainActivity extends Activity {
                 if (path.endsWith("/DCIM/Camera/ảnh.png")) camera = "Camera".equals(rows.getString(3));
                 if (path.endsWith("/Pictures/Album/other.png")) album = "Album".equals(rows.getString(3));
                 android.net.Uri photo = android.content.ContentUris.withAppendedId(images, rows.getLong(0));
-                try (java.io.InputStream stream = getContentResolver().openInputStream(photo)) {
+                try (java.io.InputStream stream = context.getContentResolver().openInputStream(photo)) {
                     check(rows.getLong(4) > 0 && stream.read() == 137, "open indexed image by content URI");
                 }
             }
@@ -662,7 +720,9 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(android.os.Bundle state) {
         super.onCreate(state);
         clipboard();
-        gallery();
+        typedSlots();
+        editMenu();
+        gallery(this);
         dragSelection();
         textureRedraw();
         missingFeature();

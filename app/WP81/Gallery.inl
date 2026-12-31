@@ -81,7 +81,10 @@ struct Gallery {
             st.mtime_ns = st.atime_ns = st.ctime_ns = (date.UniversalTime - 116444736000000000LL) * 100;
         return S_OK;
     }
-    static HRESULT list(Item* item, mg_dir_cb names, mg_dir_stat_cb entries, void* user) {
+    struct Scan {
+        unsigned files = 0, folders = 0, skipped = 0;
+    };
+    static HRESULT list(Item* item, mg_dir_cb names, mg_dir_stat_cb entries, void* user, Scan& scan) {
         ComPtr<S::Search::IStorageFolderQueryOperations> folder;
         CHECK(item->QueryInterface(IID_PPV_ARGS(&folder)));
         if (entries) {
@@ -113,8 +116,10 @@ struct Gallery {
                 auto& child = batch[i % 8];
                 HString name;
                 boolean dir = false;
-                if (!child ||
-                    FAILED(child->get_Name(name.GetAddressOf()))) continue;
+                if (!child || FAILED(child->get_Name(name.GetAddressOf()))) {
+                    scan.skipped++;
+                    continue;
+                }
                 string leaf = utf8(name.GetRawBuffer(nullptr));
                 if (leaf.empty() || leaf.find_first_of("/\\:") != string::npos) continue;
                 mg_name_from_host(leaf.data());
@@ -122,9 +127,21 @@ struct Gallery {
                 if (leaf == "." || leaf == ".." || leaf.find('/') != string::npos) continue;
                 if (entries) {
                     mg_stat st{};
-                    if (SUCCEEDED(properties(child.Get(), st, metadata[i % 8]))) entries(leaf.c_str(), &st, user);
-                } else if (names && SUCCEEDED(child->IsOfType(S::StorageItemTypes_Folder, &dir)))
+                    if (FAILED(properties(child.Get(), st, metadata[i % 8]))) {
+                        scan.skipped++;
+                        continue;
+                    }
+                    entries(leaf.c_str(), &st, user);
+                    dir = st.is_dir;
+                } else if (names) {
+                    if (FAILED(child->IsOfType(S::StorageItemTypes_Folder, &dir))) {
+                        scan.skipped++;
+                        continue;
+                    }
                     names(leaf.c_str(), dir, user);
+                }
+                if (dir) scan.folders++;
+                else scan.files++;
             }
             offset += count;
             if (count < 64) break;
@@ -143,9 +160,25 @@ struct Gallery {
     static int query(const char* path, mg_stat* st, mg_dir_cb names, mg_dir_stat_cb entries, void* user) {
         Apartment apartment;
         ComPtr<Item> item;
+        const auto start = st ? 0 : GetTickCount64();
         HRESULT hr = resolve(path, item);
-        if (FAILED(hr)) return result(hr);
-        return result(st ? properties(item.Get(), *st) : list(item.Get(), names, entries, user));
+        if (st) return result(FAILED(hr) ? hr : properties(item.Get(), *st));
+
+        Scan scan;
+        if (SUCCEEDED(hr)) hr = list(item.Get(), names, entries, user, scan);
+        // Bound diagnostic traffic even if a picker polls a broken album.
+        // Never log user folder names, file names or content URIs.
+        static volatile LONG reports, failures;
+        const bool problem = FAILED(hr) || scan.skipped != 0;
+        if (InterlockedIncrement(problem ? &failures : &reports) <= 12) {
+            char line[192];
+            const char* kind = !*path ? "library" : !strcmp(path, "Camera Roll") ? "camera" : "album";
+            snprintf(line, sizeof(line), "phone: gallery %s %s, %u files, %u folders, %u skipped, %lu ms, hr 0x%08lx",
+                     kind, entries ? "index" : "list", scan.files, scan.folders, scan.skipped,
+                     static_cast<unsigned long>(GetTickCount64() - start), static_cast<unsigned long>(hr));
+            logLine(problem ? MEGLER_LOG_WARN : MEGLER_LOG_INFO, line, nullptr);
+        }
+        return result(hr);
     }
 
     // Newer phone builds can supply a read-only handle directly. On 8.1

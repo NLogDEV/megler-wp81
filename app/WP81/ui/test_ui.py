@@ -17,12 +17,12 @@ android = args.android.resolve()
 if (android / 'framework/phone-ui.dex').read_bytes() != (here.parent / 'phone-ui.dex').read_bytes():
     raise SystemExit('Update the test root with the UI overlay being tested')
 
-def media_permission(data):
+def media_permission(data, old='READ_CONTACTS', new='READ_MEDIA_IMAGES'):
     # The hello fixture has a UTF-16 resource pool. Give the gallery
     # probe an image permission in place of the unused contacts permission.
     data = bytearray(data)
-    old = 'android.permission.READ_CONTACTS'
-    new = 'android.permission.READ_MEDIA_IMAGES'
+    old = 'android.permission.' + old
+    new = 'android.permission.' + new
     size, count, styles, flags, start = struct.unpack_from('<5I', data, 12)
     assert styles == flags == 0 and data[8:12] == bytes.fromhex('01001c00')
     delta = (len(new) - len(old)) * 2
@@ -87,24 +87,43 @@ public final class PhoneLayout {
     (tmp / 'Native.java').write_text("""package megler;
 public class Native { public static native String getClipboard(); }
 """)
+    lite = tmp / 'lite'
+    lite.mkdir()
+    (lite / 'App.java').write_text('package com.facebook.lite; public class App extends android.app.Application {}')
+    (lite / 'MainActivity.java').write_text("""package com.facebook.lite;
+public class MainActivity extends android.app.Activity {
+    @Override public void onCreate(android.os.Bundle state) {
+        super.onCreate(state);
+        if (android.os.Build.VERSION.SDK_INT != 25 ||
+                checkSelfPermission("android.permission.READ_EXTERNAL_STORAGE") != 0)
+            throw new AssertionError("Lite profile missing implied read access");
+        com.facebook.orca.MainActivity.gallery(this);
+    }
+}
+""")
     sdk = os.environ['ANDROID_JAR']
     run(['java', '-jar', os.environ['ECJ'], '-8', '-g:none', '-proc:none', '-cp', sdk, '-d', tmp,
          here / 'probe/MessageHost.java', here / 'HardwareRenderer.java',
-         *sorted((here / 'stubs').glob('*.java')), *tmp.glob('*.java')], check=True)
+         *sorted((here / 'stubs').glob('*.java')), *tmp.glob('*.java'), *lite.glob('*.java')], check=True)
     run(['java', '-cp', os.environ['R8'], 'com.android.tools.r8.D8', '--min-api', '21',
-         '--lib', sdk, '--output', tmp, *tmp.glob('com/facebook/orca/*.class'), *tmp.glob('com/discord/nativeapp/leyline/*.class')], check=True)
-    apk = tmp / 'probe.apk'
-    with ZipFile(args.hello) as hello, ZipFile(apk, 'w') as out:
-        for name in hello.namelist():
-            if name != 'classes.dex' and not name.startswith('META-INF/'):
-                data = hello.read(name)
-                if name == 'AndroidManifest.xml':
-                    old = 'megler.test.hello'.encode('utf-16-le')
-                    new = package.encode('utf-16-le')
-                    assert len(old) == len(new) and data.count(old) == 1
-                    data = media_permission(data.replace(old, new))
-                out.writestr(name, data)
-        out.write(tmp / 'classes.dex', 'classes.dex')
+         '--lib', sdk, '--output', tmp, *tmp.glob('com/facebook/*/*.class'), *tmp.glob('com/discord/nativeapp/leyline/*.class')], check=True)
+    def fixture(package):
+        apk = tmp / (package + '.apk')
+        with ZipFile(args.hello) as hello, ZipFile(apk, 'w') as out:
+            for name in hello.namelist():
+                if name != 'classes.dex' and not name.startswith('META-INF/'):
+                    data = hello.read(name)
+                    if name == 'AndroidManifest.xml':
+                        old = 'megler.test.hello'.encode('utf-16-le')
+                        new = package.encode('utf-16-le')
+                        assert len(old) == len(new) and data.count(old) == 1
+                        data = media_permission(data.replace(old, new))
+                        if package == 'com.facebook.lite':
+                            data = media_permission(data, 'WRITE_CONTACTS', 'WRITE_EXTERNAL_STORAGE')
+                    out.writestr(name, data)
+            out.write(tmp / 'classes.dex', 'classes.dex')
+        return apk
+
     # One camera album reachable through two aliases, plus a second album.
     image = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')
     for path in ['DCIM/Camera/ảnh.png', 'Pictures/Album/other.png']:
@@ -112,10 +131,11 @@ public class Native { public static native String getClipboard(); }
         photo.parent.mkdir(parents=True, exist_ok=True)
         photo.write_bytes(image)
     (tmp / 'data/sdcard/Pictures/Camera Roll').symlink_to('../DCIM/Camera', target_is_directory=True)
-    result = run([args.runner.resolve(), '--java', 'app', apk, tmp / 'data', android, '-', '1',
-                  '480x800@213', 'wait:2100'], stdout=PIPE, stderr=STDOUT, text=True,
-                 errors='replace', timeout=100)
-    probes = ('PhoneUIProbe', 'GestureProbe', 'ClipboardProbe', 'GalleryProbe')
-    if result.returncode or any(name + ': PASS' not in result.stdout for name in probes):
-        raise SystemExit(result.stdout + '\nUI probe failed')
-    print('ARM MediaStore albums, clipboard, drag selection, TextureView redraws, Messenger missing-feature tap and long press, message queue, line clips, scaled touch, nested scrolling, span priority, inline icon advance, theme lookup, worker burst, forced measurement, cached row rebinding, container-only message updates, API 33 BoringLayout, listener mutation, character bounds, text alignment, changed and unchanged frames, HardwareRenderer, RGBA readback and YUV planes passed')
+    for package, probes in [('com.facebook.orca', ('PhoneUIProbe', 'GestureProbe', 'ClipboardProbe', 'GalleryProbe')),
+                             ('com.facebook.lite', ('GalleryProbe',))]:
+        result = run([args.runner.resolve(), '--java', 'app', fixture(package), tmp / 'data', android, '-', '1',
+                      '480x800@213', 'wait:2100'], stdout=PIPE, stderr=STDOUT, text=True,
+                     errors='replace', timeout=100)
+        if result.returncode or any(name + ': PASS' not in result.stdout for name in probes):
+            raise SystemExit(result.stdout + '\nUI probe failed for ' + package)
+    print('ARM Lite storage profile, MediaStore albums, popup contrast, theme slot reuse and isolation, clipboard, drag selection, TextureView redraws, Messenger missing-feature tap and long press, message queue, line clips, scaled touch, nested scrolling, span priority, inline icon advance, theme lookup, worker burst, forced measurement, cached row rebinding, container-only message updates, API 33 BoringLayout, listener mutation, character bounds, text alignment, changed and unchanged frames, HardwareRenderer, RGBA readback and YUV planes passed')
