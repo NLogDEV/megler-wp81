@@ -51,6 +51,10 @@ g++ -std=c++17 -Icore/include app/WP81/test_display.cpp -o build/wp81/test_displ
 build/wp81/test_display
 gcc -O1 -DSQLITE_OMIT_LOAD_EXTENSION=1 -Ibuild/sqlite app/WP81/test_sqlite.c build/sqlite/sqlite3.c -pthread -lm -o build/wp81/test_sqlite
 build/wp81/test_sqlite
+g++ -std=c++17 app/WP81/test_pcm.cpp -o build/wp81/test_pcm
+build/wp81/test_pcm
+gcc -O2 app/WP81/test_mic.c -o build/wp81/test_mic
+build/wp81/test_mic
 gcc -O2 app/WP81/test_start.c -o build/wp81/test_start
 build/wp81/test_start
 gcc -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections app/WP81/test_readback.c -o build/wp81/test_readback
@@ -62,6 +66,8 @@ done
 ```
 
 The launcher test runs compiled ARM code with simulated WinRT and DXGI objects. It checks delayed presentation, UI handoff, GPU failure and separate counts for produced and submitted frames. To check control availability as well, install `dnfile` and pass a phone’s `Windows.WinMD` as its third argument. On a device, check cold launch, row recycling, Start tiles, file picker return, hardware Back, resume and a rotating game.
+
+For [library and microphone access](WP81.md#pictures-and-microphone), test a nested album with over 64 entries. Open an original, close the guest and check that another launch with sharing off cannot browse the phone library. Record and play back a short clip, then check suspension and a denied microphone request.
 
 ## Framework overlays
 

@@ -421,13 +421,32 @@ bool mg_looper_poll_thread(void)
  * first vsync at or after the time each was posted for, with that vsync's time on the monotonic clock in nanoseconds -- a
  * `long`, so its low 32 bits on 32-bit ARM, as there. The vsyncs are a 60 Hz beat of the clock, as the Java
  * Choreographer's here (jni/mg_jni_loop.c); a timer descriptor on the looper wakes its thread for the first one due.
+ * WP8.1 also exposes the API 33 frame timeline and follows measured panel refresh where available.
  */
+#ifdef MG_WP81
+#include "../../include/megler_wp81_graphics.h"
+#define CHOREO_VSYNC_NS mg_wp81_period_ns()
+/* Android 13 frame data is opaque and valid only inside the callback.
+   The phone has one presentation target and no alternative timelines. */
+typedef struct phone_frame_data {
+    i64 frame, period, id;
+} phone_frame_data;
+
+static i64 frame_time(const phone_frame_data *d) { return d->frame; }
+static size_t frame_length(const phone_frame_data *d) { return d ? 1 : 0; }
+static size_t frame_preferred(const phone_frame_data *d) { (void)d; return 0; }
+static i64 frame_id(const phone_frame_data *d, size_t index) { return index ? -1 : d->id; }
+static i64 frame_expected(const phone_frame_data *d, size_t index) { return index ? 0 : d->frame + d->period; }
+static i64 frame_deadline(const phone_frame_data *d, size_t index) { return index ? 0 : d->frame + d->period - 5000000; }
+#else
 #define CHOREO_VSYNC_NS (1000000000ull / 60)
+#endif
 
 typedef struct choreo_frame {
     mg_addr fn;                        /* void (*)(long frameTimeNanos, void *data), the app's */
     void *data;
     u64 due;                           /* the vsync it is for */
+    bool timeline;
 } choreo_frame;
 
 typedef struct mg_choreographer {
@@ -475,7 +494,8 @@ static int choreo_fire(int fd, int events, void *data)
 {
     mg_choreographer *c = (mg_choreographer *)data;
     choreo_frame due[32];
-    u64 ticks = 0, now = mg_time_monotonic_ns(), vsync = now / CHOREO_VSYNC_NS * CHOREO_VSYNC_NS;
+    u64 ticks = 0, now = mg_time_monotonic_ns(), period = CHOREO_VSYNC_NS;
+    u64 vsync = now / period * period;
     int i, k = 0;
     (void)events;
     mg_fd_read(fd, &ticks, 8);
@@ -491,7 +511,18 @@ static int choreo_fire(int fd, int events, void *data)
     choreo_arm(c);
     mg_lock_release(&c->lock);
     /* In the order they were posted for (the same vsync: in the order posted, as near as a swap-remove keeps it). */
-    for (i = 0; i < k; i++) MG_GFN(void (*)(intptr_t, void *), due[i].fn)((intptr_t)vsync, due[i].data);
+    for (i = 0; i < k; i++) {
+#ifdef MG_WP81
+        /* A refresh estimate may have changed since the timer was armed. */
+        if (due[i].due > vsync) vsync = due[i].due;
+        if (due[i].timeline) {
+            phone_frame_data frame = {(i64)vsync, (i64)period, (i64)vsync};
+            MG_GFN(void (*)(const phone_frame_data *, void *), due[i].fn)(&frame, due[i].data);
+            continue;
+        }
+#endif
+        MG_GFN(void (*)(intptr_t, void *), due[i].fn)((intptr_t)vsync, due[i].data);
+    }
     return 1;
 }
 
@@ -519,9 +550,9 @@ static mg_choreographer *g_choreo_instance(void)
     return c;
 }
 
-static void g_choreo_post_delayed(mg_choreographer *c, mg_addr fn, void *data, intptr_t delay_ms)
+static void choreo_schedule(mg_choreographer *c, mg_addr fn, void *data, intptr_t delay_ms, bool timeline)
 {
-    u64 at;
+    u64 at, period = CHOREO_VSYNC_NS;
     if (!c || !fn) return;
     at = mg_time_monotonic_ns() + (delay_ms > 0 ? (u64)delay_ms * 1000000ull : 0);
     mg_lock_acquire(&c->lock);
@@ -532,12 +563,23 @@ static void g_choreo_post_delayed(mg_choreographer *c, mg_addr fn, void *data, i
     c->frames[c->n].fn = fn;
     c->frames[c->n].data = data;
     /* The first vsync after the time asked: a callback posted during a frame comes at the next. */
-    c->frames[c->n].due = (at / CHOREO_VSYNC_NS + 1) * CHOREO_VSYNC_NS;
+    c->frames[c->n].timeline = timeline;
+    c->frames[c->n].due = (at / period + 1) * period;
     c->n++;
     choreo_arm(c);
     mg_lock_release(&c->lock);
 }
 
+static void g_choreo_post_delayed(mg_choreographer *c, mg_addr fn, void *data, intptr_t delay_ms)
+{
+    choreo_schedule(c, fn, data, delay_ms, false);
+}
+#ifdef MG_WP81
+static void g_choreo_vsync(mg_choreographer *c, mg_addr fn, void *data)
+{
+    choreo_schedule(c, fn, data, 0, true);
+}
+#endif
 static void g_choreo_post(mg_choreographer *c, mg_addr fn, void *data) { g_choreo_post_delayed(c, fn, data, 0); }
 
 /* ============================================================= AInputQueue */
@@ -2034,6 +2076,15 @@ const mg_sym mg_tab_ndk[] = {
     N("ALooper_wake", g_looper_wake), N("ALooper_addFd", g_looper_add_fd), N("ALooper_removeFd", g_looper_remove_fd),
     N("AChoreographer_getInstance", g_choreo_instance), N("AChoreographer_postFrameCallback", g_choreo_post),
     N("AChoreographer_postFrameCallbackDelayed", g_choreo_post_delayed),
+#ifdef MG_WP81
+    N("AChoreographer_postVsyncCallback", g_choreo_vsync),
+    N("AChoreographerFrameCallbackData_getFrameTimeNanos", frame_time),
+    N("AChoreographerFrameCallbackData_getFrameTimelinesLength", frame_length),
+    N("AChoreographerFrameCallbackData_getPreferredFrameTimelineIndex", frame_preferred),
+    N("AChoreographerFrameCallbackData_getFrameTimelineVsyncId", frame_id),
+    N("AChoreographerFrameCallbackData_getFrameTimelineExpectedPresentationTimeNanos", frame_expected),
+    N("AChoreographerFrameCallbackData_getFrameTimelineDeadlineNanos", frame_deadline),
+#endif
     N("AInputQueue_attachLooper", g_iq_attach), N("AInputQueue_detachLooper", g_iq_detach), N("AInputQueue_hasEvents", g_iq_has_events),
     N("AInputQueue_getEvent", g_iq_get_event), N("AInputQueue_preDispatchEvent", g_iq_pre_dispatch), N("AInputQueue_finishEvent", g_iq_finish),
     N("AInputEvent_getType", g_ev_type), N("AInputEvent_getDeviceId", g_ev_device), N("AInputEvent_getSource", g_ev_source),

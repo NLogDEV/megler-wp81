@@ -10,6 +10,8 @@ Start in [App.cpp](../app/WP81/App.cpp) for the phone UI or [megler.h](../core/i
 | --- | --- |
 | Native launcher | [XAML pages](../app/WP81/xaml) define the controls. [NativeLauncher.inl](../app/WP81/NativeLauncher.inl) handles row recycling and actions. [XamlHost.inl](../app/WP81/XamlHost.inl) owns activation, dispatcher scheduling and the switch to the player. |
 | Library and installs | [Library.h](../app/WP81/Library.h) scans on a worker. [Launcher.inl](../app/WP81/Launcher.inl) handles app and tile actions. [Import.inl](../app/WP81/Import.inl) handles the file picker. [ImportCopy.h](../app/WP81/ImportCopy.h) streams selections to private storage. [Store.h](../app/WP81/Store.h) stages and installs packages. |
+| Phone pictures | [Gallery.inl](../app/WP81/Gallery.inl) uses Windows Storage to list albums, request thumbnails and open originals. [mg_host_common.c](../core/src/host/mg_host_common.c) routes Android directory queries to the active library. |
+| Recording | [Microphone.inl](../app/WP81/Microphone.inl) starts WinRT MediaCapture. [PhonePcm.h](../app/WP81/PhonePcm.h) extracts PCM frames for the [shared audio ring](../core/src/ndk/mg_mic.c). |
 | APKs, splits and bundles | [core/src/apk](../core/src/apk) reads manifests, resources, icons and archives. |
 | Session and Start tiles | [PhoneSession.h](../app/WP81/PhoneSession.h) holds session rules. [SessionUI.inl](../app/WP81/SessionUI.inl) shows the manual close prompt when another app is already running. |
 | Android startup | [mg_run.c](../core/src/run/mg_run.c) selects the driver. [mg_java.c](../core/src/drivers/mg_java.c) loads the phone overrides and starts Java apps. |

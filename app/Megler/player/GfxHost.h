@@ -239,6 +239,7 @@ public:
     /// the memory and present_pixels.
 #ifdef MG_WP81
     // Use the canvas device and its multithreaded factory for the Phone swap chain.
+    bool phoneRestore();
     bool phoneViews(void* pixels, int w, int h);
     bool phoneLayer(int index, const void* pixels, int w, int h, bool bgra);
     ID3D11Device* phoneDevice(ID2D1Factory** factory);
@@ -247,6 +248,8 @@ public:
 #ifdef MG_WP81
         int (*phoneTurn)() = nullptr;
         bool (*phoneRefresh)() = nullptr;
+        ID3D11Texture2D* (*phoneBack)(int width, int height) = nullptr;
+        void (*phoneFlipped)() = nullptr;
         unsigned (*phoneTrim)(unsigned trimmed) = nullptr;
 #endif
         void* user = nullptr;

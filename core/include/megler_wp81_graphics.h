@@ -18,6 +18,9 @@ void mg_wp81_set_adaptive(bool enabled);
 void mg_wp81_limit_gl(bool enabled);
 void mg_wp81_set_gl_upload(mg_phone_upload upload, mg_phone_views views);
 void mg_wp81_redraw(void);
+void mg_wp81_refresh(unsigned hz);
+unsigned mg_wp81_period_ns(void);
+bool mg_wp81_gl_recent(void);
 #ifdef __cplusplus
 }
 #endif

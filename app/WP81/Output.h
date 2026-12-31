@@ -49,12 +49,12 @@ struct Output {
     static void signalFrames(HANDLE);
     static unsigned producedCount();
     static void connect(megler_gfx_host& gfx, unsigned (*trim)(unsigned));
-    HRESULT createDevice(ICoreWindow*, ISwapChainPanelNative*, bool shared, bool waitable);
+    HRESULT createDevice(ICoreWindow*, ISwapChainPanelNative*, bool shared, bool waitable, unsigned count = 2);
     static void turnTo(int rotation);
     float height = 600;
     int widthPx = 480, heightPx = 800;
     bool dirty = true;
-    HRESULT create(ICoreWindow*, ISwapChainPanelNative*, bool safeStart);
+    HRESULT create(ICoreWindow*, ISwapChainPanelNative*, bool safeStart, bool triple);
     HRESULT sizePanel(float width, float height);
     void trim();
     void label(const wstring&, float x, float y, float size, UINT32 rgb, float width = 320, float lines = 1.5f);
@@ -69,12 +69,17 @@ struct Output {
     UINT32 highlight() const { return (night ? brightness(accent)<105000 : brightness(accent)>140000) ? ink() : accent; }
     void readTheme();
     bool takeFrame(bool upload);
+    static bool reclaimBack();
+    static unsigned directCount();
     bool awaitSlot(unsigned ms);
     unsigned frameSerial = 0;
     struct CloseLatency { void operator()(HANDLE h) const { CloseHandle(h); } };
     std::unique_ptr<void, CloseLatency> latency;
     bool slotReady = false;
     unsigned timeouts = 0;
+    unsigned buffers = 2, queueLimit = 1;
+    LONGLONG slotTicks = 0, lockTicks = 0;
+    bool directTaken = false;
     HRESULT present(bool drawing = true);
     static void pixelsPart(void*, const void*, int, int, int, int, int, int, int);
     static void pixels(void*, const void*, int, int, int);

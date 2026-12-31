@@ -102,6 +102,11 @@ def gl_surface(src):
 
 
 def decor(src):
+    src = once(src, """    invoke-interface {v0, p1}, Landroid/view/Window$Callback;->dispatchTouchEvent(Landroid/view/MotionEvent;)Z
+
+    move-result p1""", """    invoke-static {v0, p1, p0}, Lmegler/PhoneLayout;->dispatchTouch(Landroid/view/Window$Callback;Landroid/view/MotionEvent;Landroid/view/View;)Z
+
+    move-result p1""")
     # Record just the normal screen path. A RecordingCanvas re-enters draw
     # here, as do screenshots and software canvases, and must draw directly.
     src = change(src, 'public draw(Landroid/graphics/Canvas;)V', lambda s: once(s,

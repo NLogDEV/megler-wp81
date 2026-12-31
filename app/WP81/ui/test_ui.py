@@ -46,6 +46,11 @@ public class BoringLayout extends Layout {
                                            boolean pad, TextUtils.TruncateAt t, int h, boolean fallback);
 }""")
     (tmp / 'App.java').write_text('package megler.test.hello; public class App extends android.app.Application {}')
+    (tmp / 'PhoneLayout.java').write_text('''package megler;
+public final class PhoneLayout {
+    public static native boolean dispatchTouch(android.view.Window.Callback c,
+        android.view.MotionEvent event, android.view.View decor);
+}''')
     sdk = os.environ['ANDROID_JAR']
     run(['java', '-jar', os.environ['ECJ'], '-8', '-g:none', '-proc:none', '-cp', sdk, '-d', tmp,
          *sorted((here / 'probe').glob('*.java')), here / 'HardwareRenderer.java',
@@ -63,4 +68,4 @@ public class BoringLayout extends Layout {
                  errors='replace', timeout=100)
     if result.returncode or 'PhoneUIProbe: PASS' not in result.stdout:
         raise SystemExit(result.stdout + '\nUI probe failed')
-    print('ARM message queue, line clips, scaled touch, nested scrolling, span priority, inline icon advance, theme lookup, worker burst, forced measurement, cached row rebinding, container-only message updates, API 33 BoringLayout, listener mutation, character bounds, text alignment, changed and unchanged frames, HardwareRenderer, RGBA readback and YUV planes passed')
+    print('ARM Messenger missing-feature tap, message queue, line clips, scaled touch, nested scrolling, span priority, inline icon advance, theme lookup, worker burst, forced measurement, cached row rebinding, container-only message updates, API 33 BoringLayout, listener mutation, character bounds, text alignment, changed and unchanged frames, HardwareRenderer, RGBA readback and YUV planes passed')

@@ -460,8 +460,39 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private String absent;
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        if (absent != null) throw new NoClassDefFoundError(absent);
+        return super.dispatchTouchEvent(event);
+    }
+
+    private void missingFeature() {
+        View messenger = new View(new android.content.ContextWrapper(this) {
+            @Override public String getPackageName() { return "com.facebook.orca"; }
+        });
+        MotionEvent event = MotionEvent.obtain(1, 2, MotionEvent.ACTION_UP, 0, 0, 0);
+        try {
+            absent = "X/XcF";
+            check(megler.PhoneLayout.dispatchTouch(this, event, messenger), "missing Messenger tap");
+            for (int i = 0; i < 3; ++i) {
+                absent = i == 1 ? "X/Other" : "X/XcF";
+                if (i == 2) event.setAction(MotionEvent.ACTION_DOWN);
+                try {
+                    megler.PhoneLayout.dispatchTouch(this, event, i == 0 ? new View(this) : messenger);
+                    check(false, "swallowed unrelated class failure");
+                } catch (NoClassDefFoundError expected) {
+                    check(absent.equals(expected.getMessage()), "wrong linkage error");
+                }
+            }
+        } finally {
+            absent = null;
+            event.recycle();
+        }
+    }
+
     @Override public void onCreate(android.os.Bundle state) {
         super.onCreate(state);
+        missingFeature();
         renderer();
         workers();
         queueState();

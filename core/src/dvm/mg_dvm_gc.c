@@ -225,6 +225,10 @@ static void room_for(void ***buf, u32 *cap, void **first, u32 want)
     u32 n;
     if (*cap >= want) return;
     n = want + want / 2;
+#ifdef MG_WP81
+    /* Still fit every object. Cap unused growth at 256 KiB per array on ARM. */
+    if (n - want > 65536u) n = want + 65536u;
+#endif
     grown = (void **)malloc(sizeof(void *) * (size_t)n);
     if (!grown) {
         n = want;
@@ -926,8 +930,14 @@ static void mark_round(void *arg, int worker)
  * (mark_shared). On the one thread they were Yandex Maps' 55,000 classes in 23 ms and 42,000 strings in 12, of a 140 ms
  * mark (package 528).
  */
+#ifdef MG_WP81
+/* Share long class and intern-table scans more evenly between the phone's cores. */
+#define ROOT_BUCKETS 256u
+#define ROOT_SLOTS 512u
+#else
 #define ROOT_BUCKETS 1024u
 #define ROOT_SLOTS 2048u
+#endif
 static volatile i32 g_root_next;
 static u32 g_root_class_parts, g_root_string_parts;
 
@@ -1894,6 +1904,10 @@ static u64 budget_after(u64 live)
             const u64 burst = headroom >= (192ull << 20) && room >= (48ull << 20) ?
                               (16ull << 20) : (12ull << 20);
             if (budget < burst) budget = burst;
+            /* Large multi-dex apps can allocate tens of MB during a single
+               root scan. Leave the process and arena caps in charge. */
+            if (live >= (16ull << 20) && room >= (32ull << 20) && budget < (20ull << 20))
+                budget = (20ull << 20);
         }
     }
 #endif
@@ -2963,7 +2977,13 @@ static void written_round(void *arg, int worker)
  * looks at every one); the flag no-gc-preclean does not look at them here either (mg_dvm_gc_set_stop_ways).
  */
 #define PRECLEAN_PASSES 4
+#ifdef MG_WP81
+/* Even 50 dirty pages cost 11 ms of stopped time in Messenger. Keep
+   precleaning while the set is shrinking and the app has budget left. */
+#define PRECLEAN_FEW 48u
+#else
 #define PRECLEAN_FEW 256u              /* written pages so few that the second stop takes them */
+#endif
 static void **g_pre_pages;             /* the pages of a pass (the collector's own, kept from one collection to the next) */
 static u32 g_pre_cap, g_pre_n;
 static volatile i32 g_pre_next, g_pre_objects;

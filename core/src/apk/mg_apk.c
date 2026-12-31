@@ -1775,6 +1775,10 @@ char *mg_wp81_apk_report(const char *path, const char *dir, bool identity_only)
             mg_jkey(&j, "abi", false); mg_jstr(&j, a->abi);
             mg_jkey(&j, "runnable", false); mg_jraw(&j, a->runnable && a->supported ? "true" : "false");
             mg_jkey(&j, "addon", false); mg_jraw(&j, addon ? "true" : "false");
+            bool record_audio = false;
+            for (int i = 0; i < a->npermissions; ++i)
+                if (!strcmp(a->permissions[i], "android.permission.RECORD_AUDIO")) record_audio = true;
+            mg_jkey(&j, "recordAudio", false); mg_jraw(&j, record_audio ? "true" : "false");
             if (!a->runnable) {
                 mg_jkey(&j, "reason", false);
                 if (a->split[0] || missing) mg_jstr(&j, "Select the base APK and its splits together. Include the armeabi-v7a split for native apps.");

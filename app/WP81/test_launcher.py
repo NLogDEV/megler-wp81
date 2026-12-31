@@ -28,7 +28,7 @@ def read(address):
 
 pages = {
     'Library': 'Apps Demos Empty Add Settings Notice Options Title Subtitle Icon Initial Badge',
-    'Options': 'Title Subtitle Open Safe Pin Cache Data Remove Notice Back',
+    'Options': 'Title Subtitle Open Safe Microphone Gallery Pin Cache Data Remove Notice Back',
     'Settings': 'Resolver Logging Adaptive Native Limit Notice Back',
     'Prompt': 'Heading Progress Summary Package Detail Warning Review Previous Next Accept Cancel',
 }
@@ -53,6 +53,26 @@ print('Four embedded XAML views and named controls passed')
 if len(sys.argv) > 3:
     import dnfile
     metadata = dnfile.dnPE(sys.argv[3]).net.mdtables
+    phone_api = {
+        'IKnownFoldersStatics': 'get_PicturesLibrary',
+        'IStorageFolder': 'GetItemAsync',
+        'IStorageFolderQueryOperations': 'GetItemsAsync',
+        'IStorageItem': 'GetBasicPropertiesAsync',
+        'IStorageItemProperties': 'GetThumbnailAsync',
+        'IStorageFile': 'OpenAsync',
+        'IThumbnailProperties': 'get_Type',
+        'IThreadPoolStatics': 'RunAsync',
+        'IMediaCapture': 'InitializeAsync StartRecordToStreamAsync',
+        'IMediaEncodingProfileStatics2': 'CreateWav',
+        'IAudioEncodingPropertiesStatics': 'CreatePcm',
+    }
+    for row in metadata.TypeDef:
+        name = str(row.TypeName)
+        if name in phone_api:
+            methods = {str(m.row.Name) for m in row.MethodList}
+            assert set(phone_api.pop(name).split()) <= methods, name
+    assert not phone_api, phone_api
+    print('Pictures Library, thumbnails and audio capture methods found in phone metadata')
     types = {str(row.TypeName): row for row in metadata.TypeDef
              if str(row.TypeNamespace).startswith('Windows.UI.Xaml')}
     required = controls | {'IDispatcherTimerFactory', 'ISwapChainPanelFactory', 'IApplicationFactory',
@@ -148,7 +168,7 @@ worker, context, guard, texture, back = (stop+i for i in (0x7000, 0x8000, 0x9000
 step = '?step@FramePresenter@phone'
 ready = symbol('?ready@phone')
 words(worker, output, 123, 456, 0, 1)  # output, wake, thread, gate, enabled
-words(worker+112, 1)  # assigned
+words(worker+120, 1)  # assigned
 words(output+32, back, context)
 words(output+56, guard, 1, 0)
 words(output+96, 777)  # latency handle
@@ -218,9 +238,9 @@ assert call(step, worker) == 0xffffffff and not events
 available = [0, 1]
 mock('TryAcquireSRWLockExclusive', 0xca00, lambda *_: available.pop(0))
 call('?pictureReady@phone', 0)
-assert not call('?park@FramePresenter@phone', worker) and read(worker+112)
+assert not call('?park@FramePresenter@phone', worker) and read(worker+120)
 assert call(step, worker) == 0xffffffff and not events and read(ready)
-assert call('?park@FramePresenter@phone', worker) and not read(worker+112)
+assert call('?park@FramePresenter@phone', worker) and not read(worker+120)
 call('?resume@FramePresenter@phone', worker, output)
 assert events == ['unlock', 123]
 events.clear()
@@ -269,7 +289,7 @@ words(vtable+16*4, hook(stop+0xcd00, lambda *_: 0x887a0004))  # statistics unava
 words(worker+16, 1)
 words(output+60, 1)
 words(symbol('?produced@phone'), 0)
-cpu.mem_write(worker+40, bytes(72))
+cpu.mem_write(worker+40, bytes(80))
 mock('QueryPerformanceFrequency', 0xce00, lambda dst, *_: words(dst, 3000000, 0) or 1)
 mock('QueryPerformanceCounter', 0xcf00, lambda dst, *_: words(dst, clock, 0) or 1)
 clock = 1000
@@ -284,3 +304,63 @@ for burst in (2, 1):
 assert samples == [(5.0, 60.0, 30.0, 150, 0, 150, 0),
                    (5.0, 60.0, 60.0, 300, 0, 0, 0)], samples
 print('ARM telemetry distinguished 30 and 60 fps submissions at a simulated 60 fps input')
+
+# A producer that finished drawing into the chain can bypass CopyResource.
+# A subsequent ordinary frame must still be copied.
+for direct in (True, False):
+    events.clear()
+    flips[:] = [0]
+    call('?pictureReady@phone', 0)
+    if direct:
+        cpu.mem_write(symbol('?directPending@phone'), b'\x01')
+    assert call(step, worker) == 0xffffffff
+    assert events == (['lock', 'unlock', 'enter', 'flip', 'leave'] if direct else transfer), events
+print('ARM fullscreen handoff skipped the copy and restored normal composition')
+
+# Capture requests should be accepted only while visible. Changing the
+# generation immediately invalidates an old sink, even before UI polling.
+request = stop + 0x19000
+words(request, 0, 0, 0, 0, 0)
+assert not call('?start@CaptureRequest@phone', request, 48000, 1)
+words(request + 16, 1)
+for rate, channels in [(0, 1), (48000, 0), (44100, 3)]:
+    assert not call('?start@CaptureRequest@phone', request, rate, channels)
+assert call('?start@CaptureRequest@phone', request, 44100, 2)
+assert (read(request+4), read(request+8), read(request+12)) == (1, 44100, 2)
+call('?stop@CaptureRequest@phone', request)
+assert read(request+4) == 2 and not read(request+8)
+print('ARM foreground microphone, PCM format and stale stream checks passed')
+
+# Exercise the packaged filesystem bridge with a fake phone broker.
+# Only explicitly shared, normalized paths may reach the library.
+path, err, info = stop+0x1a000, stop+0x1b000, stop+0x1c000
+seen = []
+hook(symbol('mg_alloc'), lambda *_: stop+0x1d000)
+hook(symbol('free'), lambda *_: 0)
+def query(name, stat, names, entries):
+    seen.append((bytes(cpu.mem_read(name, 200)).split(b'\0')[0], stat, names, entries))
+    return 0
+
+relative = 'Camera Roll/Năm 2026/ảnh.jpg'.encode()
+cpu.mem_write(path, b'megler-link:/0/' + relative + b'\0')
+words(symbol('g_foreign_set'), 1)
+call('mg_wp81_gallery_set', hook(stop+0x1e000, query))
+assert call('mg_path_stat', path, info, err)
+assert seen == [(relative, info, 0, 0)], seen
+cpu.mem_write(path, b'megler-link:/0\0')
+assert call('mg_path_list_stat', path, 123, 0, err)
+assert call('mg_path_list', path, 456, 0, err)
+assert seen[1:] == [(b'', 0, 0, 123), (b'', 0, 456, 0)]
+for bad in (b'../file', b'folder//file', b'album/./file'):
+    cpu.mem_write(path, b'megler-link:/0/' + bad + b'\0')
+    assert not call('mg_path_stat', path, info, err)
+assert len(seen) == 3
+for flags in (2, 3, 4, 8, 16, 32):
+    words(stack, 0, err)
+    words(err, 0)
+    assert not call('?open@Gallery@phone', 0, 0, path, flags)
+    assert read(err) == 2
+words(symbol('g_foreign_set'), 0)
+cpu.mem_write(path, b'megler-link:/0/photo.jpg\0')
+assert not call('mg_path_stat', path, info, err) and len(seen) == 3
+print('ARM Pictures listing, nested Unicode paths, read-only opens and disabled library passed')

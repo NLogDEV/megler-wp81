@@ -1115,6 +1115,12 @@ typedef struct mg_foreign {
 
 /* Who answers for foreign paths from now on; the structure is copied. NULL: nobody, and every foreign path is MG_E_NOENT. */
 MG_HOSTAPI void mg_foreign_set(const mg_foreign *f);
+#ifdef MG_WP81
+/* Brokered library folders can be enumerated without a Win32 directory handle. */
+typedef int (*mg_gallery_query)(const char *relative, mg_stat *out, mg_dir_cb names, mg_dir_stat_cb entries, void *user);
+void mg_wp81_gallery_set(mg_gallery_query query);
+bool mg_wp81_gallery_query(const char *path, mg_stat *out, mg_dir_cb names, mg_dir_stat_cb entries, void *user, int *err, bool *result);
+#endif
 MG_HOSTAPI bool mg_path_is_foreign(const char *path);
 
 /*

@@ -115,7 +115,7 @@ assert events.count('create') == 1
 assert poll_flags == [1, 1]  # immediate completions never force submission
 status = [1, 1, 0]
 assert call('mg_phone_fence_submit', device, slot, previous)
-assert poll_flags[-3:] == [1, 0, 1]  # allow just one progress flush
+assert poll_flags[-3:] == [1, 1, 1]  # the frame submission already flushed both events
 for failure in (1, 0x887a0005):  # busy until timeout, device removed
     status[0] = failure
     assert not call('mg_phone_fence_submit', device, slot, previous)
@@ -190,3 +190,17 @@ for method, expected in [('Display_app_offset', 1_000_000),
     call(method, display)
     assert read(display + 24) == expected and read(display + 28) == 0
 print('ARM Display vsync offset and presentation deadline passed')
+
+# Exercise the API 33 accessors with a timestamp larger than a 32-bit long.
+frame = stop + 0x1e000
+timestamp, period = 7000000000, 16393443
+cpu.mem_write(frame, struct.pack('<qqq', timestamp, period, 1234))
+assert call('frame_length', frame) == 1 and not call('frame_preferred', frame)
+for name, value in [('frame_time', timestamp), ('frame_id', 1234),
+                    ('frame_expected', timestamp + period),
+                    ('frame_deadline', timestamp + period - 5000000)]:
+    low = call(name, frame, 0)
+    assert low + (cpu.reg_read(UC_ARM_REG_R0+1) << 32) == value
+assert call('frame_id', frame, 1) == 0xffffffff
+assert not call('frame_expected', frame, 1)
+print('ARM native choreographer timing, deadlines and indices passed')

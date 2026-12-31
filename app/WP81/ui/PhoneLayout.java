@@ -14,6 +14,22 @@ import android.text.style.ReplacementSpan;
 public final class PhoneLayout {
     private PhoneLayout() {}
 
+    // Some Messenger distributions refer to an absent feature DEX from
+    // onSingleTapUp. Consume that tap only. Never fake a resolved class
+    // or swallow linkage failures in startup, layout or other apps.
+    public static boolean dispatchTouch(android.view.Window.Callback callback,
+                                        MotionEvent event, View decor) {
+        try {
+            return callback.dispatchTouchEvent(event);
+        } catch (NoClassDefFoundError missing) {
+            if (event.getActionMasked() != MotionEvent.ACTION_UP ||
+                !"X/XcF".equals(missing.getMessage()) ||
+                !"com.facebook.orca".equals(decor.getContext().getPackageName())) throw missing;
+            android.util.Log.w("Megler", "Messenger tap ignored, missing feature class X/XcF");
+            return true;
+        }
+    }
+
     // The UI overlay binds this to View's internal list invalidation. Do
     // not call invalidate() during recording, which requests another frame.
     private static native void refreshMessage(View view);

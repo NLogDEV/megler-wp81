@@ -1,4 +1,5 @@
 #include "mg_mic.h"
+#include <string.h>
 
 #include "../mg_core.h"
 #include "../host/mg_host.h"
@@ -34,29 +35,56 @@ static void mic_init(void)
 
 void megler_microphone_push(const int16_t *samples, int frames)
 {
-    u32 n, i;
+    u32 n, tail, first;
     if (!MIC.inited || frames <= 0 || !samples) return;
     mg_lock_acquire(&MIC.lock);
     if (MIC.on && MIC.ring) {
         n = (u32)frames * (u32)MIC.channels;
-        for (i = 0; i < n; i++) {
-            MIC.ring[(MIC.head + MIC.count) % MIC.cap] = samples[i];
-            if (MIC.count < MIC.cap) MIC.count++;
-            else MIC.head = (MIC.head + 1) % MIC.cap;   /* full: the oldest goes */
+        if (n > MIC.cap) {
+            samples += n - MIC.cap;
+            n = MIC.cap;
+        }
+        tail = (MIC.head + MIC.count) % MIC.cap;
+        first = n < MIC.cap - tail ? n : MIC.cap - tail;
+        memcpy(MIC.ring + tail, samples, first * sizeof(i16));
+        memcpy(MIC.ring, samples + first, (n - first) * sizeof(i16));
+        MIC.count += n;
+        if (MIC.count > MIC.cap) {
+            MIC.head = (tail + n) % MIC.cap;
+            MIC.count = MIC.cap;
         }
         mg_cond_broadcast(&MIC.more);
     }
     mg_lock_release(&MIC.lock);
 }
 
+/* Under MIC.lock. Stopped recordings can still be drained. */
+static void release_empty_ring(void)
+{
+    if (MIC.on || MIC.count || !MIC.ring) return;
+    free(MIC.ring);
+    MIC.ring = NULL;
+    MIC.head = MIC.cap = 0;
+}
+
 u32 mg_mic_start(const megler_microphone_host *h, int rate, int channels)
 {
     u32 token;
     bool ok;
-    if (!h || rate < 4000 || rate > 192000 || channels < 1 || channels > 2) return 0;
+    if (!h || !h->start || rate < 4000 || rate > 192000 || channels < 1 || channels > 2) return 0;
     mic_init();
     mg_lock_acquire(&MIC.shell);
     mg_lock_acquire(&MIC.lock);
+#ifdef MG_WP81
+    /* Retire the old sink before changing the format of incoming packets. */
+    if (MIC.on && MIC.host->stop) {
+        const megler_microphone_host *old = MIC.host;
+        MIC.on = false;
+        mg_lock_release(&MIC.lock);
+        old->stop(old->user);
+        mg_lock_acquire(&MIC.lock);
+    }
+#endif
     free(MIC.ring);
     MIC.cap = (u32)rate * (u32)channels * 2u;
     MIC.ring = (i16 *)mg_alloc(sizeof(i16) * MIC.cap);
@@ -68,10 +96,12 @@ u32 mg_mic_start(const megler_microphone_host *h, int rate, int channels)
     MIC.host = h;
     mg_cond_broadcast(&MIC.more);      /* the recording taken over from waits no longer */
     mg_lock_release(&MIC.lock);
-    ok = h->start ? h->start(h->user, rate, channels) : false;
+    ok = h->start(h->user, rate, channels);
     if (!ok) {
         mg_lock_acquire(&MIC.lock);
         MIC.on = false;
+        MIC.count = 0;
+        release_empty_ring();
         mg_lock_release(&MIC.lock);
     }
     mg_lock_release(&MIC.shell);
@@ -87,6 +117,7 @@ void mg_mic_stop(u32 token)
     mg_lock_acquire(&MIC.lock);
     if (MIC.on && MIC.owner == token) {
         MIC.on = false;
+        release_empty_ring();
         h = MIC.host;
         mg_cond_broadcast(&MIC.more);
     }
@@ -103,9 +134,13 @@ int mg_mic_read(u32 token, i16 *out, int want, bool blocking)
     mg_lock_acquire(&MIC.lock);
     while (got < want && MIC.owner == token) {
         while (MIC.count > 0 && got < want) {
-            out[got++] = MIC.ring[MIC.head];
-            MIC.head = (MIC.head + 1) % MIC.cap;
-            MIC.count--;
+            u32 n = MIC.cap - MIC.head;
+            if (n > MIC.count) n = MIC.count;
+            if (n > (u32)(want - got)) n = (u32)(want - got);
+            memcpy(out + got, MIC.ring + MIC.head, n * sizeof(i16));
+            MIC.head = (MIC.head + n) % MIC.cap;
+            MIC.count -= n;
+            got += (int)n;
         }
         if (got >= want || !blocking || !MIC.on) break;
         if (!mg_cond_wait_ns(&MIC.more, &MIC.lock, 1000000000ull) && MIC.count == 0 && MIC.on && MIC.owner == token) {
@@ -113,6 +148,7 @@ int mg_mic_read(u32 token, i16 *out, int want, bool blocking)
             while (got < want) out[got++] = 0;
         }
     }
+    release_empty_ring();
     mg_lock_release(&MIC.lock);
     return got;
 }

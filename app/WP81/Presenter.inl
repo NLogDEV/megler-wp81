@@ -4,7 +4,7 @@ struct PresentLog {
     FrameCounts frames;
     LARGE_INTEGER frequency{}, start{}, previous{};
     LONGLONG ticks = 0, longest = 0;
-    unsigned produced = 0, gaps = 0;
+    unsigned produced = 0, gaps = 0, refresh = 0, direct = 0;
 
     enum class Path { Game, Keyboard, Retry, Worker };
     HRESULT present(Output& out, Path path) {
@@ -37,14 +37,26 @@ struct PresentLog {
             snprintf(display, sizeof(display), "display id %u refresh %u", stats.PresentCount, stats.PresentRefreshCount);
         unsigned end = Output::producedCount();
         double seconds = double(elapsed) / frequency.QuadPart;
+        const unsigned drawn = Output::directCount();
+        // RefreshCount counts display cycles even when some frames miss a
+        // flip. Reject inactive windows and disjoint driver samples.
+        if (refresh && result == S_OK && longest * 4 < frequency.QuadPart) {
+            const double hz = (stats.PresentRefreshCount - refresh) / seconds;
+            if (hz >= 50 && hz <= 75) mg_wp81_refresh(unsigned(hz + 0.5));
+        }
+        refresh = result == S_OK ? stats.PresentRefreshCount : 0;
         char line[384];
         snprintf(line, sizeof(line),
             "phone: %s %s %.2f s, produced %.1f fps, present %.1f fps (%u accepted, %u repeats), "
-            "%u replaced, %u busy, %.2f ms/submit, %u gaps >25 ms, longest %.1f ms, %s",
+            "%u replaced, %u busy, %.2f ms/submit, %u gaps >25 ms, longest %.1f ms, %s, %u direct, slot %.2f ms, lock %.2f ms, %u buffers latency %u",
             worker ? "worker" : "UI", out.latency ? "waitable" : "vsync", seconds,
             (end - produced) / seconds, frames.submitted / seconds, frames.submitted, frames.repeated,
             frames.replaced, frames.busy, 1000.0 * ticks / frequency.QuadPart / frames.submitted,
-            gaps, 1000.0 * longest / frequency.QuadPart, display);
+            gaps, 1000.0 * longest / frequency.QuadPart, display, drawn - direct,
+            1000.0 * out.slotTicks / frequency.QuadPart / frames.submitted,
+            1000.0 * out.lockTicks / frequency.QuadPart / frames.submitted, out.buffers, out.queueLimit);
+        direct = drawn;
+        out.slotTicks = out.lockTicks = 0;
         logLine(MEGLER_LOG_INFO, line, nullptr);
         produced = end;
         frames = {frames.last};
@@ -127,6 +139,7 @@ public:
         InterlockedExchange(&enabled, 0);
         if (!TryAcquireSRWLockExclusive(&gate)) return false;
         ReleaseSRWLockExclusive(&gate);
+        if (!Output::reclaimBack()) return false;
         assigned = false;
         return true;
     }

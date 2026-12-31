@@ -23,6 +23,7 @@
         }
         schedule(0);
         stopped = true;
+        session->mic.foreground(false);
         presenter.stop();
         network.stop();
         if (initialized && megler_running()) megler_stop();
@@ -148,7 +149,7 @@
             }).Get(), &token));
         fullWindow(true);
         ui.widthPx = renderWidth;
-        HRESULT hr = ui.create(window.Get(), target.Get(), session->safeStart);
+        HRESULT hr = ui.create(window.Get(), target.Get(), session->safeStart, tripleBuffer());
         if (SUCCEEDED(hr)) hr = xamlWindow->put_Content(element.Get());
         if (FAILED(hr)) {
             fullWindow(false);

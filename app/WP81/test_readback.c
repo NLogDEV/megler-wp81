@@ -4,6 +4,8 @@
 #include "../../core/src/drivers/mg_java_gl.c"
 #include <assert.h>
 
+i32 mg_atomic_xchg(volatile i32* p, i32 v) { i32 old = *p; *p = v; return old; }
+i32 mg_atomic_add(volatile i32* p, i32 v) { return *p += v; }
 static u32 bound, number, frames[4], deleted, deleted_fences;
 static u64 usage, clock_ns, oversleep;
 static bool ready, fail_map;
@@ -215,6 +217,12 @@ int main(void) {
     test_sharing();
     test_ring();
     test_pacing();
+    mg_wp81_refresh(61);
+    u64 target = 50000000;
+    assert(mg_java_gl_pace(&target, 50000000) == 16393443);
+    mg_wp81_refresh(0);
+    assert(mg_wp81_period_ns() == 16393443);
+    mg_wp81_refresh(60);
     g_fn[F_GEN_BUFFERS] = g_fn[F_GEN_FENCES] = generate;
     g_fn[F_DELETE_BUFFERS] = destroy;
     g_fn[F_DEL_FENCES] = destroy_fences;

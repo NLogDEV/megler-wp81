@@ -5432,6 +5432,10 @@ bool mg_path_stat(const char *path, mg_stat *st, int *err)
     WIN32_FILE_ATTRIBUTE_DATA a;
     BOOL ok;
     if (mg_path_is_foreign(path)) {
+#ifdef MG_WP81
+        bool result;
+        if (mg_wp81_gallery_query(path, st, NULL, NULL, NULL, err, &result)) return result;
+#endif
         HANDLE h = foreign_handle(path, MG_O_READ, MG_FOREIGN_ANY, err);
         if (!h) return false;
         ok = stat_handle(h, st);
@@ -6003,6 +6007,10 @@ bool mg_path_list(const char *path, mg_dir_cb cb, void *user, int *err)
     WIN32_FIND_DATAW fd;
     HANDLE h;
     if (mg_path_is_foreign(path)) {
+#ifdef MG_WP81
+        bool result;
+        if (mg_wp81_gallery_query(path, NULL, cb, NULL, user, err, &result)) return result;
+#endif
         bool ok;
         h = foreign_handle(path, MG_O_READ, MG_FOREIGN_DIR, err);
         if (!h) return false;
@@ -6061,6 +6069,10 @@ bool mg_path_list_stat(const char *path, mg_dir_stat_cb cb, void *user, int *err
     WIN32_FIND_DATAW fd;
     HANDLE h;
     if (mg_path_is_foreign(path)) {
+#ifdef MG_WP81
+        bool result;
+        if (mg_wp81_gallery_query(path, NULL, NULL, cb, user, err, &result)) return result;
+#endif
         bool ok;
         BY_HANDLE_FILE_INFORMATION self;
         h = foreign_handle(path, MG_O_READ, MG_FOREIGN_DIR, err);
@@ -8328,26 +8340,19 @@ bool mg_phone_fence_submit(void *device, void **event, void *previous)
         *event = query;
     }
     ID3D11Device_GetImmediateContext(d, &ctx);
+    // Submit this frame once, even if the preceding event is still pending.
+    // The same flush advances both events on the immediate context.
+    ID3D11Asynchronous *prior = (ID3D11Asynchronous *)previous;
+    HRESULT hr = prior ? ID3D11DeviceContext_GetData(ctx, prior, NULL, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH) : S_OK;
     ID3D11DeviceContext_End(ctx, (ID3D11Asynchronous *)*event);
     ID3D11DeviceContext_Flush(ctx);
-
-    // Both queries belong to this context. Most frames need just one
-    // probe and no clock reads. Permit one progress flush if still busy.
-    HRESULT hr = S_OK;
-    if (previous) {
-        ID3D11Asynchronous *prior = (ID3D11Asynchronous *)previous;
-        hr = ID3D11DeviceContext_GetData(ctx, prior, NULL, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH);
-        if (hr == S_FALSE) {
-            const u64 start = mg_time_monotonic_ns();
-            UINT flags = 0;
-            do {
-                const u64 elapsed = mg_time_monotonic_ns() - start;
-                if (elapsed >= 100000000ull) break;
-                if (elapsed < 1000000ull) SwitchToThread();
-                else Sleep(1);
-                hr = ID3D11DeviceContext_GetData(ctx, prior, NULL, 0, flags);
-                flags = D3D11_ASYNC_GETDATA_DONOTFLUSH;
-            } while (hr == S_FALSE);
+    if (hr == S_FALSE) {
+        const u64 start = mg_time_monotonic_ns();
+        while ((hr = ID3D11DeviceContext_GetData(ctx, prior, NULL, 0, D3D11_ASYNC_GETDATA_DONOTFLUSH)) == S_FALSE) {
+            const u64 elapsed = mg_time_monotonic_ns() - start;
+            if (elapsed >= 100000000ull) break;
+            if (elapsed < 1000000ull) SwitchToThread();
+            else Sleep(1);
         }
     }
     ID3D11DeviceContext_Release(ctx);

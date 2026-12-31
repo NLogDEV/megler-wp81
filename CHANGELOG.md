@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Test build 0.2.0.20
+
+- Give one launch read access to the whole Windows Phone Pictures library from the app’s **…** menu. Load albums and thumbnails on demand.
+- Choose **open with microphone** for apps that request recording. Capture stops when Megler leaves the foreground.
+- Draw eligible fullscreen OpenGL frames straight into the display buffer. Use the measured refresh rate for pacing and log GPU handoff delays.
+- Reduce garbage collector scratch space and spread large heap scans and JIT cache writes across smaller batches.
+- Keep Messenger running when a tap requests its missing `X/XcF` class. That action still cannot complete.
+
 ### Test build 0.2.0.19
 
 - Present Android frames on a dedicated thread. Keep the XAML launcher, keyboard and prompts on the UI thread.

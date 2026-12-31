@@ -18,6 +18,21 @@ static volatile LONG ready;
 static ComPtr<ID3D11Texture2D> picture;
 static int screenW, screenH;
 static bool gpuPending, refresh = true;
+// The worker lends the current back buffer to one GL producer at a time.
+// The frame lock seals a complete drawing before the worker takes it back.
+// A busy flip, keyboard, resize or parked worker keeps the lease closed.
+static ID3D11Texture2D* gameBack;
+static volatile LONG offered, directFrames;
+static bool inLayer, directPending, directLast;
+unsigned Output::directCount() { return InterlockedCompareExchange(&directFrames, 0, 0); }
+
+bool Output::reclaimBack() {
+    InterlockedExchange(&offered, 0);
+    if (!gameBack) return true;
+    if (!TryAcquireSRWLockExclusive(&lock)) return false;
+    ReleaseSRWLockExclusive(&lock);
+    return true;
+}
 static decltype(megler_gfx_host::present) drawCanvas;
 static decltype(megler_gfx_host::gl_frame) drawLayer;
 using megler::app::GfxHost;
@@ -50,7 +65,7 @@ bool Output::frameReady() { return InterlockedCompareExchange(&ready, 0, 0) != 0
 
 // Called by both canvas and GL producers while the frame lock is held.
 // Preserve the complete picture between updates, including across skipped
-// frames. The producer never touches the swap chain.
+// frames. Only the GL callback may borrow the current back buffer.
 static ID3D11Texture2D* canvasTarget(void*, int w, int h) {
     if ((turn & 1 ? h : w) != screenW || (turn & 1 ? w : h) != screenH) return nullptr;
     return picture.Get();
@@ -59,6 +74,7 @@ static ID3D11Texture2D* canvasTarget(void*, int w, int h) {
 // GfxHost can accept a layer before it has the views to compose over it.
 // Publish only when EndDraw has actually produced a complete picture.
 static void pictureReady(void*) {
+    directPending = directLast = false;
     refresh = false;
     changes = {};
     gpuPending = true;
@@ -75,10 +91,12 @@ static bool canvas(void* user, void* source, int x, int y, int w, int h) {
 }
 
 static bool layer(void* user, int index, void* handle, int w, int h) {
-    // Same lock order as canvas. DXGI stays on the view thread. Returning
+    // Only the presenter flips the chain. Returning
     // false asks the core to read back this very swap and keep composing.
     AcquireSRWLockExclusive(&lock);
+    inLayer = true;
     bool taken = picture && drawLayer(user, index, handle, w, h);
+    inLayer = false;
     if (!taken) refresh = true;
     ReleaseSRWLockExclusive(&lock);
     return taken;
@@ -107,6 +125,15 @@ void Output::connect(megler_gfx_host& gfx, unsigned (*trim)(unsigned)) {
     }
     GfxHost::Window sink{};
     sink.target = canvasTarget;
+    sink.phoneBack = [](int w, int h) -> ID3D11Texture2D* {
+        if (!inLayer || !canvasTarget(nullptr, w, h) || !InterlockedCompareExchange(&offered, 0, 0)) return nullptr;
+        return gameBack;
+    };
+    sink.phoneFlipped = [] {
+        pictureReady(nullptr);
+        directPending = directLast = true;
+        InterlockedIncrement(&directFrames);
+    };
     sink.phoneTurn = [] { return turn; };
     sink.phoneRefresh = [] { return refresh; };
     sink.phoneTrim = trim;
@@ -121,6 +148,7 @@ void Output::connect(megler_gfx_host& gfx, unsigned (*trim)(unsigned)) {
 // Called with lock held. Keep the displayed image until its replacement.
 static void resetFrames() {
     changes = {};
+    directPending = directLast = false;
     gpuPending = false;
     refresh = true;
     InterlockedExchange(&ready, 0);
@@ -147,6 +175,7 @@ void Output::pixelsPart(void*, const void* src, int w, int h, int stride, int x,
     changes.copy(pending.data(), static_cast<const BYTE*>(src), w, h, stride, {x,y,dx,dy}, rotation);
     pw = rotation & 1 ? h : w;
     ph = rotation & 1 ? w : h;
+    directPending = directLast = false;
     gpuPending = false;
     refresh = true;
     publish();
@@ -154,16 +183,21 @@ void Output::pixelsPart(void*, const void* src, int w, int h, int stride, int x,
 }
 
 #define CHECK(call) do { HRESULT hr_ = (call); if (FAILED(hr_)) return hr_; } while (0)
-HRESULT Output::create(ICoreWindow* window, ISwapChainPanelNative* panel, bool safeStart) {
+HRESULT Output::create(ICoreWindow* window, ISwapChainPanelNative* panel, bool safeStart, bool triple) {
     // Some Phone drivers can render offscreen but cannot create a
     // composition chain on the video device. Retain the dedicated path.
     AcquireSRWLockExclusive(&lock);
+    gameBack = nullptr;
+    InterlockedExchange(&offered, 0);
+    InterlockedExchange(&directFrames, 0);
     picture.Reset();
     InterlockedExchange(&produced, 0);
     resetFrames();
     ReleaseSRWLockExclusive(&lock);
     // A driver may have recovered on the render thread before Present
     // reported a loss. Never bind a new picture to the previous chain.
+    GfxHost::shared().releaseWindowBack();
+    if (triple && !safeStart && SUCCEEDED(createDevice(window, panel, true, true, 3))) return S_OK;
     if (!safeStart && SUCCEEDED(createDevice(window, panel, true, true))) return S_OK;
     HRESULT result = createDevice(window, panel, true, false);
     return SUCCEEDED(result) ? result : createDevice(window, panel, false, false);
@@ -177,7 +211,7 @@ bool Output::needsRebuild() const {
     return gfx.device() && canvasGeneration != gfx.deviceGeneration();
 }
 
-HRESULT Output::createDevice(ICoreWindow* window, ISwapChainPanelNative* panel, bool shared, bool waitable) {
+HRESULT Output::createDevice(ICoreWindow* window, ISwapChainPanelNative* panel, bool shared, bool waitable, unsigned count) {
     const bool previousNight = night;
     const UINT32 previousAccent = accent;
     const int renderWidth = widthPx;
@@ -216,7 +250,7 @@ HRESULT Output::createDevice(ICoreWindow* window, ISwapChainPanelNative* panel, 
     desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.SampleDesc.Count = 1;
     desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    desc.BufferCount = 2;
+    desc.BufferCount = buffers = count;
     desc.Scaling = DXGI_SCALING_STRETCH;
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
     desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
@@ -262,6 +296,7 @@ HRESULT Output::createDevice(ICoreWindow* window, ISwapChainPanelNative* panel, 
             screenW = widthPx;
             screenH = heightPx;
             picture = texture;
+            gameBack = backBuffer.Get();
             ReleaseSRWLockExclusive(&lock);
         }
     }
@@ -333,15 +368,31 @@ void Output::readTheme() {
 
 bool Output::takeFrame(bool upload) {
     if (!frameReady()) return false;
+    LARGE_INTEGER start{}, end{};
+    if (upload) QueryPerformanceCounter(&start);
     AcquireSRWLockExclusive(&lock);
+    if (upload) {
+        QueryPerformanceCounter(&end);
+        lockTicks += end.QuadPart - start.QuadPart;
+    }
+    InterlockedExchange(&offered, 0);
     InterlockedExchange(&ready, 0);
     std::vector<BYTE> retired;
     frameSerial = produced;
+    directTaken = upload && directPending;
     int w = pw, h = ph;
     if (gpuPending) {
         gpuPending = false;
         gpuFront = picture;
-        if (upload) {
+        if (directPending) {
+            // The UI may have to redraw the keyboard over this picture.
+            if (!upload) {
+                DeviceGuard guard(deviceLock.Get());
+                context->CopyResource(gpuFront.Get(), backBuffer.Get());
+                directLast = false;
+            }
+            directPending = false;
+        } else if (upload) {
             DeviceGuard guard(deviceLock.Get());
             context->CopyResource(backBuffer.Get(), gpuFront.Get());
         }
@@ -381,6 +432,8 @@ void Output::uploadFrame() {
         // different buffer after a flip, visibility change or composition.
         // Copy the complete picture while the producer cannot update it.
         AcquireSRWLockExclusive(&lock);
+        if (directLast && !pw && !gpuPending && !GfxHost::shared().phoneRestore())
+            mg_wp81_redraw();
         if (gpuPending) {
             frameSerial = produced;
             gpuPending = false;
@@ -425,7 +478,13 @@ HRESULT Output::present(bool drawing) {
 // Some Phone drivers expose the interface but never signal the event.
 bool Output::awaitSlot(unsigned ms) {
     if (!latency || slotReady) return true;
+    LARGE_INTEGER start{}, end{};
+    if (ms) QueryPerformanceCounter(&start);
     DWORD result = WaitForSingleObjectEx(latency.get(), ms, FALSE);
+    if (ms) {
+        QueryPerformanceCounter(&end);
+        slotTicks += end.QuadPart - start.QuadPart;
+    }
     if (result == WAIT_OBJECT_0) {
         timeouts = 0;
         slotReady = true;
@@ -450,6 +509,16 @@ HRESULT Output::submit(bool worker) {
     // A busy swap chain must not hold the render thread's D2D lock for
     // the whole refresh. Retry the prepared buffer after pumping input.
     DeviceGuard guard(deviceLock.Get());
+    // Allow two outstanding flips only for a sustained fullscreen GL
+    // stream. Restore low latency on returning to overlays or app views.
+    if (buffers == 3 && latency) {
+        const unsigned desired = worker && directTaken ? 2 : 1;
+        if (queueLimit != desired) {
+            ComPtr<IDXGISwapChain2> pacing;
+            if (SUCCEEDED(chain.As(&pacing)) && SUCCEEDED(pacing->SetMaximumFrameLatency(desired)))
+                queueLimit = desired;
+        }
+    }
     HRESULT hr = chain->Present(1, nonblocking ? DXGI_PRESENT_DO_NOT_WAIT : 0);
     if (nonblocking && (hr == DXGI_ERROR_INVALID_CALL || hr == DXGI_ERROR_UNSUPPORTED || hr == E_INVALIDARG)) {
         nonblocking = false;
@@ -467,6 +536,7 @@ HRESULT Output::submit(bool worker) {
         if (++retries < 500) return S_FALSE;
         hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
     }
+    if (worker && hr == S_OK && gameBack) InterlockedExchange(&offered, 1);
     slotReady = false;
     retries = 0;
     return hr;

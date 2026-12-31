@@ -48,6 +48,20 @@ void mg_wp81_set_gl_upload(mg_phone_upload upload, mg_phone_views views)
 #include "../dvm/mg_dvm_internal.h"
 #include "../mg_core.h"
 #include "../host/mg_host.h"
+#ifdef MG_WP81
+static volatile i32 phone_period = 16666667;
+static volatile i32 last_swap_ms;
+void mg_wp81_refresh(unsigned hz)
+{
+    if (hz >= 50 && hz <= 75) mg_atomic_xchg(&phone_period, (i32)((1000000000u + hz / 2) / hz));
+}
+unsigned mg_wp81_period_ns(void) { return (unsigned)mg_atomic_add(&phone_period, 0); }
+bool mg_wp81_gl_recent(void)
+{
+    const u32 then = (u32)mg_atomic_add(&last_swap_ms, 0);
+    return then && (u32)(mg_time_monotonic_ns() / 1000000ull) - then < 500;
+}
+#endif
 #include "../ndk/mg_egl.h"
 #include "../ndk/mg_ndk.h"
 #include "../ndk/mg_gpuname.h"
@@ -2097,8 +2111,8 @@ static bool read_back(gl_surf *s, gl_ctx *x, bool allow_async, bool force_rgba)
  */
 u64 mg_java_gl_pace(u64 *due, u64 now)
 {
-    const u64 period = 16666667ull;
 #ifdef MG_WP81
+    const u64 period = mg_wp81_period_ns();
     /* The phone presents the latest picture. Bursts after a long frame
        only displace pictures before the UI can present them. Keep the
        phase through timer jitter. Catch up at most one timer tick per
@@ -2111,6 +2125,7 @@ u64 mg_java_gl_pace(u64 *due, u64 now)
         if (now > *due + catchup) *due = now - catchup;
     }
 #else
+    const u64 period = 16666667ull;
     const u64 late = 100000000ull;
     if (!*due || now > *due + late) *due = now;
     else *due += period;
@@ -2133,6 +2148,7 @@ static void pace(gl_surf *s)
     u64 now = mg_time_monotonic_ns();
     wait = mg_java_gl_pace(&s->due, now);
 #ifdef MG_WP81
+    mg_atomic_xchg(&last_swap_ms, (i32)(now / 1000000ull));
     /* Win32 Sleep rounds up to a millisecond. Target the nearest tick,
        accounting for the time spent releasing EGL. No busy waiting. */
     if (wait >= 500000 + s->wake_bias) {

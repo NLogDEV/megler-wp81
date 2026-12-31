@@ -13,6 +13,11 @@ extern "C" {
 #include "PhoneBattery.h"
 #include "PhoneDns.h"
 #include "PhoneSettings.h"
+#include "PhonePcm.h"
+#include "../../core/src/host/mg_host.h"
+#include <windows.storage.search.h>
+#include <windows.system.threading.h>
+#include <windows.media.capture.h>
 #include <windows.web.http.h>
 #include <windows.web.http.filters.h>
 #include <robuffer.h>
@@ -216,6 +221,7 @@ struct Report {
         };
         return clean(package)+"\t"+clean(activity)+"\t"+clean(title.empty()?package:title)+"\t"+clean(version)+"\t"+std::to_string(code)+"\n";
     }
+    bool recordAudio = false;
     bool ok = false, runnable = false, addon = false, archive = false;
     void read(const char* json) {
         error = L"Could not read the APK report.";
@@ -244,6 +250,7 @@ struct Report {
             if(!reason.empty())error=reason;
             return;
         }
+        recordAudio = yes(HS(L"recordAudio"));
         package = field(HS(L"package"));
         split=field(HS(L"split"));
         version=field(HS(L"versionName"));
@@ -262,14 +269,22 @@ struct Report {
 
 #include "Library.h"
 #include "GuestPicker.h"
+#include "Microphone.inl"
 #include "Store.h"
 #include "ImportCopy.h"
+#include "Gallery.inl"
 
 // megler_run owns its threads until process exit. Give callbacks process
 // lifetime too, and never recycle the runtime for a second APK.
 struct Session {
     Keyboard keyboard;
     GuestPicker guestPicker;
+    PhoneMicrophone mic;
+    static int MEGLER_CB permission(void* ctx, const char* group, bool) {
+        if (group && !strcmp(group, "microphone") && !static_cast<Session*>(ctx)->allowMic)
+            return MEGLER_PERMISSION_DENIED_FIXED;
+        return MEGLER_PERMISSION_GRANTED;
+    }
     string apk,splits;
     wstring tile;
     Catalog* catalog=nullptr;
@@ -283,7 +298,8 @@ struct Session {
         return static_cast<Session*>(ctx)->store.request(path,name);
     }
     Report report;
-    bool safeStart = false;
+    bool safeStart = false, allowMic = false, allowPictures = false;
+    Gallery gallery;
     int width, height, rotation = 0;
     volatile LONG orientation = MEGLER_ORIENTATION_UNSPECIFIED, bars = 0;
     static void orient(void* ctx, int request) {
@@ -333,6 +349,10 @@ struct Session {
         cfg.window.present_pixels = Output::pixels;
         cfg.window.present_pixels_part = Output::pixelsPart;
         cfg.audio = audio();
+        if (s->allowPictures) cfg.storage = s->gallery.callbacks();
+        if (s->allowMic && s->report.recordAudio)
+            cfg.microphone = {&s->mic.request, CaptureRequest::start, CaptureRequest::stop};
+        cfg.system.permission = Session::permission;
         cfg.media = megler::app::MediaHost::shared().callbacks();
         megler::app::platform::preferSoftwareAvc = s->safeStart || s->report.package == L"com.facebook.lite";
         cfg.codec = megler::app::CodecHost::shared().callbacks();
@@ -362,6 +382,11 @@ struct Session {
         return 0;
     }
 };
+
+static bool tripleBuffer() {
+    const auto cap = limit(), used = usage();
+    return cap && used < cap && cap - used >= (128ull << 20);
+}
 
 #include "Presenter.inl"
 
@@ -540,6 +565,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         return S_OK;
     }
     void tick() {
+        if (active() && session->allowMic) session->mic.update();
         if (networkDirty) network.update();
         if (active() && device.battery && GetTickCount64() >= device.nextSample) device.sample();
         if(state==Importing){updatePrompt();return;}
@@ -614,6 +640,11 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                     return;
                 }
                 if (!pendingTile.empty()){openTile();return;}
+                if (session->allowMic && !session->report.recordAudio) {
+                    message = L"This APK does not request microphone access. Use open to start normally.";
+                    ui.dirty = true;
+                    return;
+                }
                 HRESULT hr = attachPlayer();
                 if (FAILED(hr)) {
                     nativeError("attach player", hr);
@@ -626,6 +657,8 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 startedAt = GetTickCount64();
                 watchdog.reset(startedAt);
                 device.start();
+                session->gallery.tempRoot = dataDir;
+                session->mic.foreground(visible && !suspended);
                 start(Starting, Session::launch);
                 // The guest owns its APK path and report. There is no return to
                 // the library in this process once launching has succeeded.
@@ -657,6 +690,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
             return;
         }
         if (state == Playing && InterlockedCompareExchange(&session->ended, 0, 0)) {
+            session->mic.foreground(false);
             state = Finished;
             statusBar(false);
             closeStartup();
@@ -779,7 +813,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         // Do not paint a new, empty chain using the retired frame count.
         presenter.drain();
         presenter.stats = {};
-        HRESULT hr = ui.create(window.Get(), panel.Get(), session->safeStart);
+        HRESULT hr = ui.create(window.Get(), panel.Get(), session->safeStart, tripleBuffer());
         if (FAILED(hr)) {
             // The XAML compositor may still be releasing the retired chain.
             logLine(MEGLER_LOG_WARN, "phone: retrying display creation", nullptr);
@@ -823,7 +857,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         ui.target->Clear(D2D1::ColorF(ui.paper()));
         {
             ui.label(L"MEGLER",18,24,15,ui.ink());
-            ui.label(L"0.2.0.19",253,24,14,ui.muted(),90);
+            ui.label(L"0.2.0.20",253,24,14,ui.muted(),90);
             if(modal())drawPrompt();
             else if(active()&&watchdog.seen&&!ui.frames)ui.label(L"Waiting for the app…",18,140,24,ui.ink());
             else if (state == Finished || showingStartup) {
@@ -959,6 +993,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
                 boolean shown = false;
                 e->get_Visible(&shown);
                 visible = shown;
+                session->mic.foreground(shown && !suspended);
                 schedule(shown ? 1 : 0);
                 watchdog.reset(GetTickCount64());
                 if (shown && canRun) ui.readTheme();
@@ -1019,6 +1054,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         CHECK(app->add_Suspending(Callback<F::IEventHandler<A::SuspendingEventArgs*>>(
             [this](IInspectable*, A::ISuspendingEventArgs*) -> HRESULT {
                 suspended = true;
+                session->mic.foreground(false);
                 presenter.park();
                 resetTiming = true;
                 schedule(0);
@@ -1037,6 +1073,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         return app->add_Resuming(Callback<F::IEventHandler<IInspectable*>>(
             [this](IInspectable*, IInspectable*) -> HRESULT {
                 suspended = false;
+                session->mic.foreground(visible);
                 schedule(1);
                 watchdog.reset(GetTickCount64());
                 if (canRun) ui.readTheme();

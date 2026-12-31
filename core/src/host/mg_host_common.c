@@ -81,6 +81,24 @@ static bool foreign_fail(int *err, int e)
     return false;
 }
 
+#ifdef MG_WP81
+static mg_gallery_query gallery_query;
+void mg_wp81_gallery_set(mg_gallery_query query) { gallery_query = query; }
+
+bool mg_wp81_gallery_query(const char *path, mg_stat *out, mg_dir_cb names, mg_dir_stat_cb entries, void *user, int *err, bool *result)
+{
+    int root, e;
+    const char *rel;
+    if (!gallery_query || !foreign_of(path, &root, &rel, &e) || root != 0) return false;
+    char *mapped = mg_name_to_host(rel, MG_NAME_FOREIGN);
+    e = gallery_query(mapped, out, names, entries, user);
+    free(mapped);
+    if (err) *err = e;
+    *result = e == MG_E_OK;
+    return true;
+}
+#endif
+
 void *mg_foreign_open(const char *path, int flags, int kind, int *err)
 {
     int root = 0, e = MG_E_IO;

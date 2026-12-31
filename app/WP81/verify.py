@@ -105,6 +105,10 @@ def verify(package, directories):
         require(manifest.find('{*}Identity').get('ProcessorArchitecture') == 'arm', 'Wrong target architecture')
         exe = 'Megler.exe'
         require(manifest.find('{*}Identity').get('Name') == 'Megler.Phone81', 'Wrong identity')
+        require(any(e.get('Name') == 'picturesLibrary' for e in manifest.findall('.//{*}Capability')),
+                'Missing Pictures library capability')
+        require(any(e.get('Name') == 'microphone' for e in manifest.findall('.//{*}DeviceCapability')),
+                'Missing microphone capability')
         apps = manifest.findall('.//{*}Application')
         require(len(apps) == 1 and apps[0].get('Executable') == exe, 'Expected a single Megler host')
         require(manifest.find('.//{*}Protocol') is None, 'Unexpected protocol registration')
@@ -126,7 +130,7 @@ def verify(package, directories):
                     'framework/core-oj.dex', 'framework/framework-res.apk'):
             require(z.getinfo('android/' + rel).file_size > 0, rel)
         overlays = {
-            'ui': 'eb7d4bb99fd1c9fd9320cdd51e8c4b7255027bcdc517f004e443e200f090cc1d',
+            'ui': '0afa5ae6cebaa36eb996d47773d74889911be254119d2ae7a1a2eb992417f373',
             'egl': 'bf83e4c96d456414e7e4f31d9ab1e81aaffd693002606a4c6b49ea28341eca75',
             'motion': '373eac3201703b1705f183f66176420d541d71c665d9a2f2764e1e4e5476b003',
             'reader': '87f5d03c68e6f0ef07a2bf52a80bc618462529669f1209e9445f403679f14fb0',

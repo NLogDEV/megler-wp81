@@ -4516,7 +4516,7 @@ Matrix3x2F phoneTransform(const GfxHost::Window& window, int w, int h, bool bott
 /// views (MEGLER_GL_ABOVE), opaque or, with MEGLER_GL_TRANSLUCENT, their
 /// premultiplied colours over what is there, as Android's compositor puts a
 /// surface on top of the window. An unchanged frame costs this and nothing else.
-bool composeWindow(ID2D1Bitmap1* onto, Box part, const GfxHost::Window& window) {
+bool composeWindow(ID2D1Bitmap1* onto, Box part, const GfxHost::Window& window, bool clearViews = false) {
     State& s = G();
     Composition& c = composition();
     Box all;
@@ -4577,6 +4577,7 @@ bool composeWindow(ID2D1Bitmap1* onto, Box part, const GfxHost::Window& window) 
             const D2D1_RECT_F* from = framePart(layer, layer.frame.get(), src, &smooth);
             dc->DrawBitmap(layer.frame.get(), &at, 1.0f, smooth ? D2D1_INTERPOLATION_MODE_LINEAR : D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, from, nullptr);
             dc->PopAxisAlignedClip();
+            if (clearViews) continue;
             dc->SetTransform(turned);
             const D2D1_RECT_F over = D2D1::RectF(float(b.l), float(b.t), float(b.r), float(b.b));
             dc->PushAxisAlignedClip(over, D2D1_ANTIALIAS_MODE_ALIASED);
@@ -4670,7 +4671,7 @@ bool viewsClearIn(const Box& in) {
     c.dev->d3d->GetImmediateContext(context.put());
     GfxHost& host = GfxHost::shared();
     if (p.busy) {
-#if MG_MOBILE_GRAPHICS
+#if MG_MOBILE_GRAPHICS && !defined(MG_WP81)
         HRESULT hr = S_OK;
         if (p.done) {
             host.lockDevice();
@@ -4711,11 +4712,15 @@ bool viewsClearIn(const Box& in) {
                 if (any & 0xFF000000u) clear = false;
             }
             p.bitmap->Unmap();
-#if !MG_MOBILE_GRAPHICS
+#if !MG_MOBILE_GRAPHICS || defined(MG_WP81)
         } else {
             gpuFailed("reading whether the views cover an OpenGL ES layer", mappedResult, c.dev);
 #endif
         }
+#ifdef MG_WP81
+        // Keep the answer, not a screen-sized readback for a static overlay.
+        if (p.version == c.viewsVersion) p.bitmap.reset();
+#endif
         c.clearVersion = p.version;
         c.clearRect = p.rect;
         c.clear = clear;
@@ -4727,7 +4732,7 @@ bool viewsClearIn(const Box& in) {
         p.bitmap = gpuBitmap(c.dev, in.width(), in.height(), readableOptions);
         if (!p.bitmap) return false;
     }
-#if MG_MOBILE_GRAPHICS
+#if MG_MOBILE_GRAPHICS && !defined(MG_WP81)
     const D2D1_POINT_2U origin = D2D1::Point2U(0, 0);
     const D2D1_RECT_U source = D2D1::RectU(UINT32(in.l), UINT32(in.t), UINT32(in.r), UINT32(in.b));
     if (FAILED(p.bitmap->CopyFromBitmap(&origin, c.views.get(), &source))) {
@@ -4891,6 +4896,37 @@ bool showComposed(Box part, bool fresh) {
 #ifdef MG_WP81
     // Fall back to a fresh fence at handoff if composition fails.
     for (auto& layer : c.layers) layer.fenced = false;
+    // Phone panels are upright. Draw the full picture using the phone
+    // transform, including cropped games and any Android overlay. Never
+    // depend on a flipped buffer containing an earlier frame.
+    if (window.phoneBack && window.phoneFlipped && c.videos.empty()) {
+        const Box all = boxOf(0, 0, c.width, c.height);
+        const Composition::Layer* game = nullptr;
+        for (const auto& layer : c.layers) {
+            if (!layer.frame || layer.rect.empty()) continue;
+            if (game || !layer.rect.covers(all) || (layer.flags & (MEGLER_GL_ABOVE | MEGLER_GL_TRANSLUCENT))) {
+                game = nullptr;
+                break;
+            }
+            game = &layer;
+        }
+        if (game) {
+            if (auto back = window.phoneBack(c.width, c.height)) {
+                bool created = false;
+                auto target = backBitmapFor(c.dev, back, &created);
+                if (target && composeWindow(target.get(), all, window, viewsClearIn(all))) {
+                    c.dc->SetTarget(nullptr);
+                    fenceSamples(c);
+                    c.pending = Box();
+                    s.windowDirect = true;
+                    ++c.straightShown;
+                    window.phoneFlipped();
+                    return true;
+                }
+                if (c.dc) c.dc->SetTarget(nullptr);
+            }
+        }
+    }
 #endif
     if (showStraight(window)) return true;
     if (c.straight) {
@@ -9808,6 +9844,18 @@ void GfxHost::setProfiling(bool on) {
 }
 
 #ifdef MG_WP81
+// On an overlay or resume the UI needs a retained picture again.
+bool GfxHost::phoneRestore() {
+    bool restored = false;
+    guarded("restore phone picture", [&] {
+        Composition& c = composition();
+        std::lock_guard<std::mutex> lock(c.mutex);
+        if (c.dev && c.dev == gpuDev() && c.haveViews)
+            restored = showComposed(boxOf(0, 0, c.width, c.height), true);
+    });
+    return restored;
+}
+
 // A one-time handoff to CPU composition. Read only the retained Android
 // plane, never the window (which would include the previous game frame).
 bool GfxHost::phoneViews(void* pixels, int w, int h) {

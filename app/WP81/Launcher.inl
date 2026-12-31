@@ -32,7 +32,8 @@
         ui.dirty = true;
         start(Scanning, Catalog::scan);
     }
-    void launch(size_t i, State next = Inspecting, bool safeStart = false) {
+    bool sharePictures = false;
+    void launch(size_t i, State next = Inspecting, bool safeStart = false, bool microphone = false, bool pictures = false) {
         if (i >= catalog.items.size() || state != Ready || tileOp) return;
         selected = i;
         session->tile=catalog.items[i].id;
@@ -41,6 +42,9 @@
         session->apk = utf8(catalog.items[i].path);
         session->report = {};
         session->safeStart = safeStart;
+        session->allowMic = microphone;
+        session->allowPictures = pictures;
+        sharePictures = false;
         start(next, Session::inspect);
     }
     static bool validPackage(const wstring& name) {
@@ -87,6 +91,7 @@
     }
     void menu(size_t i) {
         selected = i;
+        sharePictures = false;
         details = true;
         confirming = pinned = false;
         message.clear();

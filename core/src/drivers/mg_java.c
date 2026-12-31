@@ -35,6 +35,7 @@
 #include "../mg_core.h"
 #ifdef MG_WP81
 #include "../dvm/mg_wp81_start.h"
+#include "../../include/megler_wp81_graphics.h"
 #endif
 #include "../ld/mg_ld.h"
 #include "../ndk/mg_audio.h"
@@ -3955,7 +3956,8 @@ static MG_HOSTCB void hot_main(void *arg)
         /* A cache snapshot copies compiled methods and writes both files.
            Prefer a pause in drawing, with a deadline for games and video.
            Explicit suspension and exit saves are independent of this. */
-        if (cache_due && (now - last_frame >= 350000000ull || now - cache_due >= 20000000000ull)) {
+        if (cache_due && ((now - last_frame >= 350000000ull && !mg_wp81_gl_recent()) ||
+                          now - cache_due >= 60000000000ull)) {
             cache_due = 0;
             mg_dvm_jit_cache_tick();
         }

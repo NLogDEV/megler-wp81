@@ -910,7 +910,13 @@ static bool write_whole(const char *path, const u8 *b, size_t n)
     bool ok = f != NULL;
     size_t done = 0;
     while (ok && done < n) {
-        i64 put = mg_file_write(f, b + done, n - done, &err);
+        size_t chunk = n - done;
+#ifdef MG_WP81
+        // Bound each synchronous write while keeping the atomic final rename.
+        if (chunk > 256 * 1024) chunk = 256 * 1024;
+        if (done) mg_sleep_ns(1000000ull);
+#endif
+        i64 put = mg_file_write(f, b + done, chunk, &err);
         if (put <= 0) ok = false;
         else done += (size_t)put;
     }
