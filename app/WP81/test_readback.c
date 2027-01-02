@@ -200,7 +200,44 @@ static void test_ring(void) {
     puts("Shared producer rotation, query recovery, device loss, bind rollback and memory fallback passed");
 }
 
+void *mg_alloc(size_t size) { return calloc(1, size); }
+
+static void test_overlay(void) {
+    C.width = 9;
+    C.height = 4;
+    compose_here();
+    u32 src[4][10] = {0}, colors[2] = {0xff010203, 0xff112233};
+    u8 rows[4];
+    layer l = {.w = 9, .h = 4, .frame = (u8 *)colors, .fw = 2, .fh = 1,
+               .bgra = true, .rows = rows, .rows_valid = true};
+    src[0][9] = 1; // padding must not trigger a full allocation
+    store_views(src, sizeof(src[0]), 0, 0, 9, 4);
+    assert(C.out && !C.views);
+    classify(&l, 0, 4);
+    compose(&l, 0, 0, 9, 4);
+    u32 *out = (u32 *)C.out;
+    for (int i = 0; i < 36; ++i) assert(out[i] == colors[(i % 9) * 2 / 9]);
+    copy_views(2, 1, 4, 2);
+    assert(!out[11] && !out[12] && out[10] == colors[0]);
+    // The first partial Android update must survive on exactly one row.
+    src[1][7] = 0xffabcdef;
+    store_views(src, sizeof(src[0]), 7, 1, 8, 2);
+    assert(C.views);
+    classify(&l, 1, 2);
+    compose(&l, 0, 0, 9, 4);
+    for (int i = 0; i < 36; ++i)
+        assert(out[i] == (i == 16 ? src[1][7] : colors[(i % 9) * 2 / 9]));
+    window_resized(768, 1280);
+    assert(!C.views && C.out);
+    window_resized(480, 800);
+    assert(!C.views && C.out);
+    free(C.out);
+    C.out = NULL;
+    puts("Lazy overlay, padded damage, repeated scaled rows and window resize passed");
+}
+
 int main(void) {
+    test_overlay();
     i32 w = 768, h = 1280;
     phone_render_size(&w, &h);
     assert(w == 768 && h == 1280);

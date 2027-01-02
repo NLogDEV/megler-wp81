@@ -771,6 +771,17 @@ void mg_dvm_intrinsics_start(void)
     if (hash && hash->slot < s->nslots) g_string_hash_slot = hash->slot;
     mark_intrinsic("java/lang/String", "charAt", "(I)C", false, INTR_STRING_CHARAT);
 #ifdef MG_WP81
+    mark_intrinsic("java/lang/String", "indexOf", "(Ljava/lang/String;)I", false, INTR_FIND_STRING);
+    mark_intrinsic("java/lang/String", "indexOf", "(Ljava/lang/String;I)I", false, INTR_FIND_STRING_FROM);
+    // Only integral primitives have Java equality identical to bitwise
+    // equality. Leave float, double, references and ranged forms in Java.
+    mark_intrinsic("java/util/Arrays", "equals", "([B[B)Z", true, INTR_ARRAY_EQUALS);
+    mark_intrinsic("java/util/Arrays", "equals", "([C[C)Z", true, INTR_ARRAY_EQUALS);
+    mark_intrinsic("java/util/Arrays", "equals", "([I[I)Z", true, INTR_ARRAY_EQUALS);
+    mark_intrinsic("java/util/Arrays", "equals", "([J[J)Z", true, INTR_ARRAY_EQUALS);
+    mark_intrinsic("java/util/Arrays", "fill", "([BB)V", true, INTR_ARRAY_FILL);
+    mark_intrinsic("java/util/Arrays", "fill", "([CC)V", true, INTR_ARRAY_FILL);
+    mark_intrinsic("java/util/Arrays", "fill", "([II)V", true, INTR_ARRAY_FILL);
     mark_intrinsic("java/lang/String", "indexOf", "(I)I", false, INTR_INDEX_OF);
     mark_intrinsic("java/lang/String", "indexOf", "(II)I", false, INTR_INDEX_OF_FROM);
     mark_intrinsic("java/lang/String", "startsWith", "(Ljava/lang/String;)Z", false, INTR_STARTS_WITH);
@@ -898,6 +909,41 @@ static bool intrinsic(mg_dvm_thread *t, u8 id, const mg_dvm_reg *a, mg_jvalue *r
         r->i = s->u.str.u16[(u32)a[1]];
         return true;
 #ifdef MG_WP81
+    case INTR_ARRAY_EQUALS: {
+        const mg_jobj *other = (mg_jobj *)a[1];
+        if (s == other) { r->i = 1; return true; }
+        if (!s || !other) return true; // r was zeroed above
+        if (s->kind != MG_J_PRIM_ARRAY || other->kind != MG_J_PRIM_ARRAY ||
+            s->u.arr.etype != other->u.arr.etype || s->u.arr.esz != other->u.arr.esz) return false;
+        r->i = s->u.arr.len == other->u.arr.len && (!s->u.arr.len ||
+               !memcmp(s->u.arr.data, other->u.arr.data, (size_t)s->u.arr.len * s->u.arr.esz));
+        return true;
+    }
+    case INTR_ARRAY_FILL: {
+        if (!s || s->kind != MG_J_PRIM_ARRAY) return false;
+        u32 len = s->u.arr.len, value = (u32)a[1];
+        if (!len) return true;
+        if (s->u.arr.etype == 'B') memset(s->u.arr.data, (u8)value, len);
+        else if (s->u.arr.etype == 'C') {
+            u16 *dst = (u16 *)s->u.arr.data;
+            for (u32 i = 0; i < len; ++i) dst[i] = (u16)value;
+        } else if (s->u.arr.etype == 'I') {
+            u32 *dst = (u32 *)s->u.arr.data;
+            for (u32 i = 0; i < len; ++i) dst[i] = value;
+        } else return false;
+        return true;
+    }
+    case INTR_FIND_STRING:
+    case INTR_FIND_STRING_FROM: {
+        mg_jobj *part = (mg_jobj *)a[1];
+        if (!part || mg_dvm_class_of(part) != mg_dvm_class_of(s)) return false;
+        // Avoid holding a GC safepoint for a pathological repeated prefix.
+        // Long patterns can use the interruptible Java implementation.
+        if (part->u.str.len16 > 256) return false;
+        r->i = dvm_find_text(s->u.str.u16, s->u.str.len16, part->u.str.u16, part->u.str.len16,
+                             id == INTR_FIND_STRING ? 0 : (i32)(u32)a[2]);
+        return true;
+    }
     case INTR_INDEX_OF:
     case INTR_INDEX_OF_FROM:
         r->i = dvm_index_of(s->u.str.u16, s->u.str.len16, (i32)(u32)a[1], id == INTR_INDEX_OF ? 0 : (i32)(u32)a[2]);

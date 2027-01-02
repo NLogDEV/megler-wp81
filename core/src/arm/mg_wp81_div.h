@@ -1,6 +1,6 @@
 #ifndef MG_WP81_DIV_H
 #define MG_WP81_DIV_H
-#include "../mg_base.h"
+#include "mg_wp81_scan.h"
 
 /* libgcc's A32 division routines call shift helpers and save registers,
  * so the leaf translator cannot handle them. Match executable code even
@@ -99,6 +99,23 @@ static inline unsigned wp_div_patch(u8 *seg, size_t size, const u32 target[WP_DI
 {
     unsigned mask=0;
     for (size_t i=(0u-(uintptr_t)seg)&3u; i<size && size-i>=60; i+=4) {
+#if defined(__ARM_NEON) || defined(_M_ARM)
+        /* Bits common to every first word in wp_div_kind_at. Only the
+           exact decoder may match a helper. Check 16 words per branch
+           on the large, mostly Thumb, WebView and game text segments. */
+        if (size-i >= 64) {
+            const uint32x4_t mask=vdupq_n_u32(0xf1811f02), key=vdupq_n_u32(0xe1010000);
+            uint32x4_t hit=vdupq_n_u32(0);
+            for (unsigned j=0;j<64;j+=16) {
+                uint32x4_t x=vreinterpretq_u32_u8(vld1q_u8(seg+i+j));
+                hit=vorrq_u32(hit,vceqq_u32(vandq_u32(x,mask),key));
+            }
+            if (!vget_lane_u64(vreinterpret_u64_u32(vorr_u32(vget_low_u32(hit),vget_high_u32(hit))),0)) {
+                i+=60;
+                continue;
+            }
+        }
+#endif
         /* Every supported helper begins with unconditional ARM code. */
         if ((seg[i+3] & 0xf0) != 0xe0) continue;
         int kind=wp_div_kind_at(seg+i,size-i);

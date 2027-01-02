@@ -42,11 +42,11 @@ The fork reuses three hosts from [app/Megler/player](../app/Megler/player). The 
 
 ## Upstream changes
 
-Test build 0.2.0.25 includes selected changes reviewed through [Megler 0.1.0.1064](https://github.com/Computershik73/megler-w10m/commit/a254e0e99). The packaged Android runtime stays at 0.1.0.957. Newer ART, process and video recording features require host APIs or framework changes outside this port.
+Test build 0.2.0.26 includes selected changes reviewed through [Megler 0.1.0.1064](https://github.com/Computershik73/megler-w10m/commit/a254e0e99). The packaged Android runtime stays at 0.1.0.957. Newer ART, process and video recording features require host APIs or framework changes outside this port.
 
 | Change | WP8.1 status |
 | --- | --- |
-| [Clipboard](https://github.com/Computershik73/megler-w10m/commit/a021a541e) | Adapted clip snapshots and listeners to the pinned DEX. WinRT uses a RichEditBox text range for outbound copy. |
+| [Clipboard](https://github.com/Computershik73/megler-w10m/commit/a021a541e) | Adapted clip snapshots and listeners to the pinned DEX. Outbound copy tries the WinRT clipboard, then a RichEditBox text range on Phone 8.1. |
 | [Video memory](https://github.com/Computershik73/megler-w10m/commit/dd00d6f8f) and [GPU readback](https://github.com/Computershik73/megler-w10m/commit/c9e958649) | Refuse oversized frame allocations gracefully and return staging bitmaps after readback. |
 | [TextureView](https://github.com/Computershik73/megler-w10m/commit/ab432126c) and [startup input](https://github.com/Computershik73/megler-w10m/commit/b62c0314f) | Avoid premature redraw callbacks and discard touches before the first app frame. |
 | [Path growth](https://github.com/Computershik73/megler-w10m/commit/7a71418e) and [paint](https://github.com/Computershik73/megler-w10m/commit/bd8a5f73) | Allocate space for the entire appended path. Honor zero-width fills and zero-size text. |

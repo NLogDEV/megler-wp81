@@ -665,6 +665,7 @@ typedef struct gl_ctx {
 #ifdef MG_WP81
     bool es2_pack, nv_fence;
 #endif
+    mg_egl_pack_caps pack_caps;
     i32 bgra;                          /* frames read back as B, G, R, A: 1 yes, 0 no, -1 not asked yet */
 } gl_ctx;
 
@@ -963,15 +964,13 @@ const megler_gfx_host *mg_java_gl_shell(void) { return g_shell; }
 static i32 max_i(i32 a, i32 b) { return a > b ? a : b; }
 static i32 min_i(i32 a, i32 b) { return a < b ? a : b; }
 
-/* With the lock held: the views' picture and the composed one, for composing here; once. */
+/* With the lock held. A missing view plane means every pixel is zero.
+ * Games without Android overlays only need the output buffer. */
 static void compose_here(void)
 {
     size_t n = (size_t)C.width * (size_t)C.height * 4;
-    if (C.views || !n) return;
-    C.views = (u8 *)mg_alloc(n);
+    if (C.out || !n) return;
     C.out = (u8 *)mg_alloc(n);
-    memset(C.views, 0, n);
-    memset(C.out, 0, n);
 }
 
 /*
@@ -1093,7 +1092,11 @@ static void copy_views(i32 x0, i32 y0, i32 x1, i32 y1)
     y0 = max_i(y0, 0);
     x1 = min_i(x1, C.width);
     y1 = min_i(y1, C.height);
-    for (r = y0; r < y1 && x0 < x1; r++) memcpy(C.out + (size_t)r * stride + (size_t)x0 * 4, C.views + (size_t)r * stride + (size_t)x0 * 4, (size_t)(x1 - x0) * 4);
+    for (r = y0; r < y1 && x0 < x1; r++) {
+        size_t offset = (size_t)r * stride + (size_t)x0 * 4;
+        if (C.views) memcpy(C.out + offset, C.views + offset, (size_t)(x1 - x0) * 4);
+        else memset(C.out + offset, 0, (size_t)(x1 - x0) * 4);
+    }
 }
 
 /* Hands the composed picture to the shell, of which [x0, x1) x [y0, y1) changed. The first time, all of it. */
@@ -1140,8 +1143,8 @@ static void classify(layer *l, i32 top, i32 bottom)
     top = max_i(top, max_i(l->y, 0));
     bottom = min_i(bottom, min_i(l->y + l->h, C.height));
     for (i32 r = top; r < bottom; r++) {
-        const u8 *row = C.views + (size_t)r * C.width * 4;
-        l->rows[r - l->y] = x1 <= x0 ? ROW_COVERED : row_kind(row + (size_t)x0 * 4, x1 - x0);
+        l->rows[r - l->y] = x1 <= x0 ? ROW_COVERED : !C.views ? ROW_HOLE :
+            row_kind(C.views + ((size_t)r * C.width + x0) * 4, x1 - x0);
     }
 }
 
@@ -1212,7 +1215,7 @@ static void compose(layer *l, i32 x0, i32 y0, i32 x1, i32 y1)
 {
     size_t stride = (size_t)C.width * 4, frow = (size_t)l->fw * 4;
     bool same = l->fw == l->w, bgra = l->bgra;
-    i32 r, col;
+    i32 r, col, last_hole = -1;
     x0 = max_i(max_i(x0, l->x), 0);
     y0 = max_i(max_i(y0, l->y), 0);
     x1 = min_i(min_i(x1, l->x + l->w), C.width);
@@ -1223,17 +1226,21 @@ static void compose(layer *l, i32 x0, i32 y0, i32 x1, i32 y1)
         i32 lr = r - l->y, fr = l->fh - 1 - (l->fh == l->h ? lr : (i32)((i64)lr * l->fh / l->h));
         const u8 *g = l->frame + (size_t)fr * frow;
         u8 *o = C.out + (size_t)r * stride;
-        const u8 *v = C.views + (size_t)r * stride;
-        u8 kind = l->rows_valid ? l->rows[lr] : (u8)ROW_MIXED;
+        const u8 *v = C.views ? C.views + (size_t)r * stride : NULL;
+        u8 kind = !v ? (u8)ROW_HOLE : l->rows_valid ? l->rows[lr] : (u8)ROW_MIXED;
+        i32 previous_hole = last_hole;
+        last_hole = kind == ROW_HOLE ? fr : -1;
         if (kind == ROW_COVERED) continue;      /* the composed picture has the views' row there already */
         if (kind == ROW_HOLE && (same || columns)) {
             u8 *dst = o + (size_t)x0 * 4;
-            if (same && bgra) memcpy(dst, g + (size_t)(x0 - l->x) * 4, (size_t)(x1 - x0) * 4);
+            /* Only repeat a row drawn in this pass without any overlay. */
+            if (columns && fr == previous_hole) memcpy(dst, dst - stride, (size_t)(x1 - x0) * 4);
+            else if (same && bgra) memcpy(dst, g + (size_t)(x0 - l->x) * 4, (size_t)(x1 - x0) * 4);
             else opaque_row(dst, g, x0 - l->x, x1 - x0, bgra, columns);
             continue;
         }
         for (col = x0; col < x1; col++) {
-            const u8 *gp = g + (size_t)source_x(l, columns, col - l->x) * 4, *vp = v + (size_t)col * 4;
+            const u8 *gp = g + (size_t)source_x(l, columns, col - l->x) * 4, *vp = v ? v + (size_t)col * 4 : NULL;
             u8 *op = o + (size_t)col * 4;
             u32 a = kind == ROW_HOLE ? 0 : vp[3], left = 255 - a;
             u32 b = bgra ? gp[0] : gp[2], gg = gp[1], rr = bgra ? gp[2] : gp[0];
@@ -1540,7 +1547,7 @@ static void window_resized(i32 width, i32 height)
     C.height = height;
     for (i = 0; i < MAX_LAYERS; i++) C.layers[i].rows_valid = false;
     C.have_views = C.shown_whole = false;
-    if (C.views) {
+    if (C.out) {
         free(C.views);
         free(C.out);
         C.views = C.out = NULL;
@@ -1548,10 +1555,39 @@ static void window_resized(i32 width, i32 height)
     }
 }
 
+/* Check all channels so even transparent RGB values round-trip exactly. */
+static bool blank_pixels(const u8 *p, size_t bytes)
+{
+#if defined(__ARM_NEON) || defined(_M_ARM)
+    while (bytes >= 32) {
+        uint8x16_t bits = vorrq_u8(vld1q_u8(p), vld1q_u8(p + 16));
+        if (vget_lane_u64(vreinterpret_u64_u8(vorr_u8(vget_low_u8(bits), vget_high_u8(bits))), 0)) return false;
+        p += 32;
+        bytes -= 32;
+    }
+#endif
+    while (bytes--) if (*p++) return false;
+    return true;
+}
+
+static void store_views(const void *pixels, int stride, i32 x0, i32 y0, i32 x1, i32 y1)
+{
+    if (x0 >= x1) return;
+    const size_t bytes = (size_t)(x1 - x0) * 4;
+    for (i32 r = y0; r < y1; ++r) {
+        const u8 *from = (const u8 *)pixels + (size_t)r * stride + (size_t)x0 * 4;
+        size_t offset = ((size_t)r * C.width + x0) * 4;
+        /* mg_alloc zeroes earlier rows and untouched parts of a partial update. */
+        if (!C.views && !blank_pixels(from, bytes))
+            C.views = (u8 *)mg_alloc((size_t)C.width * C.height * 4);
+        if (C.views) memcpy(C.views + offset, from, bytes);
+        memcpy(C.out + offset, from, bytes);
+    }
+}
+
 bool mg_java_gl_views(const void *pixels, int width, int height, int stride, const i32 part[4])
 {
-    i32 x0 = 0, y0 = 0, x1 = width, y1 = height, r, sx0, sy0, sx1, sy1;
-    size_t line = (size_t)width * 4;
+    i32 x0 = 0, y0 = 0, x1 = width, y1 = height, sx0, sy0, sx1, sy1;
     int i;
     char probe[600];
     probe[0] = 0;
@@ -1569,11 +1605,7 @@ bool mg_java_gl_views(const void *pixels, int width, int height, int stride, con
         x1 = min_i(part[2], width);
         y1 = min_i(part[3], height);
     }
-    for (r = y0; r < y1 && x0 < x1; r++) {
-        const u8 *from = (const u8 *)pixels + (size_t)r * (size_t)stride + (size_t)x0 * 4;
-        memcpy(C.views + (size_t)r * line + (size_t)x0 * 4, from, (size_t)(x1 - x0) * 4);
-        memcpy(C.out + (size_t)r * line + (size_t)x0 * 4, from, (size_t)(x1 - x0) * 4);
-    }
+    store_views(pixels, stride, x0, y0, x1, y1);
     C.have_views = true;
     C.views_empty = false;
     sx0 = x0;
@@ -1972,8 +2004,6 @@ static read_result read_back(gl_surf *s, gl_ctx *x, read_request request)
     fn_bind bind_fb = FN(fn_bind, F_BIND_FRAMEBUFFER, "glBindFramebuffer"), bind_buffer = FN(fn_bind, F_BIND_BUFFER, "glBindBuffer");
     fn_pixel_storei store = FN(fn_pixel_storei, F_PIXEL_STOREI, "glPixelStorei");
     fn_read_pixels read = FN(fn_read_pixels, F_READ_PIXELS, "glReadPixels");
-    fn_get_string string = FN(fn_get_string, F_GET_STRING, "glGetString");
-    const char *ext = string ? (const char *)string(GL_EXTENSIONS) : NULL;
     mg_egl_readback_pack pack;
     i32 fb = 0;
     u32 fb_target = x->version >= 3 ? GL_READ_FRAMEBUFFER : GL_FRAMEBUFFER;
@@ -1993,6 +2023,9 @@ static read_result read_back(gl_surf *s, gl_ctx *x, read_request request)
         if (fb) bind_fb(fb_target, 0);
     }
     if (x->bgra < 0) {
+        fn_get_string string = FN(fn_get_string, F_GET_STRING, "glGetString");
+        const char *ext = string ? (const char *)string(GL_EXTENSIONS) : NULL;
+        x->pack_caps = mg_egl_pack_capabilities(x->version >= 3, ext);
 #ifdef MG_WP81
         x->nv_fence = ext && strstr(ext, "GL_NV_fence");
         x->es2_pack = x->version == 2 && mg_egl_es2_pack_buffers(ext);
@@ -2001,7 +2034,7 @@ static read_result read_back(gl_surf *s, gl_ctx *x, read_request request)
         x->bgra = ext && strstr(ext, "GL_EXT_read_format_bgra") ? 1 : 0;
 #endif
     }
-    if (mg_egl_readback_pack_begin(&pack, x->version >= 3, ext, get, store, bind_buffer)) {
+    if (mg_egl_readback_pack_begin(&pack, x->pack_caps, get, store, bind_buffer)) {
 #ifdef MG_WP81
         if (x->es2_pack && s->pbo_ctx == x && !s->pbo_disabled && request != READ_CURRENT)
             result = es2_readback(s, x, request, read, bind_buffer, need);
@@ -2063,7 +2096,7 @@ static bool read_back_current(gl_surf *s, gl_ctx *x, bool allow_async, bool forc
             return false;
         }
     }
-    if (!mg_egl_readback_pack_begin(&pack, x->version >= 3, extensions, get, store, bind_buffer)) {
+    if (!mg_egl_readback_pack_begin(&pack, mg_egl_pack_capabilities(x->version >= 3, extensions), get, store, bind_buffer)) {
         if (fb) bind_fb(fb_target, (u32)fb);
         t_error = EGL_BAD_MATCH;
         return false;
@@ -2572,10 +2605,14 @@ static bool try_local_composition(gl_surf *s, gl_ctx *x, layer *l)
 
     /* The app may never draw its overlay again. Keep the GPU path unless
        the exact view plane is available and a trial blend is cheaper. */
-    C.views = (u8 *)malloc(size);
     C.out = (u8 *)malloc(size);
-    if (C.views && C.out && phone_views(C.views, C.width, C.height)) {
-        memcpy(C.out, C.views, size);
+    if (!C.out || !phone_views(C.out, C.width, C.height)) goto failed;
+    if (!blank_pixels(C.out, size)) {
+        C.views = (u8 *)malloc(size);
+        if (!C.views) goto failed;
+        memcpy(C.views, C.out, size);
+    }
+    {
         classify(l, 0, C.height);
         layer trial = *l;
         trial.rows_valid = true;
@@ -2596,6 +2633,7 @@ static bool try_local_composition(gl_surf *s, gl_ctx *x, layer *l)
             return true;
         }
     }
+failed:
     free(C.views);
     free(C.out);
     C.views = C.out = NULL;

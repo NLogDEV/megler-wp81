@@ -27,7 +27,7 @@ def read(address):
 
 
 pages = {
-    'Keyboard': 'Dismiss Editor Secret',
+    'Keyboard': 'Dismiss Editor Secret CopyBuffer',
     'Library': 'Apps Demos Empty Add Settings Notice Options Title Subtitle Icon Initial Badge',
     'Options': 'Title Subtitle Open Safe Pin Cache Data Remove Notice Back',
     'Settings': 'Resolver Logging Adaptive Native Limit Notice Back',
@@ -61,7 +61,7 @@ if len(sys.argv) > 3:
         'IApplicationView2': 'get_VisibleBounds',
         'ITextBox': 'Select add_TextChanged put_InputScope',
         'IRichEditBox': 'get_Document',
-        'ITextDocument': 'GetRange',
+        'ITextDocument': 'SetText GetRange',
         'ITextRange': 'SetText Copy',
         'IPasswordBox': 'add_PasswordChanged',
         'IKnownFoldersStatics': 'get_PicturesLibrary',
@@ -457,28 +457,48 @@ box, doc, selection, table, source = [stop+i for i in (0x23000, 0x23200, 0x23400
 for obj in (box, doc, selection):
     words(obj, table)
 exported = []
-def set_range(obj, options, value, _):
-    assert obj == selection and options == 0
-    exported.append(bytes(cpu.mem_read(value, len(raw))))
+def set_doc(obj, options, value, _):
+    assert obj == doc and options == 0
+    exported.append(bytes(cpu.mem_read(value, len(raw))) if value else 'clear')
     return 0
+
+def get_range(obj, start, end, out):
+    assert obj == doc and start == 0 and end == selected
+    words(out, selection)
+
 def activate(name, dst, *_):
-    expected = 'Windows.UI.Xaml.Controls.RichEditBox'.encode('utf-16-le') + b'\0\0'
+    expected = 'Windows.ApplicationModel.DataTransfer.DataPackage'.encode('utf-16-le') + b'\0\0'
     assert cpu.mem_read(name, len(expected)) == expected
     return words(dst, box)
+
+def factory(name, iid, dst, _):
+    expected = 'Windows.ApplicationModel.DataTransfer.Clipboard'.encode('utf-16-le') + b'\0\0'
+    assert cpu.mem_read(name, len(expected)) == expected
+    if not modern: return 0x80040154
+    return words(dst, doc)
+
 mock('WindowsCreateString', 0x24000, lambda src, size, dst, _: words(dst, src))
 mock('RoActivateInstance', 0x24100, activate)
+mock('RoGetActivationFactory', 0x24800, factory)
 words(table, hook(stop+0x24200, lambda obj, iid, out, _: words(out, box)))
 words(table+2*4, hook(stop+0x24300, lambda *_: 1))
 words(table+18*4, hook(stop+0x24400, lambda obj, out, *_: words(out, doc)))
-words(table+23*4, hook(stop+0x24500, lambda obj, start, end, out: words(out, selection)))
-words(table+55*4, hook(stop+0x24600, set_range))
+words(table+23*4, hook(stop+0x24500, get_range))
+words(table+31*4, hook(stop+0x24600, set_doc))
 words(table+29*4, hook(stop+0x24700, lambda obj, *_: exported.append(obj)))
-raw = 'Chào 🌎'.encode('utf-16-le')
-cpu.mem_write(source, raw + b'\0\0')
-words(source+16, len(raw)//2, 7)
-assert not call('?copyToPhone@Keyboard@phone', source)
-assert exported == [raw, selection]
-print('ARM phone clipboard sent Unicode to the WinRT text range and invoked Copy')
+words(table+16*4, hook(stop+0x24900, lambda obj, s, *_: exported.append(bytes(cpu.mem_read(s, len(raw))))))
+words(table+7*4, hook(stop+0x24a00, lambda obj, data, *_: exported.append(data)))
+words(table+8*4, hook(stop+0x24b00, lambda *_: exported.append('flush')))
+for modern in (False, True):
+    for content in ('Chào 🌎', 'a\r\nb'):
+        raw = content.encode('utf-16-le')
+        selected = len(raw)//2 - content.count('\r\n')
+        cpu.mem_write(source, raw + b'\0\0')
+        words(source+16, len(raw)//2, 7)
+        exported.clear()
+        assert not call('?copyToPhone@Keyboard@phone', source, box)
+        assert exported == ([raw, box, 'flush'] if modern else [raw, selection, 'clear']), exported
+print('ARM Unicode clipboard via WinRT DataPackage and attached Phone 8.1 XAML range passed')
 
 # The splitdex workaround must never override an APK's higher minimum.
 hook(symbol('mg_flag'), lambda *_: 0)

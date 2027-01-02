@@ -60,16 +60,21 @@ build/wp81/test_start
 gcc -O2 -ffunction-sections -fdata-sections -Wl,--gc-sections app/WP81/test_readback.c -o build/wp81/test_readback
 build/wp81/test_readback
 python -m pip install unicorn pefile
-for test in runtime start_runtime launcher division dns_runtime 420o video_pool; do
+gcc -O2 app/WP81/test_strings.c -o build/wp81/test_strings
+build/wp81/test_strings
+python app/WP81/test_translate.py
+for test in runtime start_runtime launcher division dns_runtime 420o video_pool retry_runtime; do
   python "app/WP81/test_$test.py" build/wp81/Megler_WP81_ARM.appx build/wp81/Megler.map || exit 1
 done
 ```
+
+The display and readback tests check scaling, delayed release of scratch memory, partial overlays and GPU recovery. On a phone, try a game both fullscreen and below the status bar. Open and dismiss an overlay, then rotate and check touch alignment. The offline tests cannot measure frame pacing on the phone.
 
 The launcher test runs compiled ARM code with simulated WinRT and DXGI objects. It checks delayed presentation, UI handoff, GPU failure and separate counts for produced and submitted frames. To check control availability as well, install `dnfile` and pass a phone’s `Windows.WinMD` as its third argument. On a device, check cold launch, row recycling, Start tiles, file picker return, hardware Back, resume and a rotating game.
 
 For [library and microphone access](WP81.md#pictures-and-microphone), open a nested album with over 64 entries from a normal launch and a Start tile. Verify that originals open read-only and Camera Roll appears once in an in-app gallery. Use a recording test app to check denial, a later grant, suspension and a fresh session.
 
-In a text-field test app, try a phone number, a password, Vietnamese suggestions, emoji, Backspace and Enter. Long-press a word, drag and copy it. Paste into another Android field, then try a phone app to check the WinRT copy command. Check the top of the screen with the status bar shown and hidden. Repeat with the keyboard open and check that the focused field stays visible.
+In a text-field test app, try a phone number, a password, Vietnamese suggestions, emoji, Backspace and Enter. Long-press a word, drag and copy it. Paste into another Android field, then into a phone app. Check that both receive the selection without an extra newline. Check the top of the screen with the status bar shown and hidden. Repeat with the keyboard open and check that the focused field stays visible.
 
 ## Framework overlays
 

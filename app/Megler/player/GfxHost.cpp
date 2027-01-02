@@ -4904,22 +4904,30 @@ bool showComposed(Box part, bool fresh) {
     // Phone panels are upright. Draw the full picture using the phone
     // transform, including cropped games and any Android overlay. Never
     // depend on a flipped buffer containing an earlier frame.
+    bool clearGame = false;
     if (window.phoneBack && window.phoneFlipped && c.videos.empty()) {
         const Box all = boxOf(0, 0, c.width, c.height);
         const Composition::Layer* game = nullptr;
         for (const auto& layer : c.layers) {
             if (!layer.frame || layer.rect.empty()) continue;
-            if (game || !layer.rect.covers(all) || (layer.flags & (MEGLER_GL_ABOVE | MEGLER_GL_TRANSLUCENT))) {
+            if (game || (layer.flags & (MEGLER_GL_ABOVE | MEGLER_GL_TRANSLUCENT))) {
                 game = nullptr;
                 break;
             }
             game = &layer;
         }
         if (game) {
+            // A status bar can leave a strip of views outside the game.
+            // Always draw that strip on a new back buffer. Only skip the
+            // overlay inside the layer for a verified clear view version.
+            Box in = game->rect;
+            in.intersect(all);
+            clearGame = c.clear && c.clearVersion == c.viewsVersion && sameBox(c.clearRect, in);
             if (auto back = window.phoneBack(c.width, c.height)) {
+                clearGame = !in.empty() && viewsClearIn(in);
                 bool created = false;
                 auto target = backBitmapFor(c.dev, back, &created);
-                if (target && composeWindow(target.get(), all, window, viewsClearIn(all))) {
+                if (target && composeWindow(target.get(), all, window, clearGame)) {
                     c.dc->SetTarget(nullptr);
                     fenceSamples(c);
                     c.pending = Box();
@@ -4966,9 +4974,11 @@ bool showComposed(Box part, bool fresh) {
     }
     part.include(c.pending);
     c.pending = Box();
-    if (!composeWindow(onto.get(), part, window)) return false;
 #ifdef MG_WP81
+    if (!composeWindow(onto.get(), part, window, clearGame)) return false;
     fenceSamples(c);
+#else
+    if (!composeWindow(onto.get(), part, window)) return false;
 #endif
 #if MG_MOBILE_GRAPHICS
     window.show(window.user);

@@ -114,7 +114,29 @@ static void inputTest() {
     checkEdit(emoji, {L' ', wchar_t(0xd83d), wchar_t(0xde03)}, 1, 1);
 }
 
+static void scalingTest() {
+    FrameScaler scaler;
+    std::mt19937 rng(26);
+    for (int i = 0; i < 50; ++i) {
+        int w = 17 + i % 3, h = 13 + i % 5;
+        int width = i % 4 == 0 ? w : 27 - i % 16, height = 11 + i % 23;
+        std::vector<unsigned char> src(w * h * 4);
+        for (auto& byte : src) byte = (unsigned char)rng();
+        auto dst = scaler.scale(src.data(), w, h, width, height);
+        for (int y = 0; y < height; ++y)
+            for (int x = 0; x < width; ++x)
+                assert(!std::memcmp(dst + (y * width + x) * 4,
+                    src.data() + (y * h / height * w + x * w / width) * 4, 4));
+    }
+    unsigned char pixel[4] = {};
+    scaler.scale(pixel, 1, 1, 768, 1280);
+    for (int i = 0; i < 59; ++i) assert(scaler.scale(pixel, 1, 1, 1, 1) == pixel);
+    assert(!scaler.pixels.empty());
+    assert(scaler.scale(pixel, 1, 1, 1, 1) == pixel && !scaler.pixels.capacity());
+    assert(!scaler.columns.capacity());
+}
 int main() {
+    scalingTest();
     inputTest();
     FrameCounts sample;
     sample.accepted(1);

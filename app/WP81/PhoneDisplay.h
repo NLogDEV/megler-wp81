@@ -1,5 +1,6 @@
 #pragma once
 #include <cstring>
+#include <vector>
 #include "megler.h"
 
 namespace phone {
@@ -136,6 +137,47 @@ inline void copyArea(unsigned char* dst, const unsigned char* src, int w, int h,
 inline void copyFrame(unsigned char* dst, const unsigned char* src, int w, int h, int stride, int turn) {
     copyArea(dst,src,w,h,stride,turn,{0,0,w,h});
 }
+
+// CPU display fallback. Reuse the horizontal mapping and expand each
+// source row just once, including at fractional phone scale factors.
+struct FrameScaler {
+    std::vector<unsigned char> pixels;
+    std::vector<int> columns;
+    int sourceWidth = 0;
+    int nativeFrames = 0;
+
+    void release() {
+        std::vector<unsigned char>().swap(pixels);
+        std::vector<int>().swap(columns);
+        nativeFrames = 0;
+    }
+
+    const unsigned char* scale(const unsigned char* src, int w, int h, int width, int height) {
+        if (w == width && h == height) {
+            if (!pixels.empty() && ++nativeFrames == 60) release();
+            return src;
+        }
+        nativeFrames = 0;
+        const size_t pitch = size_t(width) * 4;
+        pixels.resize(pitch * height);
+        if (sourceWidth != w || columns.size() != size_t(width)) {
+            sourceWidth = w;
+            columns.resize(width);
+            for (int x = 0; x < width; ++x) columns[x] = (x * w / width) * 4;
+        }
+        int previous = -1;
+        for (int y = 0; y < height; ++y) {
+            int sy = y * h / height;
+            auto dst = pixels.data() + y * pitch;
+            auto row = src + size_t(sy) * w * 4;
+            if (w == width) std::memcpy(dst, row, pitch);
+            else if (sy == previous) std::memcpy(dst, dst - pitch, pitch);
+            else for (int x = 0; x < width; ++x) std::memcpy(dst + x * 4, row + columns[x], 4);
+            previous = sy;
+        }
+        return pixels.data();
+    }
+};
 
 struct FrameChanges {
     int width=0, height=0, rotation=0;

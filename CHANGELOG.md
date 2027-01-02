@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Test build 0.2.0.26
+
+- Draw more OpenGL games straight to the phone display, including games below the status bar. Reuse scaled rows and cache readback capabilities per context.
+- Save one full-screen buffer when the CPU compositor starts without an Android overlay. Release the scaling buffer after 60 consecutive native-size uploads.
+- Grow Java class tables in pages, keep class listings temporary and speed up common array operations and text searches.
+- Handle the ARM multiply, stack alignment and branch instructions found in Opera Mini 99.9.2254.3456. The offline ARM test reached the first-run screen.
+- Send plain text to the system clipboard where available. On Phone 8.1, use the Copy command on a text range in the active window.
+
 ### Test build 0.2.0.25
 
 - Show Copy, Cut, Paste and Select All in white on a dark background, with a highlight when pressed.

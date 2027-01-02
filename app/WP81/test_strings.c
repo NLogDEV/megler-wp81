@@ -22,5 +22,11 @@ int main(void)
     assert(dvm_matches_at(text, 8, text, 0, 8));
     assert(!dvm_matches_at(text, 8, text, 0, -1));
     assert(!dvm_matches_at(text, 8, text, 0, INT32_MAX));
+    assert(dvm_find_text(text, 8, text, 3, -9) == 0);
+    assert(dvm_find_text(text, 8, text, 2, 1) == 4);
+    assert(dvm_find_text(text, 8, text+6, 1, 3) == 6);
+    assert(dvm_find_text(text, 8, text, 0, INT32_MAX) == 8);
+    assert(dvm_find_text(text, 8, text, 3, INT32_MAX) == -1);
+    assert(dvm_find_text(text, 2, text, 3, 0) == -1);
     puts("Java string search and prefix/suffix boundary cases passed");
 }

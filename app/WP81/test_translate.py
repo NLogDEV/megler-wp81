@@ -418,6 +418,8 @@ print('WebView VFP, stack fill, NEON through LR and SQLite post-index transfers 
 # Check new encodings against A32 from the same initial state. Include
 # both outcomes of predicated instructions, aliasing, and large offsets.
 cases = [
+    0xe758f017,0xe750f013,0xe751f211,0xe750fa17,0xe752f211,0xe758f037,
+    0xe7581017,0xe75810f7,0x1758f037,0x07581037,0xe75122d1,
     0xe24bd01c,0x124bd010,0xe1a0e00f,0xe1a0e00d,0xe2ac4000,0xe2d12000,0xe2f32000,
     0xe10885ea,0xe10775aa,0xe10775ca,0xe166098a,0xe6af7656,0xe10e7057,0xe10f1000,
     0xe1a01511,0xe1b03c10,0xe0297098,0xe0645496,0xe0804c96,0xe0a13c96,0xe0e10596,0xe0c72998,
@@ -467,6 +469,23 @@ print(len(cases)*6,'additional ARM/Thumb register, memory and vector comparisons
 # Exercise the context helper independently of whether a shorter Thumb
 # encoding exists. Test zero, word-sized and over-wide shifts with carry.
 translator.step.restype=ctypes.c_uint32
+# libom.so+0x72630 and libmini.so+0x3b1fa0 in Opera Mini 99.9.
+for op in (0xe7c3d01f, 0x17c3d01f, 0xe12fff3e, 0x012fff3e):
+    for lr in (0x18000, 0x18003):
+        for z in (0, 1):
+            vals=[rng.getrandbits(32) for _ in range(13)]+[0x38ffc,lr]
+            flags=ctypes.c_uint32((z<<30)|0x10)
+            regs=(ctypes.c_size_t*16)(*vals)
+            u.mem_write(pc,struct.pack('<I',op))
+            u.ctl_remove_cache(pc,pc+4)
+            u.reg_write(UC_ARM_REG_CPSR,flags.value)
+            for r,v in zip(registers,vals): u.reg_write(r,v)
+            u.emu_start(pc,pc+4,count=1)
+            end=translator.step(op,pc,regs,ctypes.byref(flags))
+            cpsr=u.reg_read(UC_ARM_REG_CPSR)
+            assert end==u.reg_read(UC_ARM_REG_PC)|((cpsr>>5)&1)
+            assert flags.value==cpsr&~32 and list(regs[:15])==[u.reg_read(r) for r in registers]
+print('Opera Mini stack alignment and BLX LR passed')
 for i in range(4096):
     k=i%16
     pred=(i//16)%15

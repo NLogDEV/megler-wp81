@@ -29,23 +29,43 @@ struct Keyboard {
         InterlockedExchange(&k.clipPending, k.clip.empty() ? 0 : 1);
         ReleaseSRWLockExclusive(&k.clipLock);
     }
-    static HRESULT copyToPhone(const wstring& value) {
-        // System.Windows.Clipboard is Silverlight-only. The 8.1 WinRT text
-        // range has a Copy command and needs neither focus nor a visible editor.
-        ComPtr<IInspectable> instance;
-        ComPtr<XC::IRichEditBox> box;
-        ComPtr<W::UI::Text::ITextDocument> document;
-        ComPtr<W::UI::Text::ITextRange> range;
+    static HRESULT systemClipboard(HSTRING text) {
+        // The WinRT clipboard is available on newer phones. Resolve the
+        // factory at runtime so the same package still loads on 8.1.
+        namespace Transfer = W::ApplicationModel::DataTransfer;
+        ComPtr<Transfer::IClipboardStatics> clipboard;
+        CHECK(RoGetActivationFactory(HS(L"Windows.ApplicationModel.DataTransfer.Clipboard"),
+                                     IID_PPV_ARGS(&clipboard)));
+        ComPtr<IInspectable> object;
+        ComPtr<Transfer::IDataPackage> data;
+        CHECK(RoActivateInstance(HS(L"Windows.ApplicationModel.DataTransfer.DataPackage"), &object));
+        CHECK(object.As(&data));
+        CHECK(data->SetText(text));
+        CHECK(clipboard->SetContent(data.Get()));
+        clipboard->Flush(); // A successful SetContent already owns the data.
+        return S_OK;
+    }
+
+    static HRESULT copyToPhone(const wstring& value, XC::IRichEditBox* box) {
         HString text;
         CHECK(text.Set(value.c_str(), static_cast<UINT32>(value.size())));
-        CHECK(RoActivateInstance(HS(L"Windows.UI.Xaml.Controls.RichEditBox"), &instance));
-        CHECK(instance.As(&box));
-        CHECK(box->get_Document(&document));
-        CHECK(document->GetRange(0, 0, &range));
-        // SetText leaves the range enclosing the inserted text, excluding
-        // the editor's mandatory trailing paragraph mark.
-        CHECK(range->SetText(W::UI::Text::TextSetOptions_None, text.Get()));
-        return range->Copy();
+        HRESULT hr = systemClipboard(text.Get());
+        if (SUCCEEDED(hr) || !box) return hr;
+
+        // Phone 8.1 exposes Copy on a live XAML text range. Use a separate
+        // editor in the window, without changing keyboard focus or the
+        // user's selection. Explicitly exclude the final paragraph mark.
+        ComPtr<W::UI::Text::ITextDocument> doc;
+        ComPtr<W::UI::Text::ITextRange> range;
+        CHECK(box->get_Document(&doc));
+        CHECK(doc->SetText(W::UI::Text::TextSetOptions_None, text.Get()));
+        INT32 end = static_cast<INT32>(value.size());
+        for (size_t i = 1; i < value.size(); ++i)
+            if (value[i-1] == L'\r' && value[i] == L'\n') --end;
+        hr = doc->GetRange(0, end, &range);
+        if (SUCCEEDED(hr)) hr = range->Copy();
+        doc->SetText(W::UI::Text::TextSetOptions_None, nullptr);
+        return hr;
     }
     void flushClipboard() {
         if (!clipPending) return;
@@ -54,8 +74,16 @@ struct Keyboard {
         value.swap(clip);
         InterlockedExchange(&clipPending, 0);
         ReleaseSRWLockExclusive(&clipLock);
-        if (!value.empty() && FAILED(copyToPhone(value)))
-            logLine(MEGLER_LOG_WARN, "phone: system copy failed, text remains in the Android session", nullptr);
+        if (value.empty()) return;
+        ComPtr<XC::IRichEditBox> box;
+        if (native.ready) native.controls.get(L"CopyBuffer", box);
+        HRESULT hr = copyToPhone(value, box.Get());
+        if (hr != S_OK) {
+            char line[128];
+            snprintf(line, sizeof(line), "phone: clipboard copy returned 0x%08lx, text remains in Android",
+                     static_cast<unsigned long>(hr));
+            logLine(MEGLER_LOG_WARN, line, nullptr);
+        }
     }
     void close(Output& ui, bool byUser) {
         if (!visible) return;

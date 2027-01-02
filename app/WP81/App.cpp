@@ -32,6 +32,7 @@ extern "C" {
 #include "player/PickerFilter.h"
 #include "player/GfxHost.h"
 #include <windows.applicationmodel.core.h>
+#include <windows.applicationmodel.datatransfer.h>
 #include <windows.applicationmodel.activation.h>
 #include <windows.phone.ui.input.h>
 #include <windows.ui.input.h>
@@ -907,7 +908,7 @@ class View final : public RuntimeClass<RuntimeClassFlags<WinRt | InhibitRoOrigin
         ui.target->Clear(D2D1::ColorF(ui.paper()));
         {
             ui.label(L"MEGLER",18,24,15,ui.ink());
-            ui.label(L"0.2.0.25",253,24,14,ui.muted(),90);
+            ui.label(L"0.2.0.26",253,24,14,ui.muted(),90);
             if(modal())drawPrompt();
             else if(active()&&watchdog.seen&&!ui.frames)ui.label(L"Waiting for the app…",18,140,24,ui.ink());
             else if (state == Finished || showingStartup) {

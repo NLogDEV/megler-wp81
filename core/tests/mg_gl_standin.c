@@ -272,6 +272,10 @@ static MG_GLAPI unsigned e_QuerySurfacePointer(void *d, void *surface, int attri
 {
     (void)d;
     if (!surface || (attribute != 0x3200 && attribute != 0x33A2) || !value) return 0;
+    /* The phone probes the handle even when EGL omits the extension. */
+#if MG_MOBILE_GRAPHICS
+    if (attribute == 0x3200 && (no_sharing || getenv("MG_TEST_UPLOAD"))) return 0;
+#endif
     /* (Mesa's pbuffers are shared without one.) */
     if (attribute == 0x33A2 && g_mesa_sharing) return 0;
     *value = attribute == 0x3200 ? surface : (void *)&((sb_surface *)surface)->km;

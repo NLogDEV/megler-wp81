@@ -184,13 +184,19 @@ bool mg_egl_es2_pack_buffers(const char *extensions);
 /* With the read framebuffer selected, whether its implementation-defined format is byte BGRA. */
 bool mg_egl_readback_bgra(bool es2, const char *extensions, void (*get)(u32, i32 *));
 
+/* Capabilities are fixed per context. Pixel store state can change every frame. */
+typedef struct mg_egl_pack_caps {
+    bool subimage, buffers, invert_mesa, reverse_angle;
+} mg_egl_pack_caps;
+mg_egl_pack_caps mg_egl_pack_capabilities(bool es3, const char *extensions);
+
 typedef struct mg_egl_readback_pack {
     i32 alignment, row_length, skip_rows, skip_pixels, buffer;
     i32 invert_mesa, reverse_angle;
 } mg_egl_readback_pack;
 /* Save the app's pixel pack state and select contiguous, bottom-first CPU output.
  * Call finish after reading. A failed begin leaves the state as it was. */
-bool mg_egl_readback_pack_begin(mg_egl_readback_pack *saved, bool es3, const char *extensions,
+bool mg_egl_readback_pack_begin(mg_egl_readback_pack *saved, mg_egl_pack_caps caps,
                                 void (*get)(u32, i32 *), void (*store)(u32, i32), void (*bind)(u32, u32));
 void mg_egl_readback_pack_finish(const mg_egl_readback_pack *saved, void (*store)(u32, i32), void (*bind)(u32, u32));
 bool mg_egl_lost_take_current(void);

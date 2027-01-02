@@ -10,8 +10,8 @@
 namespace phone {
 // Producers share a single latest picture with the current swap chain owner.
 static SRWLOCK lock = SRWLOCK_INIT;
-static std::vector<unsigned char> pending, front, scaled;
-static std::vector<int> from;
+static std::vector<unsigned char> pending, front;
+static FrameScaler scaler;
 static int pw, ph, turn;
 static FrameChanges changes;
 static volatile LONG ready;
@@ -104,7 +104,11 @@ static bool layer(void* user, int index, void* handle, int w, int h) {
 
 static bool uploadLayer(int index, const void* pixels, int w, int h, bool bgra) {
     AcquireSRWLockExclusive(&lock);
+    // A readback upload finishes composition under the same lock as a
+    // shared GL texture. It may use the worker's offered buffer too.
+    inLayer = true;
     bool taken = picture && GfxHost::shared().phoneLayer(index, pixels, w, h, bgra);
+    inLayer = false;
     if (!taken) refresh = true;
     ReleaseSRWLockExclusive(&lock);
     return taken;
@@ -327,8 +331,7 @@ void Output::trim() {
     }
     ReleaseSRWLockExclusive(&lock);
     if (gpuFront || !frames) std::vector<BYTE>().swap(front);
-    std::vector<BYTE>().swap(scaled);
-    std::vector<int>().swap(from);
+    scaler.release();
     DeviceGuard guard(deviceLock.Get());
     ComPtr<IDXGIDevice3> dx;
     if (device && SUCCEEDED(device.As(&dx))) dx->Trim();
@@ -413,10 +416,9 @@ bool Output::takeFrame(bool upload) {
         pw = 0;
     }
     ReleaseSRWLockExclusive(&lock);
-    if (gpuStreak == 60 && (front.capacity() || scaled.capacity())) {
+    if (gpuStreak == 60 && (front.capacity() || scaler.pixels.capacity())) {
         std::vector<BYTE>().swap(front);
-        std::vector<BYTE>().swap(scaled);
-        std::vector<int>().swap(from);
+        scaler.release();
     }
     if (w) {
         frameWidth = w;
@@ -448,19 +450,7 @@ void Output::uploadFrame() {
     }
     // BGRA, top row first. Transfer straight to the swap chain, avoiding
     // a second bitmap, its alpha conversion and its DPI-dependent draw.
-    const BYTE* src = front.data();
-    if (frameWidth != widthPx || frameHeight != heightPx) {
-        scaled.resize(size_t(widthPx) * heightPx * 4);
-        // Divide once per column instead of once per pixel.
-        from.resize(widthPx);
-        for (int x=0;x<widthPx;++x) from[x]=(x*frameWidth/widthPx)*4;
-        for (int y = 0; y < heightPx; ++y) {
-            auto row = src + size_t(y * frameHeight / heightPx) * frameWidth * 4;
-            for (int x = 0; x < widthPx; ++x)
-                memcpy(scaled.data() + (size_t(y) * widthPx + x) * 4, row + from[x], 4);
-        }
-        src = scaled.data();
-    }
+    const BYTE* src = scaler.scale(front.data(), frameWidth, frameHeight, widthPx, heightPx);
     DeviceGuard guard(deviceLock.Get());
     context->UpdateSubresource(backBuffer.Get(), 0, nullptr, src, widthPx * 4, 0);
 }

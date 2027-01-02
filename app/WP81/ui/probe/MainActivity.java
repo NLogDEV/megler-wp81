@@ -547,6 +547,45 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private void appNames() {
+        try {
+            java.lang.reflect.Method list = Class.forName("dalvik.system.DexFile")
+                    .getDeclaredMethod("getClassNameList", Object.class);
+            list.setAccessible(true);
+            for (int round = 0; round < 2; ++round) {
+                String[] names = (String[])list.invoke(null, new Object[] { null });
+                boolean found = false;
+                for (String name : names) {
+                    check(name.indexOf('/') < 0 && !"java.lang.String".equals(name), "non-app class");
+                    if (name.equals(getClass().getName())) found = true;
+                }
+                check(found, "activity missing from app classes");
+            }
+        } catch (Exception e) {
+            throw new AssertionError(e);
+        }
+    }
+
+    private void primitiveOperations() {
+        byte[] a = new byte[8193], b = new byte[a.length];
+        java.util.Arrays.fill(a, (byte)-3);
+        java.util.Arrays.fill(b, (byte)-3);
+        check(a[0] == -3 && a[a.length-1] == -3 && java.util.Arrays.equals(a, b), "byte fill");
+        b[8192] = 0;
+        check(!java.util.Arrays.equals(a, b) && !java.util.Arrays.equals(a, null)
+                && java.util.Arrays.equals((byte[])null, null), "byte comparison");
+        int[] ints = new int[3];
+        java.util.Arrays.fill(ints, 0x1234abcd);
+        check(ints[2] == 0x1234abcd && !java.util.Arrays.equals(ints, new int[2]), "int fill");
+        char[] units = new char[33];
+        java.util.Arrays.fill(units, 'ề');
+        String s = new String(units) + "🌎!";
+        check(s.indexOf("ề🌎", 1) == 32 && s.indexOf("🌎", 34) == -1
+                && s.indexOf("", 99) == s.length(), "UTF-16 search");
+        try { java.util.Arrays.fill((int[])null, 123); throw new AssertionError("null fill"); }
+        catch (NullPointerException expected) {}
+    }
+
     private void typedSlots() {
         try {
             Class<android.content.res.TypedArray> type = android.content.res.TypedArray.class;
@@ -720,6 +759,8 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(android.os.Bundle state) {
         super.onCreate(state);
         clipboard();
+        appNames();
+        primitiveOperations();
         typedSlots();
         editMenu();
         gallery(this);

@@ -56,6 +56,16 @@ static inline size_t wp_translate(const u8 *src, size_t bytes, u8 *out)
             if (!wp_gpr(rn) || !wp_gpr(rm) || !wp_gpr(rs)) return 0;
             a=(u16)(0xfb00|rm);
             b=(u16)(0xf000|(rn<<8)|rs);
+        } else if ((x&0x0ff000d0)==0x07500010 || (x&0x0ff000d0)==0x075000d0) {
+            /* SMMUL, SMMLA and SMMLS, including rounded forms. A32
+               puts the destination in bits 19:16 and the accumulator in
+               bits 15:12. Only the add form allows Ra=15 (no addend). */
+            bool subtract=(x&0x80)!=0;
+            u32 rs=(x>>8)&15;
+            if (!wp_gpr(rn) || !wp_gpr(rm) || !wp_gpr(rs) ||
+                (!wp_gpr(rd) && (subtract || rd!=15))) return 0;
+            a=(u16)((subtract?0xfb60:0xfb50)|rm);
+            b=(u16)((rd<<12)|(rn<<8)|((x>>1)&16)|rs);
         } else if ((x&0x0fa00090)==0x01800090 && (x&0x60)) {
             /* STRH/LDRH/LDRSB/LDRSH, positive offset without writeback.
                The other two store encodings are doubleword transfers. */

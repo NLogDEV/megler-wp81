@@ -4759,11 +4759,20 @@ bool mg_egl_readback_bgra(bool es2, const char *extensions, void (*get)(u32, i32
     return format == GL_BGRA_EXT_ && type == GL_UNSIGNED_BYTE_;
 }
 
-bool mg_egl_readback_pack_begin(mg_egl_readback_pack *saved, bool es3, const char *extensions,
+mg_egl_pack_caps mg_egl_pack_capabilities(bool es3, const char *extensions)
+{
+    mg_egl_pack_caps caps;
+    caps.subimage = es3 || has_ext(extensions, "GL_NV_pack_subimage");
+    caps.buffers = es3 || has_ext(extensions, "GL_NV_pixel_buffer_object");
+    caps.invert_mesa = has_ext(extensions, "GL_MESA_pack_invert");
+    caps.reverse_angle = has_ext(extensions, "GL_ANGLE_pack_reverse_row_order");
+    return caps;
+}
+
+bool mg_egl_readback_pack_begin(mg_egl_readback_pack *saved, mg_egl_pack_caps caps,
                                 void (*get)(u32, i32 *), void (*store)(u32, i32), void (*bind)(u32, u32))
 {
-    const bool subimage = es3 || has_ext(extensions, "GL_NV_pack_subimage");
-    const bool buffers = es3 || has_ext(extensions, "GL_NV_pixel_buffer_object");
+    const bool subimage = caps.subimage, buffers = caps.buffers;
     if (!get || !store || (buffers && !bind)) return false;
 
     memset(saved, 0, sizeof(*saved));
@@ -4780,11 +4789,11 @@ bool mg_egl_readback_pack_begin(mg_egl_readback_pack *saved, bool es3, const cha
         if (saved->skip_rows) store(GL_PACK_SKIP_ROWS_, 0);
         if (saved->skip_pixels) store(GL_PACK_SKIP_PIXELS_, 0);
     }
-    if (has_ext(extensions, "GL_MESA_pack_invert")) {
+    if (caps.invert_mesa) {
         get(GL_PACK_INVERT_MESA_, &saved->invert_mesa);
         if (saved->invert_mesa) store(GL_PACK_INVERT_MESA_, 0);
     }
-    if (has_ext(extensions, "GL_ANGLE_pack_reverse_row_order")) {
+    if (caps.reverse_angle) {
         get(GL_PACK_REVERSE_ROW_ORDER_ANGLE_, &saved->reverse_angle);
         if (saved->reverse_angle) store(GL_PACK_REVERSE_ROW_ORDER_ANGLE_, 0);
     }
@@ -4974,7 +4983,7 @@ static bool mesa_read_current(int width, int height)
                 return false;
             }
         }
-        if (!mg_egl_readback_pack_begin(&pack, es3, ext, get, store, bind_buffer)) {
+        if (!mg_egl_readback_pack_begin(&pack, mg_egl_pack_capabilities(es3, ext), get, store, bind_buffer)) {
             if (fb) bind_fb(fb_target, (u32)fb);
             g_error = EGL_BAD_MATCH;
             return false;

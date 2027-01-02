@@ -2151,20 +2151,7 @@ N(VMClassLoader_findLoadedClass)
 /* getClassNameList(cookie): the classes of the app's own files (the cookie does not say which file; they are one path). */
 N(DexFile_getClassNameList)
 {
-    u32 total = mg_dvm_defined_count(), i, n = 0;
-    mg_jobj *out;
-    for (i = 0; i < total; i++) {
-        mg_dvm_dex *d = NULL;
-        mg_dvm_defined_name(i, &d);
-        if (d && d->app) n++;
-    }
-    out = mg_dvm_new_array("[Ljava/lang/String;", (i32)n);
-    for (i = 0, n = 0; out && i < total; i++) {
-        mg_dvm_dex *d = NULL;
-        const char *name = mg_dvm_defined_name(i, &d);
-        if (d && d->app) out->u.oarr.v[n++] = dotted(name);
-    }
-    c->ret.l = out;
+    c->ret.l = mg_dvm_app_class_names();
 }
 
 N(DexFile_true) { c->ret.z = 1; }

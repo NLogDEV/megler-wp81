@@ -305,6 +305,7 @@ enum {
     INTR_PEEK_BYTE, INTR_PEEK_SHORT, INTR_PEEK_INT, INTR_PEEK_LONG, INTR_PEEK_BYTES, INTR_POKE_BYTE, INTR_POKE_SHORT, INTR_POKE_INT,
     INTR_POKE_LONG, INTR_POKE_BYTES, INTR_RAW_BITS32, INTR_RAW_BITS64,
     INTR_INDEX_OF, INTR_INDEX_OF_FROM, INTR_STARTS_WITH, INTR_STARTS_WITH_AT, INTR_ENDS_WITH,
+    INTR_FIND_STRING, INTR_FIND_STRING_FROM, INTR_ARRAY_EQUALS, INTR_ARRAY_FILL,
 };
 /* java.lang.ref.Reference's referent field's slot, for INTR_REFERENT (Reference.getReferent); ~0 when it has none. */
 extern u32 g_dvm_referent_slot;
@@ -829,6 +830,7 @@ bool mg_dvm_bind_native(mg_dvm_method *m);
 
 /* For the tests and for reports: every class any DEX file defines, in the order they were added. */
 u32 mg_dvm_defined_count(void);
+mg_jobj *mg_dvm_app_class_names(void);
 u32 mg_dvm_dex_count(void);
 /* Every class that is linked now, for what has to be done to all of them. Called with the runtime's lock not held; `fn` must not link anything. */
 void mg_dvm_each_linked(void (*fn)(mg_dvm_class *c, void *user), void *user);

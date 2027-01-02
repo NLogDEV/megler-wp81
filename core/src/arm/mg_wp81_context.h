@@ -84,7 +84,23 @@ static inline u32 wp_context_alu(u32 w,u32 pc,mg_addr *regs,u32 *flags)
     u32 op=(w>>21)&15, rn=(w>>16)&15, rd=(w>>12)&15, rm=w&15;
     bool immediate=(w&0x02000000)!=0, by_reg=!immediate && (w&16);
     bool set=(w&0x100000)!=0, test=op>=8 && op<=11, move=op==13 || op==15;
-    if (!regs || !flags || (w>>28)==15 || (w&0x0c000000) ||
+    if (!regs || !flags || (w>>28)==15) return 0;
+    /* Opera's libom aligns SP before a vector call. T32 BFC cannot use
+       SP. Only accept BFC sp,#0,#width and keep the saved flags intact. */
+    if ((w&0x0fe0ffff)==0x07c0d01f) {
+        if (wp_condition(w>>28,*flags)) regs[13]&=0xfffffffeu<<((w>>16)&31);
+        return pc+4;
+    }
+    /* BLX lr must read the old LR before installing the guest return
+       address. An odd target enters Thumb through the normal resume path. */
+    if ((w&0x0fffffff)==0x012fff3e) {
+        if (!wp_condition(w>>28,*flags)) return pc+4;
+        u32 target=(u32)regs[14];
+        if (!target || (target&3)==2) return 0;
+        regs[14]=pc+4;
+        return target;
+    }
+    if ((w&0x0c000000) ||
         (test && (!set || rd)) || (move && rn) || (rd==15 && set) ||
         (by_reg && ((w&128) || rm==15 || rn==15 || rd==15 || ((w>>8)&15)==15))) return 0;
     if (!wp_condition(w>>28,*flags)) return pc+4;

@@ -57,7 +57,7 @@ static u32 hash_bytes(const char *s, size_t n)
 
 typedef struct name_entry {
     struct name_entry *next;
-    char text[1];                      /* the string follows: allocated to its length */
+    char text[];                      /* the string follows: allocated to its length */
 } name_entry;
 
 #define NAME_BUCKETS 65536
@@ -89,7 +89,7 @@ const char *mg_dvm_intern(const char *s)
     for (e = g_names[h]; e; e = e->next)
         if (!strcmp(e->text, s)) break;
     if (!e) {
-        e = (name_entry *)mg_dvm_meta_alloc_kind(sizeof(*e) + n, DVM_META_NAME);
+        e = (name_entry *)mg_dvm_meta_alloc_kind(sizeof(*e) + n + 1, DVM_META_NAME);
         memcpy(e->text, s, n + 1);
         e->next = g_names[h];
         mg_atomic_cas_ptr((void *volatile *)&g_names[h], e->next, e);
@@ -118,28 +118,51 @@ typedef struct cdef {
  * Yandex Maps defines 210000 classes and Google Play services, in it, 60000 more: a lookup went through fifteen of them
  * with strncmp, for every class looked for, as each of its DEX files was read and as each class was loaded.
  */
-static cdef *g_cdefs;
-static u32 g_ncdefs, g_cdefs_cap;
+/* Each page is 64 KiB on ARM. Growing the index for a new DEX only
+ * moves the page pointers, never the existing definitions. */
+enum { CDEF_PAGE = 4096 };
+static cdef **g_cdefs;
+static u32 g_ncdefs;
+
+static inline cdef *cdef_at(u32 i)
+{
+    return &g_cdefs[i / CDEF_PAGE][i % CDEF_PAGE];
+}
+
+static cdef *cdef_append(void)
+{
+    const u32 page = g_ncdefs / CDEF_PAGE;
+    if (!(g_ncdefs % CDEF_PAGE)) {
+        g_cdefs = (cdef **)mg_realloc(g_cdefs, (page + 1) * sizeof(*g_cdefs));
+        g_cdefs[page] = (cdef *)mg_alloc(CDEF_PAGE * sizeof(cdef));
+    }
+    return cdef_at(g_ncdefs++);
+}
+
 static u32 *g_cdef_buckets;
 static u32 g_cdef_nbuckets;
 static mg_dvm_dex *g_dexes[256];
 static int g_ndexes;
 
 /* A name of `n` bytes ("foo/Bar", not necessarily ended there) in a scope. */
-static const cdef *cdef_find_n(const char *name, size_t n, int scope)
+static const cdef *cdef_find_n(const char *name, size_t n, int scope, u32 hash)
 {
     u32 i;
     if (!g_cdef_nbuckets) return NULL;
-    i = g_cdef_buckets[hash_bytes(name, n) & (g_cdef_nbuckets - 1)];
+    i = g_cdef_buckets[hash & (g_cdef_nbuckets - 1)];
     while (i) {
-        const cdef *c = &g_cdefs[i - 1];
+        const cdef *c = cdef_at(i - 1);
         if (c->dex->scope == scope && !strncmp(c->desc + 1, name, n) && c->desc[n + 1] == ';' && c->desc[n + 2] == 0) return c;
         i = c->next;
     }
     return NULL;
 }
 
-static const cdef *cdef_find_scope(const char *name, int scope) { return cdef_find_n(name, strlen(name), scope); }
+static const cdef *cdef_find_scope(const char *name, int scope)
+{
+    size_t n = strlen(name);
+    return cdef_find_n(name, n, scope, hash_bytes(name, n));
+}
 
 /* Twice the buckets, each definition put into its new one (with the runtime's lock held, as every lookup is). */
 static void cdef_grow(void)
@@ -147,7 +170,7 @@ static void cdef_grow(void)
     u32 n = g_cdef_nbuckets ? g_cdef_nbuckets * 2 : 16384, i;
     u32 *b = (u32 *)mg_alloc(sizeof(u32) * n);
     for (i = 0; i < g_ncdefs; i++) {
-        cdef *c = &g_cdefs[i];
+        cdef *c = cdef_at(i);
         u32 h = hash_bytes(c->desc + 1, strlen(c->desc) - 2) & (n - 1);
         c->next = b[h];
         b[h] = i + 1;
@@ -317,19 +340,17 @@ void mg_dvm_classes_add_dex(mg_dvm_dex *d)
         }
         name = desc + 1;               /* the name is the descriptor's, between its L and its ; */
         if (n < 3 || desc[0] != 'L' || desc[n - 1] != ';') continue;
-        existing = cdef_find_n(name, n - 2, d->scope);
+        h = hash_bytes(name, n - 2);
+        existing = cdef_find_n(name, n - 2, d->scope, h);
         if (!existing) {
-            if (g_ncdefs == g_cdefs_cap) {
-                g_cdefs_cap = g_cdefs_cap ? g_cdefs_cap * 2 : 1024;
-                g_cdefs = (cdef *)mg_realloc(g_cdefs, sizeof(cdef) * g_cdefs_cap);
-            }
             if (g_ncdefs >= g_cdef_nbuckets * 2) cdef_grow();
-            h = hash_bytes(name, n - 2) & (g_cdef_nbuckets - 1);
-            g_cdefs[g_ncdefs].desc = desc;
-            g_cdefs[g_ncdefs].dex = d;
-            g_cdefs[g_ncdefs].def = i;
-            g_cdefs[g_ncdefs].next = g_cdef_buckets[h];
-            g_cdef_buckets[h] = ++g_ncdefs;
+            h &= g_cdef_nbuckets - 1;
+            cdef *entry = cdef_append();
+            entry->desc = desc;
+            entry->dex = d;
+            entry->def = i;
+            entry->next = g_cdef_buckets[h];
+            g_cdef_buckets[h] = g_ncdefs;
             added++;
         } else if (g_fill_empty_interfaces && existing->dex != d && n - 2 < 512) {
             bool theirs = false, mine = false, standin = false, concrete = false;
@@ -370,7 +391,7 @@ void mg_dvm_classes_viewed(mg_dvm_dex *d)
     size = d->names_size;
     if (pool && d->b) {
         for (i = d->cdef_first; i < d->cdef_end && i < g_ncdefs; i++) {
-            cdef *c = &g_cdefs[i];
+            cdef *c = cdef_at(i);
             if (c->dex == d && c->desc >= pool && c->desc < pool + size) c->desc = mg_dvm_dex_type(d, mg_dvm_rd32(d->b + d->cls_off + 32 * c->def));
         }
         d->names = NULL;
@@ -383,6 +404,43 @@ void mg_dvm_classes_viewed(mg_dvm_dex *d)
 }
 
 u32 mg_dvm_defined_count(void) { return g_ncdefs; }
+/* DexFile.entries needs transient dotted names, not permanent entries
+ * in the runtime's intern table. Snapshot the app indices, then copy each
+ * descriptor under the lock (a DEX view can replace its name pool).
+ * Allocate Java objects outside the lock. */
+mg_jobj *mg_dvm_app_class_names(void)
+{
+    mg_dvm_lock();
+    u32 total = g_ncdefs, count = 0;
+    u32 *indices = (u32 *)mg_alloc((size_t)total * sizeof(u32));
+    for (u32 i = 0; i < total; ++i)
+        if (cdef_at(i)->dex->app) indices[count++] = i;
+    mg_dvm_unlock();
+
+    mg_jobj *out = mg_dvm_new_array("[Ljava/lang/String;", (i32)count);
+    char *name = NULL;
+    size_t capacity = 0;
+    for (u32 i = 0; out && i < count; ++i) {
+        mg_dvm_lock();
+        const char *desc = cdef_at(indices[i])->desc;
+        size_t n = strlen(desc) - 2; /* registered L...; descriptor */
+        if (n >= capacity) {
+            capacity = n + 64;
+            name = (char *)mg_realloc(name, capacity);
+        }
+        memcpy(name, desc + 1, n);
+        mg_dvm_unlock();
+        name[n] = 0;
+        for (size_t j = 0; j < n; ++j) if (name[j] == '/') name[j] = '.';
+        mg_jobj *text = mg_dvm_new_string(name);
+        if (!text) break;
+        out->u.oarr.v[i] = text;
+    }
+    free(name);
+    free(indices);
+    return out;
+}
+
 u32 mg_dvm_dex_count(void) { return (u32)g_ndexes; }
 
 const char *mg_dvm_defined_name(u32 i, mg_dvm_dex **dex)
@@ -391,10 +449,11 @@ const char *mg_dvm_defined_name(u32 i, mg_dvm_dex **dex)
     const char *interned;
     size_t n;
     if (i >= g_ncdefs) return NULL;
-    if (dex) *dex = g_cdefs[i].dex;
-    n = strlen(g_cdefs[i].desc);
+    const cdef *c = cdef_at(i);
+    if (dex) *dex = c->dex;
+    n = strlen(c->desc);
     name = (char *)mg_alloc(n);
-    memcpy(name, g_cdefs[i].desc + 1, n - 2);
+    memcpy(name, c->desc + 1, n - 2);
     interned = mg_dvm_intern(name);
     free(name);
     return interned;
